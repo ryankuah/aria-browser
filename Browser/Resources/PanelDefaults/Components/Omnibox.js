@@ -15,14 +15,14 @@ const suggestions = (local) => /** @type {any} */ (local.results)?.items ?? [];
 const go = (aria, local, pick) => {
   const navigating = local.mode === "navigate";
   if (pick && pick.kind === "tab" && !navigating && pick.tabId) {
-    aria.run("selectTab", pick.tabId);
+    aria.tabs.select(pick.tabId);
   } else {
     const address = pick ? pick.address : String(local.query ?? "").trim();
     if (!address) return;
-    if (navigating) aria.navigate(address);
-    else aria.openTab(address);
+    if (navigating) aria.page.navigate(address);
+    else aria.tabs.open(address);
   }
-  aria.close();
+  aria.components.close();
 };
 
 /** @param {number} step @returns {ActionFunction} */
@@ -81,15 +81,15 @@ export default defineComponent({
   handles: {
     newTab: (aria, state, local, address) => {
       if (typeof address === "string" && address.trim()) {
-        aria.openTab(address);
+        aria.tabs.open(address);
         return;
       }
       aria.set({ mode: "new", query: "", selected: -1 });
-      aria.open();
+      aria.components.open();
     },
     editAddress: (aria, state) => {
       aria.set({ mode: "navigate", query: state.url, selected: -1 });
-      aria.open();
+      aria.components.open();
     },
   },
   render: (props, state, local) => {

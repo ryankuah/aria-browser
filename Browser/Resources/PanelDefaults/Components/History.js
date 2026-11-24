@@ -8,5 +8,5 @@ export default defineComponent({
   summary: "A button that opens your browsing history.",
   width: 28,
   height: 28,
-  render: () => button({ icon: "clock.arrow.circlepath", help: "History", action: "history" }),
+  render: () => button({ icon: "clock.arrow.circlepath", help: "History", action: sdk.history.open() }),
 });

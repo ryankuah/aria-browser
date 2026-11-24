@@ -80,7 +80,7 @@ final class BrowserExternalURLRouter: ObservableObject {
     }
 
     func openExternalURL(_ url: URL) {
-        guard BrowserNavigation.isAllowedNavigationURL(url) else {
+        guard BrowserNavigation.isAllowedExternalURL(url) else {
             return
         }
 

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct BrowserFullSettingsPage: View {
     @ObservedObject var browser: BrowserState
+    @ObservedObject private var keybindStore = KeybindStore.shared
     let onClose: () -> Void
 
     private let contentMaxWidth: CGFloat = 1120
@@ -51,6 +52,7 @@ struct BrowserFullSettingsPage: View {
                                 appearanceCard
                             }
 
+                            keybindsCard
                             userScriptsCard
                         }
                         .frame(maxWidth: contentMaxWidth, alignment: .leading)
@@ -63,6 +65,12 @@ struct BrowserFullSettingsPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onExitCommand(perform: onClose)
+    }
+
+    private var keybindsCard: some View {
+        SettingsCard(title: "Keybinds", systemName: "keyboard") {
+            KeybindsEditorContent(store: keybindStore)
+        }
     }
 
     // MARK: - Cards

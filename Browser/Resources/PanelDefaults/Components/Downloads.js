@@ -14,6 +14,6 @@ export default defineComponent({
       icon: state.activeDownloadCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle",
       help: "Downloads",
       badge: state.activeDownloadCount,
-      action: toggle("DownloadsPanel"),
+      action: sdk.downloads.toggle(),
     }),
 });

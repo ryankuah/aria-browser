@@ -20,24 +20,24 @@ const downloadRow = (download) =>
       download.status === "downloading" ? progress(download.progress) : null,
       text(download.detail, { size: 10, color: "secondary", lineLimit: 1, truncate: "middle" }),
     ], { spacing: 3, grow: true }),
-    download.canCancel ? button({ icon: "xmark.circle.fill", size: 12, help: "Cancel", action: run("cancelDownload", download.id) })
-      : download.canRetry ? button({ icon: "arrow.clockwise", size: 12, help: "Retry", action: run("retryDownload", download.id) })
+    download.canCancel ? button({ icon: "xmark.circle.fill", size: 12, help: "Cancel", action: sdk.downloads.cancel(download.id) })
+      : download.canRetry ? button({ icon: "arrow.clockwise", size: 12, help: "Retry", action: sdk.downloads.retry(download.id) })
       : null,
   ], {
     spacing: 8,
     padding: [8, 6],
     cornerRadius: 6,
     hoverBackground: "primary/0.06",
-    action: download.status === "finished" ? run("openDownload", download.id) : undefined,
+    action: download.status === "finished" ? sdk.downloads.open(download.id) : undefined,
     help: download.status === "finished" ? "Open" : undefined,
     menu: [
-      download.canCancel ? { label: "Cancel", action: run("cancelDownload", download.id) } : null,
-      download.canRetry ? { label: "Retry", action: run("retryDownload", download.id) } : null,
-      { label: "Open", enabled: download.status === "finished", action: run("openDownload", download.id) },
-      { label: "Show in Finder", icon: "folder", action: run("revealDownload", download.id) },
+      download.canCancel ? { label: "Cancel", action: sdk.downloads.cancel(download.id) } : null,
+      download.canRetry ? { label: "Retry", action: sdk.downloads.retry(download.id) } : null,
+      { label: "Open", enabled: download.status === "finished", action: sdk.downloads.open(download.id) },
+      { label: "Show in Finder", icon: "folder", action: sdk.downloads.reveal(download.id) },
       "divider",
-      { label: "Copy File Path", action: run("copyDownloadPath", download.id) },
-      { label: "Copy Source URL", enabled: download.source != null, action: run("copyDownloadSource", download.id) },
+      { label: "Copy File Path", action: sdk.downloads.copyPath(download.id) },
+      { label: "Copy Source URL", enabled: download.source != null, action: sdk.downloads.copySource(download.id) },
     ],
   });
 
@@ -54,13 +54,14 @@ export default defineComponent({
   background: "glass",
   cornerRadius: 8,
   border: "outline",
+  handles: { downloads: sdk.components.toggle() },
   // Downloads and quick settings share the space above the Sidebar's buttons.
-  onOpen: close("QuickSettings"),
+  onOpen: sdk.components.close("QuickSettings"),
   render: (props, state) =>
     column([
       row([
         text("Downloads", { size: 12, weight: "semibold", grow: true }),
-        button({ icon: "folder", size: 11, help: "Open Downloads Folder", action: "openDownloadsFolder" }),
+        button({ icon: "folder", size: 11, help: "Open Downloads Folder", action: sdk.downloads.openFolder() }),
       ], { padding: [10, 2] }),
       divider(),
       state.downloads.length === 0

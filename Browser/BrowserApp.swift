@@ -58,14 +58,18 @@ private struct BrowserCommands: Commands {
     @FocusedValue(\.browserCommandActions) private var browserCommandActions
 
     @ObservedObject private var store = LayoutStore.shared
+    @ObservedObject private var keybinds = KeybindStore.shared
 
-    private func command(_ label: String, _ name: String, requiresPanel: Bool = false) -> some View {
-        let shortcut = store.userComponents.lazy.flatMap(\.keys).first {
-            $0.action.kind == .command && $0.action.target == name && $0.action.arg == nil
-        }?.shortcut.menuShortcut
-        let available = !requiresPanel || store.userComponents.contains {
-            $0.handles[name] != nil && ($0.opensAs != .placed || store.document.nodes(of: $0.type).contains { $0.role == .view })
-        }
+    private func command(_ label: String, _ name: String, requiresPanel: Bool = false, requiresFindQuery: Bool = false) -> some View {
+        let componentShortcut: KeyShortcut? = AriaSDK.Policy.protectedHostCommands.contains(name)
+            ? nil
+            : store.activeComponents.lazy.flatMap(\.keys).first {
+                $0.action.kind == .command && $0.action.target == name && $0.action.arg == nil
+            }?.shortcut
+        let panelAvailable = !requiresPanel || store.activeComponents.contains { $0.handles[name] != nil }
+        let queryAvailable = !requiresFindQuery || browserCommandActions?.hasFindQuery == true
+        let available = panelAvailable && queryAvailable
+        let shortcut = available ? (componentShortcut ?? keybinds.shortcut(for: name))?.menuShortcut : nil
         return Button(label) { browserCommandActions?.run(name) }
             .keyboardShortcut(shortcut)
             .disabled(browserCommandActions == nil || !available)
@@ -79,7 +83,7 @@ private struct BrowserCommands: Commands {
             command("Close Tab", "closeTab")
             command("Copy Page Link", "copyLink")
             command("Reload Page", "reload")
-            command("Show History", "history")
+            command("Show History", "history", requiresPanel: true)
         }
         CommandGroup(replacing: .appSettings) {
             command("Settings…", "settings")
@@ -88,14 +92,12 @@ private struct BrowserCommands: Commands {
             command("Show Console", "console", requiresPanel: true)
         }
         CommandGroup(after: .toolbar) {
-            Button("Customize Layout…") { browserCommandActions?.customizeLayout() }
-                .keyboardShortcut("l", modifiers: [.command, .option])
-                .disabled(browserCommandActions == nil)
+            command("Customize Layout…", "customize")
         }
         CommandMenu("Page") {
             command("Find in Page", "find", requiresPanel: true)
-            command("Find Next", "findNext", requiresPanel: true)
-            command("Find Previous", "findPrevious", requiresPanel: true)
+            command("Find Next", "findNext", requiresPanel: true, requiresFindQuery: true)
+            command("Find Previous", "findPrevious", requiresPanel: true, requiresFindQuery: true)
             Divider()
             command("Zoom In", "zoomIn")
             command("Zoom Out", "zoomOut")
@@ -117,7 +119,7 @@ private extension KeyShortcut {
 }
 
 struct BrowserCommandActions {
-    var customizeLayout: () -> Void
+    var hasFindQuery: Bool
     var run: (String) -> Void
 }
 

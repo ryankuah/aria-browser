@@ -8,6 +8,7 @@ struct LayoutEditor: View {
     let windowSize: CGSize
     /// The part of the window the layout can use.
     let contentBounds: CGRect
+    let showsNativeWindowControls: Bool
     let tab: BrowserTab?
     /// The browser state component files render with.
     let state: RuntimeState
@@ -39,12 +40,15 @@ struct LayoutEditor: View {
     @State private var snapshot: NSImage?
     @State private var saveError: String?
     @State private var lastTap: (id: String?, time: Date)?
+    @State private var isShowingKeybinds = false
 
-    init(store: LayoutStore, windowSize: CGSize, contentBounds: CGRect, tab: BrowserTab?, state: RuntimeState,
+    init(store: LayoutStore, windowSize: CGSize, contentBounds: CGRect, showsNativeWindowControls: Bool = false,
+         tab: BrowserTab?, state: RuntimeState,
          environment: LayoutEnvironment, windowBackground: AnyView, onClose: @escaping () -> Void) {
         self.store = store
         self.windowSize = windowSize
         self.contentBounds = contentBounds
+        self.showsNativeWindowControls = showsNativeWindowControls
         self.tab = tab
         self.state = state
         self.environment = environment
@@ -57,6 +61,30 @@ struct LayoutEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if store.hasConfigReadError {
+                Divider()
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(store.fileError ?? "ui-config.json couldn’t be read. Saving is blocked until you fix it or back it up and replace it.")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Open Folder") {
+                        NSWorkspace.shared.open(store.directory)
+                    }
+                    .controlSize(.small)
+                    Button("Back Up & Replace") {
+                        save(allowOverwriteAfterBackup: true)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+            }
             Divider()
             HStack(spacing: 0) {
                 layersColumn.frame(width: 230)
@@ -71,6 +99,11 @@ struct LayoutEditor: View {
         .onPreferenceChange(EditorRegionFrames.self) { regions = $0 }
         .simultaneousGesture(editorGesture)
         .overlay(alignment: .topLeading) { dragChip }
+        .sheet(isPresented: $isShowingKeybinds) {
+            KeybindsEditorSheet(store: KeybindStore.shared) {
+                isShowingKeybinds = false
+            }
+        }
         .task(id: renderInput) { [input = renderInput] in await runtime.update(input) }
         .task {
             if let tab, BrowserInternalPage.page(for: tab.url) == nil {
@@ -105,11 +138,10 @@ struct LayoutEditor: View {
                     Button("Install All") { installComponents() }
                 }
                 Button("Use Standard Layout") {
-                    do {
-                        draft = try store.standardLayout()
-                        layouts.removeAll()
-                        select(nil)
-                    } catch { saveError = error.localizedDescription }
+                    applyPreset { try store.standardLayout() }
+                }
+                Button("Use Chrome Layout") {
+                    applyPreset { try store.chromeLayout() }
                 }
                 Divider()
                 Button("Start From Empty") {
@@ -117,8 +149,12 @@ struct LayoutEditor: View {
                     select(nil)
                 }
                 Divider()
+                Button("Keybinds…") { isShowingKeybinds = true }
                 Button("Open Components Folder") { NSWorkspace.shared.open(store.componentsURL) }
-                Button("Reload Components") { store.reloadComponents() }
+                Button("Reload Components") {
+                    store.reloadConfigIfErrored()
+                    store.reloadComponents()
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -126,7 +162,7 @@ struct LayoutEditor: View {
             .accessibilityLabel("Layout options")
             .fixedSize()
             Button("Cancel", action: onClose)
-            Button("Save", action: save).keyboardShortcut("s").buttonStyle(.borderedProminent)
+            Button("Save") { save() }.keyboardShortcut("s").buttonStyle(.borderedProminent)
             // Esc clears the selection first, then closes the editor.
             Button("") {
                 if part != nil { part = nil }
@@ -136,7 +172,9 @@ struct LayoutEditor: View {
             }
                 .keyboardShortcut(.cancelAction).frame(width: 0).opacity(0)
         }
-        .padding(.horizontal, 18).padding(.vertical, 10)
+        .padding(.leading, showsNativeWindowControls ? 76 : 18)
+        .padding(.trailing, 18)
+        .padding(.vertical, 10)
         .background { WindowDragHandle() }
     }
 
@@ -775,7 +813,7 @@ struct LayoutEditor: View {
             if !definition.isWebView {
                 Text(definition.summary).font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !definition.alwaysOpen || definition.opensAs == .overlay {
+                if !definition.alwaysOpen || definition.opensAs == .overlay || definition.opensAs == .page {
                     section("Opens") { openingControls(definition) }
                 }
             }
@@ -831,6 +869,8 @@ struct LayoutEditor: View {
         Text("Buttons in other components can open it too.").font(.caption).foregroundStyle(.secondary)
         if definition.opensAs == .overlay {
             Label("Appears over the middle of the window", systemImage: "rectangle.center.inset.filled")
+        } else if definition.opensAs == .page {
+            Label("Opens as a page at browser://\(definition.pageRoute)", systemImage: "doc.richtext")
         }
     }
 
@@ -896,6 +936,7 @@ struct LayoutEditor: View {
     }
 
     private func openingSummary(_ definition: ComponentDefinition) -> String {
+        if definition.opensAs == .page { return "opens at browser://\(definition.pageRoute)" }
         if let shortcut = definition.activator(.shortcut) { return "opens with \(KeyShortcut(shortcut.keys ?? "")?.display ?? "a shortcut")" }
         if definition.activator(.when) != nil { return "opens by rule" }
         return "opened by buttons"
@@ -922,7 +963,7 @@ struct LayoutEditor: View {
         environment.props = renderInput.props
         environment.trees = runtime.trees
         environment.errors = runtime.errors
-        environment.perform = { _, _, _, _ in }
+        environment.perform = { _, _, _, _, _ in }
         environment.setLocal = { _, _, _ in }
         environment.isActive = { _ in false }
         environment.hold = { _, _ in }
@@ -1458,19 +1499,32 @@ struct LayoutEditor: View {
         } catch { saveError = error.localizedDescription }
     }
 
-    private func save() {
+    private func applyPreset(_ load: () throws -> LayoutDocument) {
+        do {
+            let preset = try load()
+            try store.installMissingComponents(for: preset, extras: ["Omnibox.js", "HistoryPage.js"])
+            store.reloadComponents()
+            draft = preset
+            layouts.removeAll()
+            select(nil)
+            saveError = nil
+        } catch { saveError = error.localizedDescription }
+    }
+
+    private func save(allowOverwriteAfterBackup: Bool = false) {
         guard store.document == original else {
             saveError = "The layout changed in another window. Reopen the editor to use the latest layout."
             return
         }
         do {
             try draft.validate()
+            try store.save(draft, allowOverwriteAfterBackup: allowOverwriteAfterBackup)
             // Rearranged parts go back into their components' files.
             for (type, layout) in layouts.sorted(by: { $0.key < $1.key })
             where layout != store.definition(for: type)?.layout {
                 try store.writeLayout(layout, for: type)
             }
-            try store.save(draft)
+            saveError = nil
             onClose()
         } catch {
             saveError = error.localizedDescription

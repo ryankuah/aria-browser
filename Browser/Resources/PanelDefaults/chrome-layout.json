@@ -1,0 +1,50 @@
+{
+  "version": 8,
+  "root": [
+    {
+      "id": "web",
+      "type": "WebView",
+      "layout": { "left": 0, "top": 116, "right": 0, "bottom": 0 }
+    },
+    {
+      "id": "chrome-tabs",
+      "type": "ChromeTabBar",
+      "layout": { "left": 0, "top": 0, "right": 0, "height": 40 }
+    },
+    {
+      "id": "chrome-toolbar",
+      "type": "ChromeToolbar",
+      "layout": { "left": 0, "top": 40, "right": 0, "height": 44 }
+    },
+    {
+      "id": "chrome-bookmarks",
+      "type": "ChromeBookmarksBar",
+      "layout": { "left": 0, "top": 84, "right": 0, "height": 32 }
+    },
+    {
+      "id": "find",
+      "type": "FindBar",
+      "layout": { "top": 124, "right": 12, "width": 360, "height": 44 }
+    },
+    {
+      "id": "console",
+      "type": "Console",
+      "layout": { "left": 12, "right": 12, "bottom": 12, "height": 260 }
+    },
+    {
+      "id": "notices",
+      "type": "Notices",
+      "layout": { "top": 124, "right": 12, "width": 320, "height": 360 }
+    },
+    {
+      "id": "zoom",
+      "type": "ZoomIndicator",
+      "layout": { "top": 124, "right": 12, "width": 128, "height": 48 }
+    },
+    {
+      "id": "chrome-status",
+      "type": "ChromeStatusBar",
+      "layout": { "left": 10, "bottom": 8, "width": 280, "height": 26 }
+    }
+  ]
+}

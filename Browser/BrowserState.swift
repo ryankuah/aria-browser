@@ -47,10 +47,16 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var findQuery = ""
     @Published private(set) var findMatched: Bool?
 
+    let sdk = AriaSDK()
+    private(set) var historyRevision: UInt64 = 0
+    private(set) var historyVisitFaviconsByID: [Int64: NSImage] = [:]
+    private(set) var historyNodeFaviconsByID: [Int64: NSImage] = [:]
+
     private let persistence: BrowserPersistenceStore
     private let downloadDirectory: URL
     private let userScriptBridgeToken = UUID().uuidString
     private var startupLoadTask: Task<Void, Never>?
+    private var historyRefreshTask: Task<Void, Never>?
     private var sessionPersistenceTask: Task<Void, Never>?
     private var userScriptWatcherTask: Task<Void, Never>?
     private var userScriptDirectorySignature: String?
@@ -201,6 +207,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     func openInternalPage(_ page: BrowserInternalPage) {
+        if let existing = tabs.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
+            selectTab(id: existing.id)
+            return
+        }
         _ = createTab(
             url: page.url,
             persist: true,
@@ -208,8 +218,18 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         )
     }
 
+    func closeInternalPage(_ page: BrowserInternalPage) {
+        if let activeTab, BrowserInternalPage.page(for: activeTab.url) == page {
+            closeTab(id: activeTab.id)
+            return
+        }
+        if let existing = tabs.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
+            closeTab(id: existing.id)
+        }
+    }
+
     func openExternalURL(_ url: URL) {
-        guard BrowserNavigation.isAllowedNavigationURL(url) else {
+        guard BrowserNavigation.isAllowedExternalURL(url) else {
             return
         }
 
@@ -839,11 +859,17 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     func refreshHistoryEntries(limit: Int = 500) {
-        Task { [weak self, persistence] in
+        guard historyRefreshTask == nil else {
+            return
+        }
+        historyRefreshTask = Task { [weak self, persistence] in
+            defer { self?.historyRefreshTask = nil }
             async let visits = persistence.loadHistoryVisits(limit: limit)
             async let treeNodes = persistence.loadHistoryTreeNodes(limit: limit)
-            await self?.applyHistoryVisits(visits)
-            await self?.applyHistoryTreeNodes(treeNodes)
+            let loadedVisits = await visits
+            let loadedNodes = await treeNodes
+            self?.applyHistoryVisits(loadedVisits)
+            self?.applyHistoryTreeNodes(loadedNodes)
         }
     }
 
@@ -1437,33 +1463,45 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     private func applyHistoryVisits(_ storedVisits: [StoredHistoryVisit]) {
+        var faviconsByID: [Int64: NSImage] = [:]
         historyVisits = storedVisits.compactMap { storedVisit in
             guard BrowserNavigation.isAllowedNavigationURL(storedVisit.url) else {
                 return nil
             }
 
+            let favicon = storedVisit.faviconData.flatMap(NSImage.init(data:))
+            if let favicon {
+                faviconsByID[storedVisit.id] = favicon
+            }
             return BrowserHistoryVisit(
                 id: storedVisit.id,
                 title: storedVisit.title,
                 url: storedVisit.url,
                 visitedAt: storedVisit.visitedAt,
-                favicon: storedVisit.faviconData.flatMap(NSImage.init(data:))
+                favicon: favicon
             )
         }
+        historyVisitFaviconsByID = faviconsByID
+        historyRevision &+= 1
     }
 
     private func applyHistoryTreeNodes(_ storedNodes: [StoredHistoryTreeNode]) {
         let validNodes = storedNodes.filter { BrowserNavigation.isAllowedNavigationURL($0.url) }
         let storedNodeByID = Dictionary(uniqueKeysWithValues: validNodes.map { ($0.id, $0) })
+        var faviconsByID: [Int64: NSImage] = [:]
         let nodeByID = Dictionary(uniqueKeysWithValues: validNodes.map { storedNode in
-            (
+            let favicon = storedNode.faviconData.flatMap(NSImage.init(data:))
+            if let favicon {
+                faviconsByID[storedNode.id] = favicon
+            }
+            return (
                 storedNode.id,
                 BrowserHistoryTreeNode(
                     id: storedNode.id,
                     title: storedNode.title,
                     url: storedNode.url,
                     visitedAt: storedNode.visitedAt,
-                    favicon: storedNode.faviconData.flatMap(NSImage.init(data:))
+                    favicon: favicon
                 )
             )
         })
@@ -1516,6 +1554,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             )
         }
         .sorted { $0.lastVisitedAt > $1.lastVisitedAt }
+        historyNodeFaviconsByID = faviconsByID
+        historyRevision &+= 1
     }
 
     private func applyAutocompleteSites(_ storedSites: [StoredAutocompleteSite]) {

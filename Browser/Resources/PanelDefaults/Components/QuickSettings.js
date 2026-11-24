@@ -25,34 +25,35 @@ export default defineComponent({
   background: "glass",
   cornerRadius: 8,
   border: "outline",
-  onOpen: close("DownloadsPanel"),
+  handles: { quickSettings: sdk.components.toggle() },
+  onOpen: sdk.components.close("DownloadsPanel"),
   render: (props, state) =>
     column([
       row([
         text("Settings", { size: 12, weight: "semibold", grow: true }),
-        button({ icon: "arrow.up.forward.app", size: 11, help: "Full Settings", action: "settings" }),
+        button({ icon: "arrow.up.forward.app", size: 11, help: "Full Settings", action: sdk.settings.open() }),
       ], { padding: [10, 2] }),
       divider(),
       column([
         section("Bezel Style", [
           row(state.settings.bezelStyles.map((style) =>
-            segment(style.label, style.id === state.settings.bezelStyle, run("setBezelStyle", style.id))), { spacing: 6 }),
+            segment(style.label, style.id === state.settings.bezelStyle, sdk.settings.setBezelStyle(style.id))), { spacing: 6 }),
         ]),
         state.settings.isDefaultBrowser ? null : section("Default Browser", [
-          button({ label: "Make Aria Your Default Browser", icon: "star", action: "makeDefaultBrowser", background: "primary/0.06", cornerRadius: 6 }),
+          button({ label: "Make Aria Your Default Browser", icon: "star", action: sdk.settings.makeDefaultBrowser(), background: "primary/0.06", cornerRadius: 6 }),
         ]),
         section("Page Zoom", [
           row([
-            button({ icon: "minus", help: "Zoom Out", action: "zoomOut", enabled: state.hasPage }),
+            button({ icon: "minus", help: "Zoom Out", action: sdk.page.zoomOut(), enabled: state.hasPage }),
             text(state.page.zoomText, { size: 12, weight: "semibold", monospaced: true, grow: true }),
-            button({ icon: "plus", help: "Zoom In", action: "zoomIn", enabled: state.hasPage }),
-            button({ icon: "arrow.counterclockwise", help: "Actual Size", action: "resetZoom", enabled: state.hasPage }),
+            button({ icon: "plus", help: "Zoom In", action: sdk.page.zoomIn(), enabled: state.hasPage }),
+            button({ icon: "arrow.counterclockwise", help: "Actual Size", action: sdk.page.resetZoom(), enabled: state.hasPage }),
           ], { spacing: 4 }),
         ]),
         state.page.canSetPermissions ? section("This Site", [
           row([
-            segment(state.page.camera ? "Camera On" : "Camera Off", state.page.camera, run("togglePermission", "camera")),
-            segment(state.page.microphone ? "Mic On" : "Mic Off", state.page.microphone, run("togglePermission", "microphone")),
+            segment(state.page.camera ? "Camera On" : "Camera Off", state.page.camera, sdk.page.togglePermission("camera")),
+            segment(state.page.microphone ? "Mic On" : "Mic Off", state.page.microphone, sdk.page.togglePermission("microphone")),
           ], { spacing: 6 }),
         ]) : null,
       ], { spacing: 12, padding: [10, 10] }),

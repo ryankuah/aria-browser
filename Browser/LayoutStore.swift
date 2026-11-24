@@ -11,14 +11,60 @@ final class LayoutStore: ObservableObject {
     @Published private(set) var sources: [String: String] = [:]
     @Published private(set) var componentErrors: [String: String] = [:]
     @Published private(set) var fileError: String?
+    @Published private(set) var hasConfigReadError = false
+    @Published private(set) var hasLoadedComponents = false
 
     let bundledFiles: [String]
     private let defaults: URL?
     let directory: URL
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
     var componentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
+    private var migrationsURL: URL { directory.appendingPathComponent(".migrations.json") }
     private var fileSources: [String: String] = [:]
+    private var unreadableFiles: [String] = []
     private var componentTask: Task<Void, Never>?
+
+    private static let keybindsAndHistoryMigrationID = "keybinds-and-history-v1"
+
+    /// Normalized source of the legacy bundled `Shortcuts.js` so upgrades only retire unmodified copies.
+    private static let legacyShortcutsSignature = """
+    // @ts-check
+    /// <reference path="../aria.d.ts" />
+
+    // Aria's keyboard shortcuts. Change a key, add your own, or delete this file to
+    // use the menu commands without these bindings. Commands that another component takes over, like newTab
+    // and find, go to it. Write "+" as "plus".
+    export default defineComponent({
+      name: "Shortcuts",
+      title: "Keyboard shortcuts",
+      icon: "command",
+      summary: "Aria’s keyboard shortcuts. It draws nothing.",
+      opensAs: "none",
+      keys: {
+        "cmd+t": "newTab",
+        "cmd+shift+t": "reopenTab",
+        "cmd+w": "closeTab",
+        "cmd+,": "settings",
+        "cmd+l": "editAddress",
+        "cmd+r": "reload",
+        "cmd+[": "back",
+        "cmd+]": "forward",
+        "cmd+f": "find",
+        "cmd+g": "findNext",
+        "cmd+shift+g": "findPrevious",
+        "cmd+y": "history",
+        "cmd+shift+c": "copyLink",
+        "cmd+opt+j": "console",
+        "cmd+=": "zoomIn",
+        "cmd+shift+plus": "zoomIn",
+        "cmd+-": "zoomOut",
+        "cmd+0": "resetZoom",
+        // ⌘1 to ⌘9: bookmarks first, then tabs.
+        ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ["cmd+" + n, run("selectItem", n)])),
+      },
+      render: () => null,
+    });
+    """
 
     init(directory: URL? = nil, defaults: URL? = Bundle.main.url(forResource: "PanelDefaults", withExtension: nil)) {
         self.defaults = defaults
@@ -33,8 +79,15 @@ final class LayoutStore: ObservableObject {
             guard let defaults else { throw CocoaError(.fileNoSuchFile) }
             document = try LayoutDocument.read(from: defaults.appendingPathComponent("ui-config.json"))
             try fm.createDirectory(at: self.directory, withIntermediateDirectories: true)
-            let stored = fm.fileExists(atPath: configURL.path) ? Self.storedVersion(at: configURL) ?? 0 : nil
-            if let stored, stored < LayoutDocument.currentVersion {
+            if let types = try? Data(contentsOf: defaults.appendingPathComponent("aria.d.ts")) {
+                try? types.write(to: self.directory.appendingPathComponent("aria.d.ts"), options: .atomic)
+            }
+            switch Self.storedConfig(at: configURL) {
+            case .missing:
+                try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+                try save(document, allowOverwriteAfterBackup: true)
+                markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
+            case .version(let stored) where stored < LayoutDocument.currentVersion:
                 // Preserve each migration, including a previous backup of the same version.
                 func availableBackup(_ name: String) -> URL {
                     let original = self.directory.appendingPathComponent(name)
@@ -45,25 +98,82 @@ final class LayoutStore: ObservableObject {
                     try fm.moveItem(at: componentsURL, to: availableBackup("Components.v\(stored)"))
                 }
                 try installComponents()
-                try save(standardLayout())
-            } else if stored == nil {
-                try installComponents(named: ["Omnibox.js", "Shortcuts.js"])
-                try save(document)
-            } else {
-                document = try LayoutDocument.read(from: configURL)
-                try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+                try save(standardLayout(), allowOverwriteAfterBackup: true)
+                markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
+            case .version:
+                do {
+                    document = try LayoutDocument.read(from: configURL)
+                    hasConfigReadError = false
+                    try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+                    runOneTimeProfileMigrationsIfNeeded()
+                } catch {
+                    fileError = error.localizedDescription
+                    hasConfigReadError = true
+                }
+            case .unreadable(let message):
+                fileError = message
+                hasConfigReadError = true
             }
-            let types = try Data(contentsOf: defaults.appendingPathComponent("aria.d.ts"))
-            try types.write(to: self.directory.appendingPathComponent("aria.d.ts"), options: .atomic)
             reloadComponents()
         } catch {
             fileError = error.localizedDescription
+            hasConfigReadError = true
+            reloadComponents()
         }
+    }
+
+    private func completedMigrations() -> Set<String> {
+        guard let data = try? Data(contentsOf: migrationsURL),
+              let list = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(list)
+    }
+
+    private func markMigrationCompleted(_ id: String) {
+        var set = completedMigrations()
+        guard set.insert(id).inserted else { return }
+        if let data = try? JSONEncoder().encode(Array(set).sorted()) {
+            try? data.write(to: migrationsURL, options: .atomic)
+        }
+    }
+
+    /// Non-destructive upgrade path for existing profiles: retires unmodified legacy `Shortcuts.js`
+    /// so built-in `KeybindStore` edits take effect, and installs `HistoryPage.js` so history stays available.
+    private func runOneTimeProfileMigrationsIfNeeded() {
+        guard !completedMigrations().contains(Self.keybindsAndHistoryMigrationID) else { return }
+        let fm = FileManager.default
+        let shortcutsURL = componentsURL.appendingPathComponent("Shortcuts.js")
+        if let source = try? String(contentsOf: shortcutsURL, encoding: .utf8) {
+            let normalize: (String) -> String = {
+                $0.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if normalize(source) == normalize(Self.legacyShortcutsSignature) {
+                let archive = directory.appendingPathComponent("Shortcuts.v8.migrated.js")
+                if !fm.fileExists(atPath: archive.path) {
+                    try? fm.moveItem(at: shortcutsURL, to: archive)
+                } else {
+                    try? fm.removeItem(at: shortcutsURL)
+                }
+            }
+        }
+        let historyTarget = componentsURL.appendingPathComponent("HistoryPage.js")
+        if !fm.fileExists(atPath: historyTarget.path),
+           let bundledHistory = defaults?.appendingPathComponent("Components/HistoryPage.js"),
+           fm.fileExists(atPath: bundledHistory.path) {
+            try? fm.copyItem(at: bundledHistory, to: historyTarget)
+        }
+        markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
     }
 
     func standardLayout() throws -> LayoutDocument {
         guard let defaults else { throw CocoaError(.fileNoSuchFile) }
         return try LayoutDocument.read(from: defaults.appendingPathComponent("standard-layout.json"))
+    }
+
+    func chromeLayout() throws -> LayoutDocument {
+        guard let defaults else { throw CocoaError(.fileNoSuchFile) }
+        return try LayoutDocument.read(from: defaults.appendingPathComponent("chrome-layout.json"))
     }
 
     /// Explicit installation keeps edits and lets removal survive a relaunch.
@@ -80,18 +190,109 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    private static func storedVersion(at url: URL) -> Int? {
-        struct Probe: Decodable { var version: Int }
-        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Probe.self, from: $0).version }
+    /// Installs any bundled components referenced by `document` (plus companion add-ons) that aren't installed yet.
+    func installMissingComponents(for document: LayoutDocument, extras: [String] = []) throws {
+        let available = Set(bundledFiles)
+        var needed = Set<String>()
+        for node in document.allNodes where node.type != LayoutDocument.webViewType {
+            let file = "\(node.type).js"
+            if available.contains(file) { needed.insert(file) }
+        }
+        for file in extras where available.contains(file) {
+            needed.insert(file)
+        }
+        guard !needed.isEmpty else { return }
+        try installComponents(named: needed.sorted())
     }
 
-    func save(_ edited: LayoutDocument) throws {
+    private enum StoredConfig {
+        case missing
+        case version(Int)
+        case unreadable(String)
+    }
+
+    private static func storedConfig(at url: URL) -> StoredConfig {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return .unreadable(error.localizedDescription)
+        }
+        struct VersionProbe: Decodable { var version: Int }
+        struct LegacyNodeProbe: Decodable { var id: String; var type: String }
+        struct LegacyLayoutProbe: Decodable { var version: Int; var root: [LegacyNodeProbe] }
+        do {
+            let version = try JSONDecoder().decode(VersionProbe.self, from: data).version
+            if version < LayoutDocument.currentVersion {
+                // Verify the legacy file is a structurally valid layout before ever migrating it.
+                _ = try JSONDecoder().decode(LegacyLayoutProbe.self, from: data)
+            }
+            return .version(version)
+        } catch {
+            return .unreadable("Couldn’t read ui-config.json (\(error.localizedDescription)).")
+        }
+    }
+
+    /// Retries reading `ui-config.json` after a previous read error, without overwriting or migrating.
+    func reloadConfigIfErrored() {
+        guard fileError != nil || hasConfigReadError else { return }
+        switch Self.storedConfig(at: configURL) {
+        case .missing:
+            fileError = nil
+            hasConfigReadError = false
+        case .unreadable(let message):
+            fileError = message
+            hasConfigReadError = true
+        case .version(let stored) where stored < LayoutDocument.currentVersion:
+            fileError = "ui-config.json uses older format v\(stored). Relaunch Aria to migrate it."
+            hasConfigReadError = true
+        case .version:
+            do {
+                document = try LayoutDocument.read(from: configURL)
+                fileError = nil
+                hasConfigReadError = false
+            } catch {
+                fileError = error.localizedDescription
+                hasConfigReadError = true
+            }
+        }
+    }
+
+    func save(_ edited: LayoutDocument, allowOverwriteAfterBackup: Bool = false) throws {
         try edited.validate()
+        let fm = FileManager.default
+        let diskState = Self.storedConfig(at: configURL)
+        let isProtected: Bool = {
+            if hasConfigReadError { return true }
+            switch diskState {
+            case .missing:
+                return false
+            case .unreadable:
+                return true
+            case .version(let version):
+                return version != LayoutDocument.currentVersion
+            }
+        }()
+        if isProtected {
+            guard allowOverwriteAfterBackup else {
+                let message = "ui-config.json couldn’t be read or uses a different version, so Aria didn’t overwrite it. Fix the file or choose Back Up & Replace."
+                fileError = message
+                hasConfigReadError = true
+                throw NSError(domain: "Aria.LayoutStore", code: 10, userInfo: [NSLocalizedDescriptionKey: message])
+            }
+            if fm.fileExists(atPath: configURL.path) {
+                let backup = directory.appendingPathComponent("ui-config.backup.\(Int(Date().timeIntervalSince1970)).json")
+                let target = fm.fileExists(atPath: backup.path) ? backup.appendingPathExtension(UUID().uuidString) : backup
+                try fm.copyItem(at: configURL, to: target)
+            }
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(edited).write(to: configURL, options: .atomic)
         document = edited
         fileError = nil
+        hasConfigReadError = false
     }
 
     /// Writes a rearranged layout into its component's file, between the layout markers.
@@ -108,6 +309,22 @@ final class LayoutStore: ObservableObject {
 
     var definitions: [ComponentDefinition] { [ComponentCatalog.webView] + userComponents }
 
+    /// Whether a component is currently active in the browser. Placed components are only active
+    /// while placed as a view in the layout; overlays, pages, and headless components are active
+    /// whenever installed.
+    func isActive(_ definition: ComponentDefinition) -> Bool {
+        switch definition.opensAs {
+        case .placed:
+            document.allNodes.contains { $0.type == definition.type && $0.role == .view }
+        case .overlay, .page, .nowhere:
+            true
+        }
+    }
+
+    var activeComponents: [ComponentDefinition] {
+        userComponents.filter { isActive($0) }
+    }
+
     /// Rereads the component files from disk.
     func reloadComponents() {
         let loaded: (files: [String: String], unreadable: [String])
@@ -115,11 +332,24 @@ final class LayoutStore: ObservableObject {
             loaded = try Self.readFiles(in: componentsURL)
         } catch {
             componentErrors = ["Components": error.localizedDescription]
+            hasLoadedComponents = true
             return
         }
-        guard loaded.files != fileSources || componentTask == nil else { return }
+        guard loaded.files != fileSources || loaded.unreadable != unreadableFiles || componentTask == nil else {
+            hasLoadedComponents = true
+            return
+        }
         fileSources = loaded.files
+        unreadableFiles = loaded.unreadable
         componentTask?.cancel()
+        if loaded.files.isEmpty {
+            userComponents = []
+            sources = [:]
+            componentErrors = Dictionary(uniqueKeysWithValues: loaded.unreadable.map { ($0, "Can’t be read as UTF-8 text.") })
+            BrowserInternalPage.registerComponentPages([])
+            hasLoadedComponents = true
+            return
+        }
         componentTask = Task { [weak self, files = loaded.files, unreadable = loaded.unreadable, directory = componentsURL] in
             let results = await ScriptSandbox.shared.describeComponents(files)
             guard !Task.isCancelled, let self else { return }
@@ -135,6 +365,11 @@ final class LayoutStore: ObservableObject {
                         throw NSError(domain: "Aria.Components", code: 2,
                                       userInfo: [NSLocalizedDescriptionKey: "Another file already defines \(definition.type)."])
                     }
+                    if definition.opensAs == .page,
+                       definitions.contains(where: { $0.opensAs == .page && $0.pageRoute == definition.pageRoute }) {
+                        throw NSError(domain: "Aria.Components", code: 4,
+                                      userInfo: [NSLocalizedDescriptionKey: "Another page component already uses browser://\(definition.pageRoute)."])
+                    }
                     definitions.append(definition)
                     sources[definition.type] = files[file]
                 } catch let error as DecodingError {
@@ -146,6 +381,8 @@ final class LayoutStore: ObservableObject {
             self.userComponents = definitions
             self.sources = sources
             self.componentErrors = errors
+            BrowserInternalPage.registerComponentPages(definitions)
+            self.hasLoadedComponents = true
         }
     }
 
@@ -159,6 +396,7 @@ final class LayoutStore: ObservableObject {
     }
 
     private static func readFiles(in folder: URL) throws -> (files: [String: String], unreadable: [String]) {
+        guard FileManager.default.fileExists(atPath: folder.path) else { return ([:], []) }
         let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                                options: [.skipsHiddenFiles])
         var files: [String: String] = [:]
@@ -228,7 +466,7 @@ final class ScriptSandbox {
     private static let evaluate = #"""
     const code = `
     "use strict";
-    const SECTIONS = ["tabs", "bookmarks", "downloads", "page", "settings", "scripts", "console", "notices"];
+    const SECTIONS = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "scripts", "console", "notices"];
     const prop = {
       number: (value = 0, options = {}) => ({ kind: "number", default: value, ...options }),
       choice: (options, value, extra = {}) => ({ kind: "choice", options, default: value ?? options[0], ...extra }),
@@ -244,8 +482,100 @@ final class ScriptSandbox {
     const stack = kind => (children = [], options = {}) => ({ kind, children, ...options });
     const piece = kind => (options = {}) => ({ kind, ...options });
     const target = kind => name => ({ kind, target: name == null ? "" : String(name) });
+    const makeAction = (kind, name, arg) => {
+      const out = { kind, target: name == null ? "" : String(name) };
+      if (arg !== undefined) out.arg = arg;
+      return out;
+    };
+    const makeSDK = emit => Object.freeze({
+      downloads: Object.freeze({
+        open: id => emit("command", "openDownload", String(id)),
+        reveal: id => emit("command", "revealDownload", String(id)),
+        cancel: id => emit("command", "cancelDownload", String(id)),
+        retry: id => emit("command", "retryDownload", String(id)),
+        copyPath: id => emit("command", "copyDownloadPath", String(id)),
+        copySource: id => emit("command", "copyDownloadSource", String(id)),
+        openFolder: () => emit("command", "openDownloadsFolder"),
+        toggle: () => emit("command", "downloads"),
+      }),
+      history: Object.freeze({
+        open: () => emit("command", "history"),
+        refresh: limit => emit("command", "refreshHistory", limit == null ? undefined : Number(limit)),
+      }),
+      tabs: Object.freeze({
+        new: address => emit("command", "newTab", address == null ? undefined : String(address)),
+        open: address => emit("openTab", String(address)),
+        close: id => emit("command", "closeTab", id == null ? undefined : String(id)),
+        reopen: () => emit("command", "reopenTab"),
+        select: id => emit("command", "selectTab", String(id)),
+        selectItem: index => emit("command", "selectItem", Number(index)),
+        move: (id, before) => emit("command", "moveTab", before == null ? { id: String(id) } : { id: String(id), before: String(before) }),
+        mute: id => emit("command", "muteTab", id == null ? undefined : String(id)),
+        bookmark: id => emit("command", "bookmarkTab", id == null ? undefined : String(id)),
+        unpin: id => emit("command", "unpinTab", String(id)),
+      }),
+      bookmarks: Object.freeze({
+        open: id => emit("command", "openBookmark", String(id)),
+        edit: id => emit("command", "editBookmark", String(id)),
+        copy: id => emit("command", "copyBookmark", String(id)),
+        remove: id => emit("command", "removeBookmark", String(id)),
+      }),
+      page: Object.freeze({
+        navigate: address => emit("navigate", String(address)),
+        back: () => emit("command", "back"),
+        forward: () => emit("command", "forward"),
+        reload: () => emit("command", "reload"),
+        stop: () => emit("command", "stop"),
+        retry: () => emit("command", "retry"),
+        zoomIn: () => emit("command", "zoomIn"),
+        zoomOut: () => emit("command", "zoomOut"),
+        resetZoom: () => emit("command", "resetZoom"),
+        copyLink: () => emit("command", "copyLink"),
+        togglePermission: kind => emit("command", "togglePermission", String(kind)),
+        find: (query, options) => emit("command", "find", query === undefined ? undefined : (options ? { query: String(query), backwards: Boolean(options.backwards) } : String(query))),
+        findNext: () => emit("command", "findNext"),
+        findPrevious: () => emit("command", "findPrevious"),
+        clearFind: () => emit("command", "clearFind"),
+        editAddress: () => emit("command", "editAddress"),
+      }),
+      settings: Object.freeze({
+        open: () => emit("command", "settings"),
+        toggleQuick: () => emit("command", "quickSettings"),
+        setBezelStyle: id => emit("command", "setBezelStyle", String(id)),
+        setSearchEngine: id => emit("command", "setSearchEngine", String(id)),
+        setPasswordAutofill: enabled => emit("command", "setPasswordAutofill", enabled == null ? undefined : Boolean(enabled)),
+        setPasswordSavePrompt: enabled => emit("command", "setPasswordSavePrompt", enabled == null ? undefined : Boolean(enabled)),
+        makeDefaultBrowser: () => emit("command", "makeDefaultBrowser"),
+      }),
+      scripts: Object.freeze({
+        run: id => emit("command", "runScript", String(id)),
+        setEnabled: (id, enabled) => emit("command", "setScriptEnabled", { id: String(id), enabled: Boolean(enabled) }),
+        reload: () => emit("command", "reloadScripts"),
+        openFolder: () => emit("command", "openScriptsFolder"),
+      }),
+      console: Object.freeze({
+        toggle: () => emit("command", "console"),
+        clear: () => emit("command", "clearConsole"),
+        copy: () => emit("command", "copyConsole"),
+      }),
+      notices: Object.freeze({
+        dismiss: id => emit("command", "dismissNotice", String(id)),
+      }),
+      clipboard: Object.freeze({
+        copy: text => emit("command", "copy", String(text ?? "")),
+      }),
+      window: Object.freeze({
+        customize: () => emit("command", "customize"),
+      }),
+      components: Object.freeze({
+        open: name => emit("open", name),
+        close: name => emit("close", name),
+        toggle: name => emit("toggle", name),
+      }),
+    });
+    const sdk = makeSDK(makeAction);
     const api = {
-      prop, hover, button, slot, part, shortcut, when,
+      prop, hover, button, slot, part, shortcut, when, sdk,
       row: stack("row"), column: stack("column"), layers: stack("layers"),
       scroll: (children = [], options = {}) => ({ kind: "scroll", children, direction: "column", ...options }),
       spacer: piece("spacer"), divider: piece("divider"),
@@ -479,6 +809,7 @@ final class ScriptSandbox {
           };
           const setOne = (key, value) => { now[key] = value; push("set", key, value); };
           const aria = {
+            ...makeSDK(push),
             open: name => push("open", name), close: name => push("close", name), toggle: name => push("toggle", name),
             run: (command, arg) => push("command", command, arg),
             openTab: address => push("openTab", address), navigate: address => push("navigate", address),

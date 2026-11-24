@@ -19,10 +19,10 @@ const tabRow = (tab) =>
           icon: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
           size: 11,
           help: tab.isMuted ? "Unmute Tab" : "Mute Tab",
-          action: run("muteTab", tab.id),
+          action: sdk.tabs.mute(tab.id),
         })
       : null,
-    button({ icon: "xmark", size: 10, help: "Close Tab", action: run("closeTab", tab.id), showOnHover: !tab.isActive }),
+    button({ icon: "xmark", size: 10, help: "Close Tab", action: sdk.tabs.close(tab.id), showOnHover: !tab.isActive }),
   ], {
     spacing: 8,
     padding: [8, 0],
@@ -31,22 +31,22 @@ const tabRow = (tab) =>
     background: tab.isActive ? "primary/0.12" : undefined,
     hoverBackground: tab.isActive ? undefined : "primary/0.06",
     hoverGroup: true,
-    action: run("selectTab", tab.id),
+    action: sdk.tabs.select(tab.id),
     drag: "tab:" + tab.id,
     // Dropping a tab on another moves it there.
     onDrop: (aria, state, local, dropped) => {
       if (typeof dropped === "string" && dropped.startsWith("tab:")) {
-        aria.run("moveTab", { id: dropped.slice(4), before: tab.id });
+        aria.tabs.move(dropped.slice(4), tab.id);
       }
     },
     menu: [
-      tab.isBookmarked ? { label: "Unpin", icon: "pin.slash", action: run("unpinTab", tab.id) }
-        : { label: "Bookmark", icon: "bookmark", action: run("bookmarkTab", tab.id) },
+      tab.isBookmarked ? { label: "Unpin", icon: "pin.slash", action: sdk.tabs.unpin(tab.id) }
+        : { label: "Bookmark", icon: "bookmark", action: sdk.tabs.bookmark(tab.id) },
       tab.isAudible || tab.isMuted
-        ? { label: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: run("muteTab", tab.id) } : null,
+        ? { label: tab.isMuted ? "Unmute Tab" : "Mute Tab", action: sdk.tabs.mute(tab.id) } : null,
       "divider",
-      { label: "Copy Link", icon: "link", action: run("copy", tab.url) },
-      { label: "Close Tab", icon: "xmark", action: run("closeTab", tab.id) },
+      { label: "Copy Link", icon: "link", action: sdk.clipboard.copy(tab.url) },
+      { label: "Close Tab", icon: "xmark", action: sdk.tabs.close(tab.id) },
     ],
   });
 
@@ -62,15 +62,15 @@ const bookmarkTile = (bookmark) =>
     border: bookmark.isActive ? "accent/0.6" : undefined,
     opacity: bookmark.isOpen ? 1 : 0.78,
     help: bookmark.title,
-    action: run("openBookmark", bookmark.id),
+    action: sdk.bookmarks.open(bookmark.id),
     menu: [
-      { label: "Open Bookmark", action: run("openBookmark", bookmark.id) },
+      { label: "Open Bookmark", action: sdk.bookmarks.open(bookmark.id) },
       "divider",
-      { label: "Edit URL…", icon: "pencil", action: run("editBookmark", bookmark.id) },
-      { label: "Copy URL", icon: "link", action: run("copyBookmark", bookmark.id) },
+      { label: "Edit URL…", icon: "pencil", action: sdk.bookmarks.edit(bookmark.id) },
+      { label: "Copy URL", icon: "link", action: sdk.bookmarks.copy(bookmark.id) },
       "divider",
-      { label: "Remove Bookmark", icon: "trash", destructive: true, action: run("removeBookmark", bookmark.id) },
-      bookmark.tabId ? { label: "Close Tab", icon: "xmark", action: run("closeTab", bookmark.tabId) } : null,
+      { label: "Remove Bookmark", icon: "trash", destructive: true, action: sdk.bookmarks.remove(bookmark.id) },
+      bookmark.tabId ? { label: "Close Tab", icon: "xmark", action: sdk.tabs.close(bookmark.tabId) } : null,
     ],
   });
 
@@ -80,7 +80,7 @@ const rowsOf = (list, size) =>
 
 /** @type {ActionFunction} */
 const bookmarkDropped = (aria, state, local, dropped) => {
-  if (typeof dropped === "string" && dropped.startsWith("tab:")) aria.run("bookmarkTab", dropped.slice(4));
+  if (typeof dropped === "string" && dropped.startsWith("tab:")) aria.tabs.bookmark(dropped.slice(4));
 };
 
 const securityColor = { secure: "green", local: "blue", insecure: "orange", certificateError: "orange", none: "secondary" };
@@ -102,13 +102,13 @@ export default defineComponent({
     back: {
       title: "Back",
       icon: "chevron.left",
-      render: (props, state) => button({ icon: "chevron.left", help: "Back", action: "back", enabled: state.canGoBack }),
+      render: (props, state) => button({ icon: "chevron.left", help: "Back", action: sdk.page.back(), enabled: state.canGoBack }),
     },
     forward: {
       title: "Forward",
       icon: "chevron.right",
       render: (props, state) =>
-        button({ icon: "chevron.right", help: "Forward", action: "forward", enabled: state.canGoForward }),
+        button({ icon: "chevron.right", help: "Forward", action: sdk.page.forward(), enabled: state.canGoForward }),
     },
     reload: {
       title: "Reload",
@@ -117,7 +117,7 @@ export default defineComponent({
         button({
           icon: state.isLoading ? "xmark" : "arrow.clockwise",
           help: state.isLoading ? "Stop" : "Reload",
-          action: "reload",
+          action: sdk.page.reload(),
           enabled: state.hasPage,
         }),
     },
@@ -135,7 +135,7 @@ export default defineComponent({
         ], {
           spacing: 8, padding: [12, 0], height: 34, cornerRadius: 8,
           background: "primary/0.06", border: "secondary/0.22", help: state.url || undefined,
-          action: run("editAddress"),
+          action: sdk.page.editAddress(),
         });
       },
     },
@@ -145,7 +145,7 @@ export default defineComponent({
       render: (props, state) => scroll([
         ...state.tabs.map(tabRow),
         row([spacer()], { height: 12, onDrop: (aria, state, local, dropped) => {
-          if (typeof dropped === "string" && dropped.startsWith("tab:")) aria.run("moveTab", { id: dropped.slice(4) });
+          if (typeof dropped === "string" && dropped.startsWith("tab:")) aria.tabs.move(dropped.slice(4));
         } }),
       ], { spacing: 5 }),
     },
@@ -164,7 +164,7 @@ export default defineComponent({
       icon: "curlybraces",
       render: (props, state) =>
         row(state.scripts.filter((script) => script.button).map((script) =>
-          button({ icon: script.button?.icon, help: script.button?.label, action: run("runScript", script.id) })), { spacing: 4 }),
+          button({ icon: script.button?.icon, help: script.button?.label, action: sdk.scripts.run(script.id) })), { spacing: 4 }),
     },
   },
   // <aria:layout> Customize Layout rewrites the lines up to the closing marker.

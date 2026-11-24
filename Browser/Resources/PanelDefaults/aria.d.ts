@@ -156,8 +156,48 @@ interface Notice {
   readonly downloadId: string | null;
 }
 
+interface HistoryVisit {
+  readonly id: string;
+  readonly title: string;
+  readonly url: string;
+  readonly displayUrl: string;
+  readonly host: string;
+  readonly visitedAt: number;
+  readonly dateText: string;
+  readonly time: string;
+  readonly favicon: FaviconToken;
+}
+
+interface HistoryNode {
+  readonly id: string;
+  readonly title: string;
+  readonly url: string;
+  readonly displayUrl: string;
+  readonly host: string;
+  readonly visitedAt: number;
+  readonly dateText: string;
+  readonly time: string;
+  readonly favicon: FaviconToken;
+  readonly children: readonly HistoryNode[];
+}
+
+interface HistoryJourney {
+  readonly id: string;
+  readonly title: string;
+  readonly startedAt: number;
+  readonly lastVisitedAt: number;
+  readonly dateText: string;
+  readonly roots: readonly HistoryNode[];
+}
+
+interface HistoryState {
+  /** Visits newest first. */
+  readonly visits: readonly HistoryVisit[];
+  readonly journeys: readonly HistoryJourney[];
+}
+
 /** The parts of the state a component names in `uses` to read them. */
-type StateSection = "tabs" | "bookmarks" | "downloads" | "page" | "settings" | "scripts" | "console" | "notices";
+type StateSection = "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "scripts" | "console" | "notices";
 
 /**
  * What render, when() rules and functions can read. The first group is always
@@ -185,6 +225,8 @@ interface BrowserState {
   readonly bookmarks: readonly Bookmark[];
   /** Newest first. Needs uses: ["downloads"]. */
   readonly downloads: readonly Download[];
+  /** Browsing history visits and journeys. Needs uses: ["history"]. */
+  readonly history: HistoryState;
   /** The active page. Needs uses: ["page"]. */
   readonly page: PageState;
   /** Needs uses: ["settings"]. */
@@ -212,14 +254,16 @@ type Local = { readonly [key: string]: JSONData };
  *   reopenTab, selectTab (id), selectItem (1 to 9: bookmarks, then tabs), moveTab ({ id, before }),
  *   muteTab (id), bookmarkTab (id), unpinTab (id).
  * Bookmarks: openBookmark, editBookmark, copyBookmark, removeBookmark (each takes an id).
- * Downloads: openDownload, revealDownload, cancelDownload, retryDownload, copyDownloadPath,
- *   copyDownloadSource (each takes an id), openDownloadsFolder, dismissNotice (a notice's id).
+ * Downloads: openDownload (direct click only), revealDownload, cancelDownload, retryDownload,
+ *   copyDownloadPath, copyDownloadSource (each takes an id), openDownloadsFolder, dismissNotice (a notice's id).
+ * History: refreshHistory (reloads history visits and journeys from disk).
  * Settings: setBezelStyle (id), setSearchEngine (id), setPasswordAutofill, setPasswordSavePrompt,
  *   (each true or false), makeDefaultBrowser. Download quarantine is controlled in native Settings.
  * Scripts and console: runScript (id), setScriptEnabled ({ id, enabled }), reloadScripts,
  *   openScriptsFolder, clearConsole, copyConsole.
- * Windows: history, settings, customize.
- * Prompts Aria doesn't draw, which do nothing until a component `handles` them: console, editAddress.
+ * Windows: settings, customize.
+ * Prompts, pages and panels Aria doesn't draw, which do nothing until an active component `handles` them:
+ *   console, editAddress, history, downloads, quickSettings.
  *
  * Any command can be taken over: see `handles`.
  */
@@ -229,10 +273,11 @@ type Command =
   | "newTab" | "closeTab" | "reopenTab" | "selectTab" | "selectItem" | "moveTab" | "muteTab" | "bookmarkTab" | "unpinTab"
   | "openBookmark" | "editBookmark" | "copyBookmark" | "removeBookmark"
   | "openDownload" | "revealDownload" | "cancelDownload" | "retryDownload" | "copyDownloadPath" | "copyDownloadSource"
-  | "openDownloadsFolder" | "dismissNotice"
+  | "openDownloadsFolder" | "dismissNotice" | "refreshHistory"
   | "setBezelStyle" | "setSearchEngine" | "setPasswordAutofill" | "setPasswordSavePrompt"
   | "makeDefaultBrowser" | "runScript" | "setScriptEnabled" | "reloadScripts" | "openScriptsFolder"
-  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "console" | "editAddress";
+  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "console" | "editAddress"
+  | "downloads" | "quickSettings";
 
 interface ActionValue {
   readonly kind: "open" | "close" | "toggle" | "command" | "set" | "openTab" | "navigate";
@@ -254,8 +299,145 @@ declare function openTab(address: string): ActionValue;
 /** Opens an address or search in the active tab. */
 declare function navigate(address: string): ActionValue;
 
+// MARK: Aria SDK
+
+interface DownloadsAPI<R> {
+  /** Opens a finished download file. Requires a direct pointer click. */
+  open(id: string): R;
+  /** Reveals a download in Finder. */
+  reveal(id: string): R;
+  /** Cancels an in-progress download. */
+  cancel(id: string): R;
+  /** Retries a failed download. */
+  retry(id: string): R;
+  /** Copies the download's destination path to the clipboard. */
+  copyPath(id: string): R;
+  /** Copies the download's source URL to the clipboard. */
+  copySource(id: string): R;
+  /** Opens the downloads folder in Finder. */
+  openFolder(): R;
+  /** Opens or toggles the active Downloads add-on. */
+  toggle(): R;
+}
+
+interface HistoryAPI<R> {
+  /** Opens the active History add-on (browser://history by default). */
+  open(): R;
+  /** Reloads browsing history visits and journeys from disk. */
+  refresh(limit?: number): R;
+}
+
+interface TabsAPI<R> {
+  /** Opens a new tab, optionally at an address or search query. */
+  "new"(address?: string): R;
+  /** Opens an address or search query in a new tab. */
+  open(address: string): R;
+  /** Closes the given tab id, or the active tab when omitted. */
+  close(id?: string): R;
+  /** Reopens the most recently closed tab. */
+  reopen(): R;
+  /** Activates the given tab id. */
+  select(id: string): R;
+  /** Activates bookmark or tab slot 1–9. */
+  selectItem(index: number): R;
+  /** Moves tab `id` before `before` (or to the end when omitted). */
+  move(id: string, before?: string | null): R;
+  /** Toggles audio mute on the given tab id, or the active tab when omitted. */
+  mute(id?: string): R;
+  /** Bookmarks the given tab id, or the active tab when omitted. */
+  bookmark(id?: string): R;
+  /** Unpins a bookmarked tab into a regular tab. */
+  unpin(id: string): R;
+}
+
+interface BookmarksAPI<R> {
+  open(id: string): R;
+  edit(id: string): R;
+  copy(id: string): R;
+  remove(id: string): R;
+}
+
+interface PageAPI<R> {
+  navigate(address: string): R;
+  back(): R;
+  forward(): R;
+  reload(): R;
+  stop(): R;
+  retry(): R;
+  zoomIn(): R;
+  zoomOut(): R;
+  resetZoom(): R;
+  copyLink(): R;
+  togglePermission(kind: "camera" | "microphone"): R;
+  find(query?: string, options?: { backwards?: boolean }): R;
+  findNext(): R;
+  findPrevious(): R;
+  clearFind(): R;
+  editAddress(): R;
+}
+
+interface SettingsAPI<R> {
+  open(): R;
+  toggleQuick(): R;
+  setBezelStyle(id: string): R;
+  setSearchEngine(id: string): R;
+  setPasswordAutofill(enabled?: boolean): R;
+  setPasswordSavePrompt(enabled?: boolean): R;
+  makeDefaultBrowser(): R;
+}
+
+interface ScriptsAPI<R> {
+  run(id: string): R;
+  setEnabled(id: string, enabled: boolean): R;
+  reload(): R;
+  openFolder(): R;
+}
+
+interface ConsoleAPI<R> {
+  toggle(): R;
+  clear(): R;
+  copy(): R;
+}
+
+interface NoticesAPI<R> {
+  dismiss(id: string): R;
+}
+
+interface ClipboardAPI<R> {
+  copy(text: string): R;
+}
+
+interface WindowAPI<R> {
+  customize(): R;
+}
+
+interface ComponentsAPI<R> {
+  open(name?: string): R;
+  close(name?: string): R;
+  toggle(name?: string): R;
+}
+
+/** Structured SDK exposing browser capabilities to add-ons. */
+interface AriaSDK<R> {
+  readonly downloads: DownloadsAPI<R>;
+  readonly history: HistoryAPI<R>;
+  readonly tabs: TabsAPI<R>;
+  readonly bookmarks: BookmarksAPI<R>;
+  readonly page: PageAPI<R>;
+  readonly settings: SettingsAPI<R>;
+  readonly scripts: ScriptsAPI<R>;
+  readonly console: ConsoleAPI<R>;
+  readonly notices: NoticesAPI<R>;
+  readonly clipboard: ClipboardAPI<R>;
+  readonly window: WindowAPI<R>;
+  readonly components: ComponentsAPI<R>;
+}
+
+/** Declarative SDK builders returning ActionValues for `action`, `menu`, `handles`, `keys`, `onOpen`, and `onClose`. */
+declare const sdk: AriaSDK<ActionValue>;
+
 /** What a function can ask Aria to do. It all happens once the function returns. */
-interface Aria {
+interface Aria extends AriaSDK<void> {
   open(name?: string): void;
   close(name?: string): void;
   toggle(name?: string): void;
@@ -526,10 +708,16 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   /**
    * "placed": where you place it in the layout editor (the default).
    * "overlay": over the window, while something has it open.
+   * "page": as a browser tab at `browser://<route>`.
    * "none": nowhere, for a component that only adds keys or takes over commands.
    * For a popover, render a button with a `popover`.
    */
-  opensAs?: "placed" | "overlay" | "none";
+  opensAs?: "placed" | "overlay" | "page" | "none";
+  /**
+   * The `browser://<route>` slug when `opensAs: "page"`. Defaults to the lowercased component name.
+   * Must be lowercase letters, digits and hyphens, and cannot collide with reserved routes like "settings".
+   */
+  route?: string;
   /** Its size when it opens as an overlay, or when it's first placed in the window. */
   width?: number;
   height?: number;

@@ -15,11 +15,11 @@ const noticeCard = (notice) =>
         text(notice.title, { size: 12, weight: "semibold", lineLimit: 2 }),
         notice.message ? text(notice.message, { size: 11, color: "secondary", lineLimit: 2, truncate: "middle" }) : null,
       ], { spacing: 2, grow: true }),
-      button({ icon: "xmark", size: 10, help: "Dismiss", action: run("dismissNotice", notice.id) }),
+      button({ icon: "xmark", size: 10, help: "Dismiss", action: sdk.notices.dismiss(notice.id) }),
     ], { spacing: 8, align: "top" }),
     notice.status === "pending" ? progress(notice.progress) : null,
     notice.status === "success" && notice.downloadId
-      ? row([spacer(), button({ label: "Open", weight: "semibold", action: run("openDownload", notice.downloadId), background: "primary/0.1" })])
+      ? row([spacer(), button({ label: "Open", weight: "semibold", action: sdk.downloads.open(notice.downloadId), background: "primary/0.1" })])
       : null,
   ], { spacing: 7, padding: [14, 12], background: "glass", cornerRadius: 20, border: "white/0.18" });
 

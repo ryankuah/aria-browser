@@ -22,8 +22,22 @@ enum OpensAs: String, Sendable {
     case placed
     /// In the middle of the window, over everything else, while something has it open.
     case overlay
+    /// As a webpage in a browser tab, at `browser://<route>`.
+    case page
     /// Nowhere: the component only adds key bindings or takes over commands.
     case nowhere = "none"
+}
+
+/// How an action was triggered, used to prevent automatic hooks from invoking sensitive host actions.
+enum ActionOrigin: Equatable, Sendable {
+    /// Direct pointer click, tap, context menu item, switch toggle, drag-drop, or menu bar command.
+    case userAction
+    /// Keyboard shortcut or text field submit / key handler.
+    case userKey
+    /// Text field value change while typing.
+    case inputChange
+    /// Automatic lifecycle hook (`onOpen` / `onClose`).
+    case lifecycle
 }
 
 /// How a component appears and disappears.
@@ -40,7 +54,7 @@ struct KeyBinding: Equatable, Sendable {
 
 /// The parts of the browser state a component can ask for in `uses`. The rest is always given.
 enum StateSection {
-    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "page", "settings", "scripts", "console", "notices"]
+    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "scripts", "console", "notices"]
 }
 
 /// Something that opens a component, declared in its file.
@@ -73,6 +87,8 @@ struct ComponentDefinition: Identifiable, Sendable {
     var props: [PropSpec]
     var activators: [Activator] = []
     var opensAs: OpensAs = .placed
+    /// The `browser://<route>` slug when `opensAs == .page`. Defaults to the lowercased name.
+    var pageRoute: String = ""
     /// Its size when placed freely in the window, or as an overlay. Nil fits the content.
     var width: CGFloat?
     var height: CGFloat?
@@ -111,7 +127,8 @@ struct ComponentDefinition: Identifiable, Sendable {
     var isWebView: Bool { type == LayoutDocument.webViewType }
     var naturalSize: CGSize { CGSize(width: width ?? 260, height: height ?? 420) }
     /// A component with nothing to open it is always open, unless its file says otherwise.
-    var alwaysOpen: Bool { alwaysOpenOverride ?? activators.isEmpty }
+    /// Webpage components open as tabs, so they aren't always open on launch.
+    var alwaysOpen: Bool { opensAs == .page ? false : (alwaysOpenOverride ?? activators.isEmpty) }
 
     func prop(_ name: String) -> PropSpec? { props.first { $0.name == name } }
 
@@ -540,6 +557,16 @@ struct Piece: Decodable, Equatable, Sendable {
         (kind == "slot" ? [name ?? ""] : []) + children.flatMap(\.slotNames)
     }
 
+    /// Whether this piece or any descendant (including popovers) has the given kind.
+    func contains(kind target: String) -> Bool {
+        kind == target || children.contains { $0.contains(kind: target) } || popover.contains { $0.contains(kind: target) }
+    }
+
+    /// Whether this piece or any directly rendered child (excluding unopened popovers) has the given kind.
+    func containsVisible(kind target: String) -> Bool {
+        kind == target || children.contains { $0.containsVisible(kind: target) }
+    }
+
     /// Pieces Aria draws itself, because only it can.
     static let builtIns: Set<String> = ["windowControls"]
 }
@@ -620,6 +647,7 @@ enum ComponentCatalog {
         var icon: String?
         var summary: String?
         var opensAs: String?
+        var route: String?
         var width: Double?
         var height: Double?
         var background: String?
@@ -659,7 +687,21 @@ enum ComponentCatalog {
             throw fail("give render, a function that returns pieces, or parts and a layout.")
         }
         guard let opensAs = OpensAs(rawValue: spec.opensAs ?? "placed") else {
-            throw fail("opensAs must be \"placed\", \"overlay\" or \"none\". For a popover, give a button a popover.")
+            throw fail("opensAs must be \"placed\", \"overlay\", \"page\" or \"none\". For a popover, give a button a popover.")
+        }
+        if spec.route != nil && opensAs != .page {
+            throw fail("route only applies when opensAs is \"page\".")
+        }
+        var pageRoute = ""
+        if opensAs == .page {
+            let candidate = (spec.route ?? spec.name).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard BrowserInternalPage.isValidRouteSlug(candidate) else {
+                throw fail("route \"\(candidate)\" must use lowercase letters, digits and hyphens.")
+            }
+            guard !BrowserInternalPage.reservedRoutes.contains(candidate) else {
+                throw fail("route \"\(candidate)\" is reserved for a built-in page.")
+            }
+            pageRoute = candidate
         }
         let activators: [Activator] = try spec.activate.map { item in
             if item.kind == "button" {
@@ -671,6 +713,9 @@ enum ComponentCatalog {
             if let edge = item.edge {
                 guard let parsed = PanelEdge(rawValue: edge) else { throw fail("hover edge must be left, right, top or bottom.") }
                 activator.edge = parsed
+            }
+            if opensAs == .page && (kind == .hover || kind == .when) {
+                throw fail("page components open as browser tabs and only support shortcut() activators.")
             }
             if kind == .shortcut, KeyShortcut(item.keys ?? "") == nil {
                 throw fail("shortcut \"\(item.keys ?? "")\" needs modifiers and one key, like \"cmd+shift+d\".")
@@ -728,7 +773,7 @@ enum ComponentCatalog {
         var definition = ComponentDefinition(
             type: spec.name, title: spec.title ?? spec.name, icon: spec.icon ?? "square.on.square",
             summary: spec.summary ?? source.lastPathComponent, props: props, activators: activators,
-            opensAs: opensAs, width: spec.width.map { CGFloat($0) }, height: spec.height.map { CGFloat($0) },
+            opensAs: opensAs, pageRoute: pageRoute, width: spec.width.map { CGFloat($0) }, height: spec.height.map { CGFloat($0) },
             source: source, parts: spec.parts ?? [], layout: spec.layout)
         definition.alwaysOpenOverride = spec.alwaysOpen
         definition.uses = uses
@@ -779,5 +824,22 @@ struct KeyShortcut: Equatable, Sendable {
 
     var display: String {
         (control ? "⌃" : "") + (option ? "⌥" : "") + (shift ? "⇧" : "") + (command ? "⌘" : "") + key.uppercased()
+    }
+
+    /// Formats a keyDown event as a shortcut string like `"cmd+shift+d"`, or nil if unsupported.
+    static func shortcutString(from event: NSEvent) -> String? {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard flags.contains(.command) || flags.contains(.control) || flags.contains(.option),
+              let raw = event.charactersIgnoringModifiers?.lowercased(), raw.count == 1,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let named = ["+": "plus", "-": "minus", "=": "equals"][raw] ?? raw
+        var parts: [String] = []
+        if flags.contains(.control) { parts.append("ctrl") }
+        if flags.contains(.option) { parts.append("opt") }
+        if flags.contains(.shift) { parts.append("shift") }
+        if flags.contains(.command) { parts.append("cmd") }
+        parts.append(named)
+        let candidate = parts.joined(separator: "+")
+        return KeyShortcut(candidate) != nil ? candidate : nil
     }
 }

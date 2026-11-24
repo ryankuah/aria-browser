@@ -64,9 +64,9 @@ struct LayoutEnvironment {
     var builtIn: (String, Axis) -> AnyView
     /// Draws a component background: "glass" or "solid", with a corner radius and which corners are rounded.
     var background: (String, CGFloat, String) -> AnyView
-    /// Runs an action. Takes the component it belongs to, the id of the piece that ran it,
-    /// and what happened, like the text typed or what was dropped.
-    var perform: (PieceAction, String, String, AnyJSON?) -> Void = { _, _, _, _ in }
+    /// Runs an action. Takes the component it belongs to, the enclosing host component in the window,
+    /// how it was triggered, and what happened, like the text typed or what was dropped.
+    var perform: (PieceAction, String, String, ActionOrigin, AnyJSON?) -> Void = { _, _, _, _, _ in }
     /// Whether a button's action has its component open, so the button shows as pressed.
     var isActive: (PieceAction) -> Bool = { _ in false }
     /// Keeps a component placed in the window open while a button inside it shows a popover.
@@ -332,7 +332,7 @@ struct PieceView: View {
                    minHeight: piece.minHeight.map { CGFloat($0) }, maxHeight: piece.maxHeight.map { CGFloat($0) })
             .frame(maxWidth: piece.grow && axis == .horizontal ? .infinity : nil,
                    maxHeight: piece.grow && axis == .vertical ? .infinity : nil)
-            .modifier(PieceDecoration(piece: piece, id: "\(node.id)/\(path)", component: node.type, environment: environment))
+            .modifier(PieceDecoration(piece: piece, id: "\(node.id)/\(path)", component: node.type, host: host, environment: environment))
             .background {
                 // The editor finds the pieces of a component's layout by these frames.
                 if environment.isPreview, let at = piece.at {
@@ -424,7 +424,7 @@ struct PieceView: View {
             .tint(color ?? environment.accent)
         case "switch":
             Toggle(isOn: Binding(get: { piece.on }, set: { value in
-                if let action = piece.action { environment.perform(action, node.type, "\(node.id)/\(path)", .bool(value)) }
+                if let action = piece.action { environment.perform(action, node.type, host, currentControlOrigin(), .bool(value)) }
             })) {
                 if let label = piece.label { Text(label).font(.system(size: CGFloat(piece.size ?? 12))) }
             }
@@ -432,7 +432,7 @@ struct PieceView: View {
             .controlSize(.mini)
             .disabled(!piece.enabled)
         case "textField":
-            PieceTextField(piece: piece, id: "\(node.id)/\(path)", component: node.type, environment: environment)
+            PieceTextField(piece: piece, id: "\(node.id)/\(path)", component: node.type, host: host, environment: environment)
         case "dragRegion":
             WindowDragHandle().frame(maxWidth: .infinity, maxHeight: .infinity)
         case "button":
@@ -543,6 +543,7 @@ private struct PieceDecoration: ViewModifier {
     let piece: Piece
     let id: String
     let component: String
+    let host: String
     let environment: LayoutEnvironment
 
     @Environment(\.ariaGroupHovered) private var groupHovered
@@ -578,13 +579,13 @@ private struct PieceDecoration: ViewModifier {
             }
             .modifier(ShapeIf(enabled: tappable || piece.drag != nil || piece.onDrop != nil || !piece.menu.isEmpty || tracksHover, shape: shape))
             .onTapGestureIf(tappable && !environment.isPreview) {
-                if let action = piece.action { environment.perform(action, component, id, nil) }
+                if let action = piece.action { environment.perform(action, component, host, .userAction, nil) }
             }
             .modifier(HelpIf(text: piece.kind == "button" ? nil : piece.help))
-            .modifier(MenuIf(items: piece.menu, run: { action in environment.perform(action, component, id, nil) }))
+            .modifier(MenuIf(items: piece.menu, run: { action in environment.perform(action, component, host, currentControlOrigin(), nil) }))
             .modifier(DragIf(payload: environment.isPreview ? nil : piece.drag))
             .modifier(DropIf(enabled: piece.onDrop != nil && !environment.isPreview, isTargeted: $isTargeted) { text in
-                if let action = piece.onDrop { environment.perform(action, component, id, .string(text)) }
+                if let action = piece.onDrop { environment.perform(action, component, host, .userAction, .string(text)) }
             })
             .modifier(HoverIf(enabled: tracksHover, isHovered: $isHovered))
             .environment(\.ariaGroupHovered, piece.hoverGroup ? isHovered : groupHovered)
@@ -691,6 +692,7 @@ struct PieceTextField: View {
     let piece: Piece
     let id: String
     let component: String
+    let host: String
     let environment: LayoutEnvironment
 
     @FocusState private var isFocused: Bool
@@ -721,7 +723,7 @@ struct PieceTextField: View {
             .background(WindowAccessor { latest.window = $0 })
             .disabled(!piece.enabled || environment.isPreview)
             .onSubmit {
-                if let action = piece.onSubmit { environment.perform(action, component, id, .string(text.wrappedValue)) }
+                if let action = piece.onSubmit { environment.perform(action, component, host, .userKey, .string(text.wrappedValue)) }
             }
             .onChange(of: text.wrappedValue) { _, value in
                 // However the text changed, typed or set by the component, suggestions follow it.
@@ -748,14 +750,14 @@ struct PieceTextField: View {
     private func change(_ value: String) {
         environment.setLocal(component, key, .string(value))
         if let suggest = piece.suggest { environment.setLocal(component, suggest, environment.suggest(value)) }
-        if let action = piece.onChange { environment.perform(action, component, id, .string(value)) }
+        if let action = piece.onChange { environment.perform(action, component, host, .inputChange, .string(value)) }
     }
 
     /// Arrow keys, Tab and Escape, which the field would otherwise keep for itself.
     private func installMonitor() {
         guard monitor == nil else { return }
         let latest = latest
-        let component = component, id = id
+        let component = component, host = host
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard latest.window?.isKeyWindow == true, let piece = latest.piece, let environment = latest.environment,
                   event.modifierFlags.intersection([.command, .option, .control]).isEmpty else { return event }
@@ -770,7 +772,7 @@ struct PieceTextField: View {
             }
             guard let name, let action = piece.onKey[name] else { return event }
             let value = environment.local[component]?[piece.bind ?? "text"]?.string ?? ""
-            environment.perform(action, component, id, .string(value))
+            environment.perform(action, component, host, .userKey, .string(value))
             return nil
         }
     }
@@ -798,7 +800,7 @@ struct PieceButton: View {
         let active = piece.active || isPopoverShown || piece.action.map(environment.isActive) == true
         let color = PieceColor.parse(piece.color, accent: environment.accent)
         Button {
-            if let action = piece.action { environment.perform(action, node.type, id, nil) }
+            if let action = piece.action { environment.perform(action, node.type, host, currentControlOrigin(), nil) }
             if !piece.popover.isEmpty { isPopoverShown.toggle() }
         } label: {
             HStack(spacing: 6) {
@@ -849,5 +851,16 @@ struct PieceButton: View {
         }
         .onChange(of: isPopoverShown) { _, shown in environment.hold(id, shown ? host : nil) }
         .onDisappear { if isPopoverShown { environment.hold(id, nil) } }
+    }
+}
+
+/// Distinguishes pointer clicks from keyboard activation of focused SwiftUI buttons, toggles, and menus.
+@MainActor
+private func currentControlOrigin() -> ActionOrigin {
+    switch NSApp.currentEvent?.type {
+    case .keyDown, .keyUp:
+        return .userKey
+    default:
+        return .userAction
     }
 }

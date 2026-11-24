@@ -27,7 +27,9 @@ private struct PanelPointerRegion: NSViewRepresentable {
 private struct BrowserContentView: View {
     @ObservedObject var tab: BrowserTab
     @ObservedObject var browser: BrowserState
+    @ObservedObject var layoutStore: LayoutStore
 
+    let layoutEnvironment: LayoutEnvironment
     let shouldMountWebView: Bool
     let webCornerRadius: CGFloat
     let occlusionRects: [CGRect]
@@ -44,6 +46,8 @@ private struct BrowserContentView: View {
                 BrowserInternalPageView(
                     page: page,
                     browser: browser,
+                    layoutStore: layoutStore,
+                    layoutEnvironment: layoutEnvironment,
                     onClose: {
                         browser.closeTab(id: tab.id)
                     }
@@ -85,14 +89,54 @@ private struct BrowserContentView: View {
 private struct BrowserInternalPageView: View {
     let page: BrowserInternalPage
     @ObservedObject var browser: BrowserState
+    @ObservedObject var layoutStore: LayoutStore
+    let layoutEnvironment: LayoutEnvironment
     let onClose: () -> Void
 
     var body: some View {
         switch page {
         case .settings:
             BrowserFullSettingsPage(browser: browser, onClose: onClose)
-        case .history:
-            BrowserHistoryPage(browser: browser, onClose: onClose)
+        case .component(let route):
+            ZStack {
+                BrowserChromeBackground(
+                    bezelStyle: browser.bezelStyle,
+                    cornerRadius: 0,
+                    effect: .liquidGlass(
+                        style: .regular,
+                        tintColor: NSColor.black.withAlphaComponent(0.16)
+                    ),
+                    accentColor: browser.accentNSColor
+                )
+                .ignoresSafeArea()
+
+                if let definition = layoutStore.userComponents.first(where: { $0.opensAs == .page && $0.pageRoute == route }) {
+                    ComponentView(
+                        node: LayoutNode(id: "page-\(definition.type)", type: definition.type),
+                        host: definition.type,
+                        axis: .vertical,
+                        fills: true,
+                        environment: layoutEnvironment
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "puzzlepiece.extension")
+                            .font(.system(size: 32, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("browser://\(route)")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text("No installed page add-on handles this address.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Button("Close Tab", action: onClose)
+                            .buttonStyle(.bordered)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onExitCommand(perform: onClose)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -103,6 +147,7 @@ struct BrowserWindowView: View {
     @ObservedObject var externalURLRouter: BrowserExternalURLRouter
 
     @ObservedObject private var layoutStore = LayoutStore.shared
+    @ObservedObject private var keybindStore = KeybindStore.shared
     @ObservedObject private var defaultBrowser = DefaultBrowserController.shared
     @StateObject private var runtime = ComponentRuntime()
     /// Components open because the pointer is over their hover area or over them,
@@ -114,10 +159,41 @@ struct BrowserWindowView: View {
     @State private var webViewOcclusionRootRects: [CGRect] = []
     @State private var externalURLRegistrationID: UUID?
     private let topChromeHeight: CGFloat = 6
+    private let nativeTitlebarChromeHeight: CGFloat = 28
     private let contentInset: CGFloat = 6
     private let shellCornerRadius: CGFloat = 20
     private var webCornerRadius: CGFloat {
         max(shellCornerRadius - contentInset, 0)
+    }
+
+    private var hasCustomWindowControls: Bool {
+        let placedViews = layoutStore.document.allNodes.filter {
+            $0.role == .view && $0.type != LayoutDocument.webViewType
+        }
+        guard !placedViews.isEmpty else { return false }
+        if !layoutStore.hasLoadedComponents {
+            return true
+        }
+        if !runtime.settled && placedViews.contains(where: { runtime.trees[$0.type] == nil }) {
+            return true
+        }
+        return placedViews.contains { node in
+            guard let definition = layoutStore.definition(for: node.type),
+                  definition.opensAs == .placed,
+                  let tree = runtime.trees[node.type],
+                  tree.containsVisible(kind: "windowControls") else { return false }
+            if isOpen(node.type) || definition.alwaysOpen { return true }
+            let isRoot = layoutStore.document.root.contains { $0.id == node.id }
+            return isRoot && (definition.activator(.hover) != nil || definition.activator(.shortcut) != nil)
+        }
+    }
+
+    private var showsNativeWindowControls: Bool {
+        !hasCustomWindowControls
+    }
+
+    private var effectiveTopChromeHeight: CGFloat {
+        showsNativeWindowControls ? nativeTitlebarChromeHeight : topChromeHeight
     }
 
     private var preferredColorScheme: ColorScheme? {
@@ -125,7 +201,15 @@ struct BrowserWindowView: View {
     }
 
     private var runtimeState: RuntimeState {
-        browser.addonState(isDefaultBrowser: defaultBrowser.isDefaultBrowser, uses: Set(layoutStore.userComponents.flatMap(\.uses)))
+        let uses = Set(layoutStore.userComponents.flatMap(\.uses))
+        let includeHistoryData = isEditingLayout || layoutStore.userComponents.contains {
+            $0.uses.contains("history") && (isPageTabOpen($0) || isOpen($0.type) || $0.activator(.when) != nil)
+        }
+        return browser.addonState(
+            isDefaultBrowser: defaultBrowser.isDefaultBrowser,
+            uses: uses,
+            includeHistoryData: includeHistoryData
+        )
     }
 
     private var componentProps: [String: [String: JSONValue]] {
@@ -141,9 +225,10 @@ struct BrowserWindowView: View {
     var body: some View {
         GeometryReader { proxy in
             let isElementFullscreenActive = browser.isElementFullscreenActive
-            let bounds = CGRect(x: contentInset, y: topChromeHeight,
+            let topInset = isElementFullscreenActive ? topChromeHeight : effectiveTopChromeHeight
+            let bounds = CGRect(x: contentInset, y: topInset,
                                 width: max(0, proxy.size.width - 2 * contentInset),
-                                height: max(0, proxy.size.height - topChromeHeight - contentInset))
+                                height: max(0, proxy.size.height - topInset - contentInset))
             let document = layoutStore.document
             let hidden = closedViews(in: document)
             let frames = WindowFrames(document, in: bounds, hidden: hidden) { natural($0) }
@@ -152,6 +237,7 @@ struct BrowserWindowView: View {
             let webSize = webRect.size
             let webRadius = document.props(of: LayoutDocument.webViewType)["cornerRadius"]?.number.map { CGFloat($0) }
                 ?? webCornerRadius
+            let liveEnvironment = layoutEnvironment(isPreview: false)
             ZStack(alignment: .topLeading) {
                 BrowserChromeBackground(
                     bezelStyle: browser.bezelStyle,
@@ -167,6 +253,8 @@ struct BrowserWindowView: View {
                         BrowserContentView(
                             tab: activeTab,
                             browser: browser,
+                            layoutStore: layoutStore,
+                            layoutEnvironment: liveEnvironment,
                             shouldMountWebView: browser.shouldMountWebView(for: activeTab),
                             webCornerRadius: webRadius,
                             occlusionRects: isElementFullscreenActive ? [] : webViewOcclusionRects(
@@ -192,7 +280,7 @@ struct BrowserWindowView: View {
                 if !isElementFullscreenActive {
                     // The window frame: it moves the window, and shows when the page is loading.
                     WindowDragHandle()
-                        .frame(width: proxy.size.width, height: topChromeHeight)
+                        .frame(width: proxy.size.width, height: topInset)
                         .contentShape(Rectangle())
 
                     if browser.activeTab?.isLoading == true {
@@ -203,7 +291,7 @@ struct BrowserWindowView: View {
                     }
 
                     LayoutWindowView(document: document, frames: frames, size: proxy.size,
-                                     environment: layoutEnvironment(isPreview: false), hidden: hidden,
+                                     environment: liveEnvironment, hidden: hidden,
                                      occludesWebView: true)
                         .zIndex(1)
 
@@ -223,6 +311,7 @@ struct BrowserWindowView: View {
                 if isEditingLayout {
                     LayoutEditor(
                         store: layoutStore, windowSize: proxy.size, contentBounds: bounds,
+                        showsNativeWindowControls: showsNativeWindowControls,
                         tab: browser.activeTab, state: runtimeState,
                         environment: layoutEnvironment(isPreview: true),
                         windowBackground: AnyView(
@@ -265,7 +354,8 @@ struct BrowserWindowView: View {
                 WindowAccessor.configureBrowserWindow(
                     window,
                     bezelStyle: browser.bezelStyle,
-                    accentColor: browser.accentNSColor
+                    accentColor: browser.accentNSColor,
+                    hidesStandardWindowButtons: !showsNativeWindowControls
                 )
                 windowReference.update(window)
                 externalURLRegistrationID = externalURLRouter.register(
@@ -277,13 +367,24 @@ struct BrowserWindowView: View {
         )
         // Menu commands go through components first, so one can take them over.
         .focusedSceneValue(\.browserCommandActions, BrowserCommandActions(
-            customizeLayout: { isEditingLayout = true },
-            run: { runCommand($0) }
+            hasFindQuery: !browser.findQuery.isEmpty,
+            run: { runCommand($0, origin: .userAction) }
         ))
         .task(id: renderInput) { [input = renderInput] in await runtime.update(input) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            layoutStore.reloadConfigIfErrored()
             layoutStore.reloadComponents()
+            keybindStore.reload()
             defaultBrowser.refresh()
+        }
+        .onChange(of: layoutStore.document) { _, _ in
+            for definition in layoutStore.userComponents where !layoutStore.isActive(definition) {
+                if runtime.toggled.contains(definition.type) {
+                    runtime.close(definition.type)
+                }
+                pendingHoverClose.removeValue(forKey: definition.type)?.cancel()
+                hovered.remove(definition.type)
+            }
         }
         .onAppear {
             defaultBrowser.refresh()
@@ -335,9 +436,12 @@ struct BrowserWindowView: View {
             return
         }
 
-        // Keys come from component files: their `keys`, and their shortcut() activators.
+        // Keys come from active component files (`keys` and `shortcut()` activators),
+        // falling back to Aria's customizable built-in keybinds.
         commandKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard windowReference.window?.isKeyWindow == true, !isEditingLayout else {
+            guard windowReference.window?.isKeyWindow == true,
+                  !isEditingLayout,
+                  !keybindStore.isRecording(in: windowReference.window) else {
                 return event
             }
 
@@ -348,17 +452,23 @@ struct BrowserWindowView: View {
                 return nil
             }
 
-            for definition in layoutStore.userComponents {
+            for definition in layoutStore.activeComponents {
                 if let binding = definition.keys.first(where: { $0.shortcut.matches(event) }) {
-                    perform(binding.action, in: definition.type, opener: "keys", event: nil)
+                    perform(binding.action, in: definition.type, host: definition.type, origin: .userKey, event: nil)
                     return nil
                 }
                 for activator in definition.activators where activator.kind == .shortcut {
                     if let shortcut = KeyShortcut(activator.keys ?? ""), shortcut.matches(event) {
-                        runtime.toggle(definition.type)
+                        perform(PieceAction(kind: .toggle, target: definition.type), in: definition.type,
+                                host: definition.type, origin: .userKey, event: nil)
                         return nil
                     }
                 }
+            }
+
+            if let binding = keybindStore.matching(event), canRunCommand(binding.command, arg: binding.arg) {
+                runCommand(binding.command, binding.arg, from: "", host: "", origin: .userKey)
+                return nil
             }
             return event
         }
@@ -384,28 +494,79 @@ struct BrowserWindowView: View {
         layoutStore.definition(for: node.type)?.natural(node.role) ?? CGSize(width: 240, height: 200)
     }
 
+    private func isPageTabOpen(_ definition: ComponentDefinition) -> Bool {
+        guard definition.opensAs == .page else { return false }
+        return browser.tabs.contains { tab in
+            if case .component(let route) = BrowserInternalPage.page(for: tab.url) {
+                return route == definition.pageRoute
+            }
+            return false
+        }
+    }
+
+    private func isPageTabActive(_ definition: ComponentDefinition) -> Bool {
+        guard definition.opensAs == .page,
+              case .component(let route) = BrowserInternalPage.page(for: browser.activeTab?.url) else {
+            return false
+        }
+        return route == definition.pageRoute
+    }
+
+    /// Resolves the window-level root view enclosing a slotted component (e.g. Sidebar for DownloadsPanel),
+    /// so opening a slotted panel via keybind also opens its enclosing container.
+    private func enclosingHost(for type: String) -> String? {
+        for root in layoutStore.document.root where root.role == .view && root.type != type {
+            if root.flattened.dropFirst().contains(where: { $0.role == .view && $0.type == type }) {
+                return root.type
+            }
+        }
+        return nil
+    }
+
     /// Whether a component is open: always, by its button or shortcut, by a when() rule,
-    /// while the pointer is over its hover area or over it, or while something it opened is.
+    /// while the pointer is over its hover area or over it, while something it opened is,
+    /// or (for page components) while any tab displays its `browser://<route>` page.
     private func isOpen(_ name: String) -> Bool {
-        guard runtime.trees[name] != nil, let definition = layoutStore.definition(for: name), definition.opensAs != .nowhere else { return false }
-        return definition.alwaysOpen || runtime.toggled.contains(name) || runtime.conditions[name] == true
-            || hovered.contains(name) || runtime.parents.values.contains(name)
-            || runtime.holds.values.contains(name)
+        guard let definition = layoutStore.definition(for: name) else { return false }
+        switch definition.opensAs {
+        case .nowhere:
+            return false
+        case .page:
+            return runtime.trees[name] != nil && isPageTabOpen(definition)
+        case .placed:
+            guard runtime.trees[name] != nil, layoutStore.isActive(definition) else { return false }
+            return definition.alwaysOpen || runtime.toggled.contains(name) || runtime.conditions[name] == true
+                || hovered.contains(name) || runtime.parents.values.contains(name)
+                || runtime.holds.values.contains(name)
+        case .overlay:
+            guard runtime.trees[name] != nil else { return false }
+            return definition.alwaysOpen || runtime.toggled.contains(name) || runtime.conditions[name] == true
+                || hovered.contains(name) || runtime.parents.values.contains(name)
+                || runtime.holds.values.contains(name)
+        }
     }
 
     /// Every component that is open right now.
     private var openComponents: Set<String> {
-        Set(layoutStore.userComponents.map(\.type).filter(isOpen))
+        Set(layoutStore.activeComponents.map(\.type).filter(isOpen))
     }
 
     /// Runs components' onOpen and onClose, and puts closed components back to their starting state.
     private func componentsChanged(from before: Set<String>, to after: Set<String>) {
         for name in after.subtracting(before) {
-            if let hook = layoutStore.definition(for: name)?.onOpen { perform(hook, in: name, opener: "onOpen", event: nil) }
+            let definition = layoutStore.definition(for: name)
+            if definition?.uses.contains("history") == true {
+                browser.refreshHistoryEntries()
+            }
+            if let hook = definition?.onOpen {
+                perform(hook, in: name, host: name, origin: .lifecycle, event: nil)
+            }
         }
         for name in before.subtracting(after) {
             runtime.resetLocal(name)
-            if let hook = layoutStore.definition(for: name)?.onClose { perform(hook, in: name, opener: "onClose", event: nil) }
+            if let hook = layoutStore.definition(for: name)?.onClose {
+                perform(hook, in: name, host: name, origin: .lifecycle, event: nil)
+            }
             // Panels opened inside a component's slots close with it.
             for node in layoutStore.document.root where node.type == name {
                 for child in node.flattened.dropFirst() where runtime.toggled.contains(child.type) {
@@ -435,23 +596,91 @@ struct BrowserWindowView: View {
             .fixedSize(horizontal: definition.width == nil, vertical: definition.height == nil)
     }
 
-    /// Runs an action from `component`. `event` is what happened, like the text typed.
-    private func perform(_ action: PieceAction, in component: String, opener: String, event: AnyJSON?, handled: Set<String> = []) {
+    /// Finds the active component that handles `command`, prioritizing placed views frontmost-first.
+    private func activeHandler(for command: String, excluding component: String) -> ComponentDefinition? {
+        let active = layoutStore.activeComponents.filter { $0.type != component && $0.handles[command] != nil }
+        guard !active.isEmpty else { return nil }
+        let byType = Dictionary(uniqueKeysWithValues: active.map { ($0.type, $0) })
+        for node in layoutStore.document.root.reversed() {
+            for sub in node.flattened.reversed() where sub.role == .view {
+                if let match = byType[sub.type] { return match }
+            }
+        }
+        return active.first
+    }
+
+    /// Whether a built-in keybind command can run right now, so add-on-only shortcuts pass through
+    /// to web pages when no active component handles them.
+    private func canRunCommand(_ command: String, arg: AnyJSON?) -> Bool {
+        if AriaSDK.Policy.addonOnlyCommands.contains(command) {
+            return activeHandler(for: command, excluding: "") != nil
+        }
+        if command == "findNext" || command == "findPrevious" {
+            return activeHandler(for: command, excluding: "") != nil && !browser.findQuery.isEmpty
+        }
+        return true
+    }
+
+    /// Whether a button's action corresponds to a currently-open component.
+    private func isActionActive(_ action: PieceAction) -> Bool {
+        if action.kind == .toggle && !action.target.isEmpty {
+            if let definition = layoutStore.definition(for: action.target), definition.opensAs == .page {
+                return isPageTabActive(definition)
+            }
+            return isOpen(action.target)
+        }
+        if action.kind == .command,
+           let handler = activeHandler(for: action.target, excluding: "") {
+            if handler.opensAs == .page {
+                return isPageTabActive(handler)
+            }
+            return isOpen(handler.type)
+        }
+        return false
+    }
+
+    /// Runs an action from `component`. `host` is the enclosing window-level component (kept open while
+    /// a child opened from its slot stays open). `origin` gates sensitive host actions.
+    private func perform(_ action: PieceAction, in component: String, host: String, origin: ActionOrigin,
+                         event: AnyJSON?, handled: Set<String> = []) {
         let name = action.target.isEmpty ? component : action.target
-        // A component opened from inside another keeps that one open until it closes.
-        let parent = component.isEmpty || name == component ? nil : component
+        let ownerHost = host.isEmpty ? component : host
+        // A component opened from inside another keeps its enclosing host open until it closes.
+        // When opened via keybind/menu (no enclosing host passed), resolve the placed root that slots it.
+        let explicitParent = ownerHost.isEmpty || name == ownerHost ? nil : ownerHost
+        let parent = explicitParent ?? enclosingHost(for: name)
         switch action.kind {
         case .open, .toggle:
-            guard layoutStore.definition(for: name) != nil else {
+            guard let definition = layoutStore.definition(for: name) else {
                 runtime.report(component, "There’s no component called \(name).")
                 return
             }
-            if action.kind == .open { runtime.open(name, in: parent) }
-            else { runtime.toggle(name, in: parent) }
+            switch definition.opensAs {
+            case .nowhere:
+                return
+            case .page:
+                let page = BrowserInternalPage.component(route: definition.pageRoute)
+                if action.kind == .toggle && isPageTabActive(definition) {
+                    browser.closeInternalPage(page)
+                } else {
+                    openInternalPage(page)
+                }
+            case .placed:
+                guard layoutStore.isActive(definition) else { return }
+                if action.kind == .open { runtime.open(name, in: parent) }
+                else { runtime.toggle(name, in: parent) }
+            case .overlay:
+                if action.kind == .open { runtime.open(name, in: parent) }
+                else { runtime.toggle(name, in: parent) }
+            }
         case .close:
-            runtime.close(name)
+            if let definition = layoutStore.definition(for: name), definition.opensAs == .page {
+                browser.closeInternalPage(.component(route: definition.pageRoute))
+            } else {
+                runtime.close(name)
+            }
         case .command:
-            runCommand(action.target, action.arg ?? event, from: component, handled: handled)
+            runCommand(action.target, action.arg ?? event, from: component, host: ownerHost, origin: origin, handled: handled)
         case .openTab:
             _ = browser.openNewTab(from: action.target.isEmpty ? event?.string ?? "" : action.target)
         case .navigate:
@@ -462,25 +691,28 @@ struct BrowserWindowView: View {
         case .fn:
             Task {
                 for next in await runtime.call(component, action, event: event) where next.kind != .fn {
-                    perform(next, in: component, opener: opener, event: nil, handled: handled)
+                    perform(next, in: component, host: host, origin: origin, event: nil, handled: handled)
                 }
             }
         }
     }
 
-    /// Runs a command. A component that `handles` it runs instead, unless that component
-    /// is the one asking: then Aria does it, so a component can take over a command and
-    /// still use it.
-    private func runCommand(_ command: String, _ arg: AnyJSON? = nil, from component: String = "", handled: Set<String> = []) {
-        if !handled.contains(command),
+    /// Runs a command. Security policy runs first; then an active component that `handles` it runs
+    /// (unless host-protected or the component itself is calling through to Aria's SDK).
+    private func runCommand(_ command: String, _ arg: AnyJSON? = nil, from component: String = "",
+                            host: String = "", origin: ActionOrigin = .userAction, handled: Set<String> = []) {
+        guard AriaSDK.Policy.isAllowed(command, origin: origin) else {
+            return
+        }
+        if AriaSDK.Policy.allowsAddonOverride(command, from: component),
+           !handled.contains(command),
            layoutStore.definition(for: component)?.handles[command] == nil,
-           let handler = layoutStore.userComponents.first(where: { $0.type != component && $0.handles[command] != nil }),
+           let handler = activeHandler(for: command, excluding: component),
            let action = handler.handles[command] {
-            perform(action, in: handler.type, opener: "handles", event: arg, handled: handled.union([command]))
+            perform(action, in: handler.type, host: host, origin: origin, event: arg, handled: handled.union([command]))
             return
         }
         switch command {
-        case "history": openInternalPage(.history)
         case "settings": openInternalPage(.settings)
         case "customize": isEditingLayout = true
         default:
@@ -501,8 +733,10 @@ struct BrowserWindowView: View {
             background: { style, radius, corners in
                 AnyView(containerBackground(style, radius: radius, corners: corners, isPreview: isPreview))
             },
-            perform: { action, component, opener, event in perform(action, in: component, opener: opener, event: event) },
-            isActive: { action in action.kind == .toggle && !action.target.isEmpty && isOpen(action.target) },
+            perform: { action, component, host, origin, event in
+                perform(action, in: component, host: host, origin: origin, event: event)
+            },
+            isActive: { action in isActionActive(action) },
             hold: { button, host in runtime.hold(button, host: host) },
             isOpen: { isOpen($0) },
             local: Dictionary(uniqueKeysWithValues: layoutStore.userComponents.map { ($0.type, runtime.localState($0.type)) }),
