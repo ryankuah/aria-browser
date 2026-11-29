@@ -1,6 +1,40 @@
 import Foundation
 import os
 
+enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case general
+    case layout
+    case pages
+    case keybinds
+    case profiles
+
+    static func resolve(_ route: String?) -> Self {
+        return route.flatMap(Self.init(rawValue:)) ?? .general
+    }
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .layout: "Layout"
+        case .pages: "Pages"
+        case .keybinds: "Keybinds"
+        case .profiles: "Profiles"
+        }
+    }
+
+    var iconSystemName: String {
+        switch self {
+        case .general: "gearshape"
+        case .layout: "rectangle.3.group"
+        case .pages: "doc.on.doc"
+        case .keybinds: "command"
+        case .profiles: "person.2"
+        }
+    }
+}
+
 struct RegisteredComponentPage: Equatable, Sendable {
     let route: String
     let componentType: String
@@ -9,11 +43,12 @@ struct RegisteredComponentPage: Equatable, Sendable {
 }
 
 enum BrowserInternalPage: Equatable, Hashable, Sendable {
-    case settings
+    case settings(section: BrowserSettingsSection)
     case component(route: String)
 
     static let scheme = "browser"
     static let reservedRoutes: Set<String> = ["settings", "preferences"]
+    static let settings = BrowserInternalPage.settings(section: .general)
 
     private static let registeredPagesLock = OSAllocatedUnfairLock(initialState: [String: RegisteredComponentPage]())
 
@@ -39,10 +74,15 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
         value.range(of: "^[a-z0-9][a-z0-9-]*$", options: .regularExpression) != nil
     }
 
+    var isSettings: Bool {
+        if case .settings = self { return true }
+        return false
+    }
+
     var route: String {
         switch self {
-        case .settings:
-            return "settings"
+        case .settings(let section):
+            return section == .general ? "settings" : "settings/\(section.rawValue)"
         case .component(let route):
             return route
         }
@@ -54,8 +94,8 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
 
     var title: String {
         switch self {
-        case .settings:
-            return "Settings"
+        case .settings(let section):
+            return section == .general ? "Settings" : "Settings — \(section.title)"
         case .component(let route):
             return Self.registeredPage(for: route)?.title ?? route.capitalized
         }
@@ -63,8 +103,8 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
 
     var iconSystemName: String {
         switch self {
-        case .settings:
-            return "gearshape"
+        case .settings(let section):
+            return section.iconSystemName
         case .component(let route):
             return Self.registeredPage(for: route)?.iconSystemName ?? "doc.richtext"
         }
@@ -86,21 +126,22 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
         }
 
         let host = url.host()?.lowercased()
-        let path = url.path
+        let pathParts = url.path
             .split(separator: "/")
-            .first
-            .map(String.init)?
-            .lowercased()
-        guard let rawPage = host?.isEmpty == false ? host : path, !rawPage.isEmpty else {
+            .map { String($0).lowercased() }
+
+        let primary = (host?.isEmpty == false ? host : pathParts.first) ?? ""
+        guard !primary.isEmpty else {
             return nil
         }
 
-        switch rawPage {
-        case "settings", "preferences":
-            return .settings
-        default:
-            return isValidRouteSlug(rawPage) ? .component(route: rawPage) : nil
+        if primary == "settings" || primary == "preferences" {
+            let subroute = (host?.isEmpty == false ? pathParts.first : pathParts.dropFirst().first) ?? ""
+            let section = BrowserSettingsSection.resolve(subroute)
+            return .settings(section: section)
         }
+
+        return isValidRouteSlug(primary) ? .component(route: primary) : nil
     }
 
     static func url(from address: String) -> URL? {

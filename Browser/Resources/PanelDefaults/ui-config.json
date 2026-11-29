@@ -1,15 +1,861 @@
 {
-  "version": 8,
+  "version": 14,
   "root": [
+    {"id": "web", "type": "WebView", "layout": {"left": 0, "top": 0, "right": 0, "bottom": 0}},
     {
-      "id": "web",
-      "type": "WebView",
-      "layout": {
-        "left": 0,
-        "top": 0,
-        "right": 0,
-        "bottom": 0
-      }
+      "id": "sidebar",
+      "type": "Panel",
+      "layout": {"left": 0, "top": 0, "bottom": 0, "width": 236},
+      "panel": {
+        "title": "Sidebar",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "glass",
+        "border": "right",
+        "closeDelay": 0.1,
+        "cornerRadius": 14,
+        "corners": "left",
+        "keybinds": ["cmd+shift+s"],
+        "slideFrom": "left",
+        "triggers": ["hover", "keybind"]
+      },
+      "children": [
+        {
+          "id": "sidebar-hover",
+          "type": "panel:sidebar",
+          "role": "hover",
+          "layout": {"left": 0, "top": 0, "bottom": 0, "width": 6}
+        },
+        {
+          "id": "traffic-lights",
+          "type": "TrafficLights",
+          "layout": {"left": 16, "top": 19, "width": 54, "height": 14}
+        },
+        {
+          "id": "back",
+          "type": "Button",
+          "title": "Back",
+          "layout": {"top": 12, "right": 76, "width": 28, "height": 28},
+          "props": {"action": "back"}
+        },
+        {
+          "id": "forward",
+          "type": "Button",
+          "title": "Forward",
+          "layout": {"top": 12, "right": 44, "width": 28, "height": 28},
+          "props": {"action": "forward"}
+        },
+        {
+          "id": "reload",
+          "type": "Button",
+          "title": "Reload",
+          "layout": {"top": 12, "right": 12, "width": 28, "height": 28},
+          "props": {"action": "reload"}
+        },
+        {
+          "id": "address-btn",
+          "type": "Button",
+          "title": "Address button",
+          "layout": {"left": 10, "top": 52, "right": 10, "height": 34},
+          "props": {"action": "editAddress", "content": "address", "style": "address"}
+        },
+        {
+          "id": "bookmarks",
+          "type": "ItemList",
+          "title": "Bookmarks",
+          "layout": {"left": 10, "top": 98, "right": 10, "height": 106},
+          "list": {
+            "source": "bookmarks",
+            "grow": "down",
+            "columns": 3,
+            "animation": "slide",
+            "background": "none",
+            "border": "none",
+            "cornerRadius": 14,
+            "limit": 200,
+            "newestFirst": true,
+            "padding": 0,
+            "spacing": 10
+          },
+          "children": [
+            {
+              "id": "bookmarks-empty",
+              "type": "Section",
+              "section": {"height": 48, "show": "empty", "position": "below"},
+              "children": [
+                {
+                  "id": "bookmarks-empty-text",
+                  "type": "Text",
+                  "layout": {"left": 4, "right": 4, "height": 16},
+                  "props": {
+                    "color": "secondary",
+                    "content": "text",
+                    "size": 11,
+                    "text": "Drag a tab here to bookmark it"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "bookmarks-bookmark",
+              "type": "Item",
+              "item": {"height": 48, "kind": "bookmark", "background": "subtle", "border": "none", "cornerRadius": 8},
+              "children": [
+                {"id": "bookmarks-bookmark-favicon", "type": "ItemFavicon", "layout": {"width": 20, "height": 20}}
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tabs",
+          "type": "ItemList",
+          "title": "Tabs",
+          "layout": {"left": 10, "top": 216, "right": 10, "bottom": 52},
+          "list": {
+            "source": "tabs",
+            "grow": "down",
+            "animation": "slide",
+            "background": "none",
+            "border": "none",
+            "cornerRadius": 14,
+            "limit": 500,
+            "newestFirst": true,
+            "padding": 0,
+            "spacing": 2
+          },
+          "children": [
+            {
+              "id": "tabs-tab",
+              "type": "Item",
+              "item": {"height": 34, "kind": "tab", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {"id": "tabs-tab-favicon", "type": "ItemFavicon", "layout": {"left": 8, "width": 16, "height": 16}},
+                {"id": "tabs-tab-title", "type": "ItemTitle", "layout": {"left": 32, "right": 52, "height": 16}},
+                {"id": "tabs-tab-icon", "type": "ItemIcon", "layout": {"right": 30, "width": 16, "height": 16}},
+                {"id": "tabs-tab-dismiss", "type": "ItemDismiss", "layout": {"right": 8, "width": 16, "height": 16}}
+              ]
+            }
+          ]
+        },
+        {
+          "id": "history",
+          "type": "Button",
+          "title": "History",
+          "layout": {"right": 76, "bottom": 12, "width": 28, "height": 28},
+          "props": {"action": "history"}
+        },
+        {
+          "id": "downloads-btn",
+          "type": "panel:downloads-panel",
+          "role": "button",
+          "layout": {"right": 44, "bottom": 12, "width": 28, "height": 28}
+        },
+        {
+          "id": "settings-btn",
+          "type": "panel:quick-settings",
+          "role": "button",
+          "layout": {"right": 12, "bottom": 12, "width": 28, "height": 28}
+        }
+      ]
+    },
+    {
+      "id": "address-panel",
+      "type": "Panel",
+      "layout": {"top": 72, "width": 500, "height": 320},
+      "panel": {
+        "title": "Address",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "none",
+        "border": "outline",
+        "cornerRadius": 12,
+        "corners": "all",
+        "slideFrom": "top"
+      },
+      "children": [
+        {
+          "id": "address-suggestions",
+          "type": "ItemList",
+          "layout": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+          "list": {
+            "source": "suggestions",
+            "grow": "down",
+            "animation": "slide",
+            "background": "glass",
+            "border": "none",
+            "cornerRadius": 14,
+            "limit": 8,
+            "newestFirst": true,
+            "padding": 4,
+            "spacing": 2
+          },
+          "children": [
+            {
+              "id": "address-header",
+              "type": "Section",
+              "section": {"height": 54, "show": "always", "position": "above"},
+              "children": [
+                {
+                  "id": "address-field",
+                  "type": "Field",
+                  "title": "Address prompt",
+                  "layout": {"left": 0, "top": 2, "right": 0, "height": 46},
+                  "props": {
+                    "content": "address",
+                    "linked": "list:suggestions",
+                    "showIcon": true,
+                    "size": 18,
+                    "style": "prominent"
+                  }
+                },
+                {
+                  "id": "address-divider",
+                  "type": "Divider",
+                  "title": "Divider",
+                  "layout": {"left": 8, "right": 8, "bottom": 0, "height": 6},
+                  "props": {"direction": "horizontal"}
+                }
+              ]
+            },
+            {
+              "id": "address-suggestions-tab",
+              "type": "Item",
+              "item": {"height": 46, "kind": "tab", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {
+                  "id": "address-suggestions-tab-favicon",
+                  "type": "ItemFavicon",
+                  "layout": {"left": 8, "top": 8, "width": 30, "height": 30}
+                },
+                {
+                  "id": "address-suggestions-tab-title",
+                  "type": "ItemTitle",
+                  "layout": {"left": 48, "top": 6, "right": 132, "height": 18}
+                },
+                {
+                  "id": "address-suggestions-tab-message",
+                  "type": "ItemMessage",
+                  "layout": {"left": 48, "top": 25, "right": 132, "height": 14}
+                },
+                {
+                  "id": "address-suggestions-tab-badge",
+                  "type": "ItemBadge",
+                  "layout": {"top": 15, "right": 46, "width": 80, "height": 16}
+                },
+                {
+                  "id": "address-suggestions-tab-icon",
+                  "type": "ItemIcon",
+                  "layout": {"top": 8, "right": 8, "width": 30, "height": 30}
+                }
+              ]
+            },
+            {
+              "id": "address-suggestions-bookmark",
+              "type": "Item",
+              "item": {"height": 46, "kind": "bookmark", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {
+                  "id": "address-suggestions-bookmark-favicon",
+                  "type": "ItemFavicon",
+                  "layout": {"left": 8, "top": 8, "width": 30, "height": 30}
+                },
+                {
+                  "id": "address-suggestions-bookmark-title",
+                  "type": "ItemTitle",
+                  "layout": {"left": 48, "top": 6, "right": 132, "height": 18}
+                },
+                {
+                  "id": "address-suggestions-bookmark-message",
+                  "type": "ItemMessage",
+                  "layout": {"left": 48, "top": 25, "right": 132, "height": 14}
+                },
+                {
+                  "id": "address-suggestions-bookmark-badge",
+                  "type": "ItemBadge",
+                  "layout": {"top": 15, "right": 46, "width": 80, "height": 16}
+                },
+                {
+                  "id": "address-suggestions-bookmark-icon",
+                  "type": "ItemIcon",
+                  "layout": {"top": 8, "right": 8, "width": 30, "height": 30}
+                }
+              ]
+            },
+            {
+              "id": "address-suggestions-page",
+              "type": "Item",
+              "item": {"height": 46, "kind": "page", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {
+                  "id": "address-suggestions-page-favicon",
+                  "type": "ItemFavicon",
+                  "layout": {"left": 8, "top": 8, "width": 30, "height": 30}
+                },
+                {
+                  "id": "address-suggestions-page-title",
+                  "type": "ItemTitle",
+                  "layout": {"left": 48, "top": 6, "right": 132, "height": 18}
+                },
+                {
+                  "id": "address-suggestions-page-message",
+                  "type": "ItemMessage",
+                  "layout": {"left": 48, "top": 25, "right": 132, "height": 14}
+                },
+                {
+                  "id": "address-suggestions-page-badge",
+                  "type": "ItemBadge",
+                  "layout": {"top": 15, "right": 46, "width": 80, "height": 16}
+                },
+                {
+                  "id": "address-suggestions-page-icon",
+                  "type": "ItemIcon",
+                  "layout": {"top": 8, "right": 8, "width": 30, "height": 30}
+                }
+              ]
+            },
+            {
+              "id": "address-suggestions-search",
+              "type": "Item",
+              "item": {"height": 46, "kind": "search", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {
+                  "id": "address-suggestions-search-icon",
+                  "type": "ItemIcon",
+                  "layout": {"left": 8, "top": 8, "width": 30, "height": 30}
+                },
+                {
+                  "id": "address-suggestions-search-title",
+                  "type": "ItemTitle",
+                  "layout": {"left": 48, "top": 14, "right": 12, "height": 18}
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "downloads-panel",
+      "type": "Panel",
+      "layout": {"left": 248, "bottom": 12, "width": 280, "height": 300},
+      "panel": {
+        "title": "Downloads",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "none",
+        "border": "outline",
+        "cornerRadius": 10,
+        "corners": "all",
+        "icon": "arrow.down.circle",
+        "slideFrom": "bottom",
+        "triggers": ["button"]
+      },
+      "children": [
+        {
+          "id": "downloads-list",
+          "type": "ItemList",
+          "layout": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+          "list": {
+            "source": "downloads",
+            "grow": "up",
+            "animation": "slide",
+            "background": "glass",
+            "border": "none",
+            "cornerRadius": 14,
+            "limit": 30,
+            "newestFirst": true,
+            "padding": 4,
+            "spacing": 2
+          },
+          "children": [
+            {
+              "id": "downloads-header",
+              "type": "Section",
+              "section": {"height": 38, "show": "always", "position": "above"},
+              "children": [
+                {
+                  "id": "downloads-title",
+                  "type": "Text",
+                  "title": "Downloads heading",
+                  "layout": {"left": 6, "top": 6, "right": 64, "height": 22},
+                  "props": {"content": "text", "size": 12, "text": "Downloads", "weight": "semibold"}
+                },
+                {
+                  "id": "downloads-reveal",
+                  "type": "Button",
+                  "title": "Latest download",
+                  "layout": {"top": 4, "right": 32, "width": 26, "height": 26},
+                  "props": {"action": "revealLatestDownload", "size": 11}
+                },
+                {
+                  "id": "downloads-folder",
+                  "type": "Button",
+                  "title": "Downloads folder",
+                  "layout": {"top": 4, "right": 2, "width": 26, "height": 26},
+                  "props": {"action": "downloadsFolder", "size": 11}
+                },
+                {
+                  "id": "downloads-divider",
+                  "type": "Divider",
+                  "title": "Divider",
+                  "layout": {"left": 4, "right": 4, "bottom": 0, "height": 6},
+                  "props": {"direction": "horizontal"}
+                }
+              ]
+            },
+            {
+              "id": "downloads-empty",
+              "type": "Section",
+              "section": {"height": 44, "show": "empty", "position": "below"},
+              "children": [
+                {
+                  "id": "downloads-empty-text",
+                  "type": "Text",
+                  "layout": {"left": 6, "top": 12, "right": 6, "height": 20},
+                  "props": {"color": "secondary", "content": "text", "size": 12, "text": "No downloads yet"}
+                }
+              ]
+            },
+            {
+              "id": "downloads-list-download",
+              "type": "Item",
+              "item": {"height": 50, "kind": "download", "background": "none", "border": "none", "cornerRadius": 8},
+              "children": [
+                {
+                  "id": "downloads-list-download-icon",
+                  "type": "ItemIcon",
+                  "layout": {"left": 6, "top": 12, "width": 22, "height": 22}
+                },
+                {
+                  "id": "downloads-list-download-title",
+                  "type": "ItemTitle",
+                  "layout": {"left": 36, "top": 8, "right": 104, "height": 16}
+                },
+                {
+                  "id": "downloads-list-download-message",
+                  "type": "ItemMessage",
+                  "layout": {"left": 36, "top": 26, "right": 104, "height": 14}
+                },
+                {
+                  "id": "downloads-list-download-progress",
+                  "type": "ItemProgress",
+                  "layout": {"left": 36, "right": 8, "bottom": 5, "height": 4}
+                },
+                {
+                  "id": "downloads-list-download-actions",
+                  "type": "ItemActions",
+                  "layout": {"top": 12, "right": 6, "width": 96, "height": 22}
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "quick-settings",
+      "type": "Panel",
+      "layout": {"left": 540, "bottom": 12, "width": 280, "height": 300},
+      "panel": {
+        "title": "Quick settings",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "glass",
+        "border": "outline",
+        "cornerRadius": 10,
+        "corners": "all",
+        "icon": "gearshape",
+        "slideFrom": "bottom",
+        "triggers": ["button"]
+      },
+      "children": [
+        {
+          "id": "qs-title",
+          "type": "Text",
+          "title": "Settings heading",
+          "layout": {"left": 10, "top": 8, "right": 40, "height": 22},
+          "props": {"content": "text", "size": 12, "text": "Settings", "weight": "semibold"}
+        },
+        {
+          "id": "qs-full",
+          "type": "Button",
+          "title": "Settings",
+          "layout": {"top": 6, "right": 6, "width": 26, "height": 26},
+          "props": {"action": "settings", "icon": "arrow.up.forward.app", "size": 11}
+        },
+        {
+          "id": "qs-divider",
+          "type": "Divider",
+          "title": "Divider",
+          "layout": {"left": 8, "top": 34, "right": 8, "height": 8},
+          "props": {"direction": "horizontal"}
+        },
+        {
+          "id": "qs-bezel-label",
+          "type": "Text",
+          "title": "Bezel style label",
+          "layout": {"left": 10, "top": 46, "right": 10, "height": 16},
+          "props": {"color": "secondary", "content": "text", "size": 11, "text": "Bezel Style", "weight": "medium"}
+        },
+        {
+          "id": "qs-bezel",
+          "type": "Picker",
+          "title": "Bezel style",
+          "layout": {"left": 10, "top": 66, "right": 10, "height": 30},
+          "props": {"content": "bezel style", "direction": "row"}
+        },
+        {
+          "id": "qs-profile-label",
+          "type": "Text",
+          "title": "Profile label",
+          "layout": {"left": 10, "top": 108, "right": 10, "height": 16},
+          "props": {"color": "secondary", "content": "text", "size": 11, "text": "Profile", "weight": "medium"}
+        },
+        {
+          "id": "qs-profile",
+          "type": "Picker",
+          "title": "Profile",
+          "layout": {"left": 10, "top": 128, "right": 10, "height": 30},
+          "props": {"content": "profile", "direction": "row"}
+        },
+        {
+          "id": "qs-site-label",
+          "type": "Text",
+          "title": "This site label",
+          "layout": {"left": 10, "top": 170, "right": 10, "height": 16},
+          "props": {"color": "secondary", "content": "text", "size": 11, "text": "This Site", "weight": "medium"}
+        },
+        {
+          "id": "qs-camera",
+          "type": "Button",
+          "title": "Camera",
+          "layout": {"left": 10, "top": 190, "width": 126, "height": 28},
+          "props": {"action": "camera", "content": "icon and label", "style": "pill"}
+        },
+        {
+          "id": "qs-mic",
+          "type": "Button",
+          "title": "Microphone",
+          "layout": {"top": 190, "right": 10, "width": 126, "height": 28},
+          "props": {"action": "microphone", "content": "icon and label", "style": "pill"}
+        },
+        {
+          "id": "qs-default",
+          "type": "Button",
+          "title": "Make default browser",
+          "layout": {"left": 10, "right": 10, "bottom": 12, "height": 30},
+          "props": {"action": "makeDefaultBrowser", "content": "icon and label", "style": "pill"}
+        }
+      ]
+    },
+    {
+      "id": "zoom-panel",
+      "type": "Panel",
+      "layout": {"top": 12, "right": 384, "width": 128, "height": 44},
+      "panel": {
+        "title": "Page zoom",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "glass",
+        "border": "outline",
+        "clickThrough": true,
+        "closeAfter": 1.2,
+        "cornerRadius": 16,
+        "corners": "all",
+        "keybinds": ["cmd+=", "cmd+shift+plus", "cmd+-", "cmd+0"],
+        "slideFrom": "top",
+        "triggers": ["keybind"]
+      },
+      "children": [
+        {
+          "id": "zoom-text",
+          "type": "Text",
+          "title": "Zoom level",
+          "layout": {"left": 8, "top": 8, "right": 8, "bottom": 8},
+          "props": {
+            "align": "center",
+            "content": "zoom",
+            "icon": "magnifyingglass",
+            "monospaced": true,
+            "size": 18,
+            "weight": "bold"
+          }
+        }
+      ]
+    },
+    {
+      "id": "find-panel",
+      "type": "Panel",
+      "layout": {"top": 12, "right": 12, "width": 360, "height": 44},
+      "panel": {
+        "title": "Find in page",
+        "alwaysShowing": false,
+        "animation": "slide",
+        "background": "glass",
+        "border": "outline",
+        "cornerRadius": 12,
+        "corners": "all",
+        "keybinds": ["cmd+f"],
+        "slideFrom": "top",
+        "triggers": ["keybind"]
+      },
+      "children": [
+        {
+          "id": "find-field",
+          "type": "Field",
+          "title": "Find field",
+          "layout": {"left": 6, "top": 6, "right": 150, "bottom": 6},
+          "props": {"content": "find", "showIcon": true, "size": 13, "style": "plain"}
+        },
+        {
+          "id": "find-status",
+          "type": "Text",
+          "title": "Match status",
+          "layout": {"top": 10, "right": 92, "width": 56, "height": 24},
+          "props": {"align": "right", "color": "secondary", "content": "find status", "size": 11}
+        },
+        {
+          "id": "find-prev",
+          "type": "Button",
+          "title": "Previous match",
+          "layout": {"top": 9, "right": 62, "width": 26, "height": 26},
+          "props": {"action": "findPrevious", "size": 11}
+        },
+        {
+          "id": "find-next",
+          "type": "Button",
+          "title": "Next match",
+          "layout": {"top": 9, "right": 34, "width": 26, "height": 26},
+          "props": {"action": "findNext", "size": 11}
+        },
+        {
+          "id": "find-close",
+          "type": "Button",
+          "title": "Close panel",
+          "layout": {"top": 9, "right": 6, "width": 26, "height": 26},
+          "props": {"action": "close", "size": 11}
+        }
+      ]
+    },
+    {
+      "id": "notices",
+      "type": "ItemList",
+      "layout": {"top": 68, "right": 12, "width": 320, "height": 360},
+      "list": {
+        "source": "notices",
+        "grow": "down",
+        "animation": "slide",
+        "background": "none",
+        "border": "none",
+        "cornerRadius": 14,
+        "limit": 4,
+        "newestFirst": true,
+        "padding": 0,
+        "spacing": 8
+      },
+      "children": [
+        {
+          "id": "notices-download",
+          "type": "Item",
+          "item": {"height": 78, "kind": "download", "background": "glass", "border": "outline", "cornerRadius": 18},
+          "children": [
+            {
+              "id": "notices-download-icon",
+              "type": "ItemIcon",
+              "layout": {"left": 12, "top": 12, "width": 22, "height": 22}
+            },
+            {
+              "id": "notices-download-title",
+              "type": "ItemTitle",
+              "layout": {"left": 42, "top": 12, "right": 34, "height": 16}
+            },
+            {
+              "id": "notices-download-message",
+              "type": "ItemMessage",
+              "layout": {"left": 42, "top": 30, "right": 34, "height": 14}
+            },
+            {
+              "id": "notices-download-progress",
+              "type": "ItemProgress",
+              "layout": {"left": 42, "right": 14, "bottom": 14, "height": 6}
+            },
+            {
+              "id": "notices-download-actions",
+              "type": "ItemActions",
+              "layout": {"left": 42, "right": 12, "bottom": 8, "height": 24}
+            },
+            {
+              "id": "notices-download-dismiss",
+              "type": "ItemDismiss",
+              "layout": {"top": 10, "right": 10, "width": 18, "height": 18}
+            }
+          ]
+        },
+        {
+          "id": "notices-permission",
+          "type": "Item",
+          "item": {
+            "height": 104,
+            "kind": "permission",
+            "background": "glass",
+            "border": "outline",
+            "cornerRadius": 18
+          },
+          "children": [
+            {
+              "id": "notices-permission-icon",
+              "type": "ItemIcon",
+              "layout": {"left": 12, "top": 12, "width": 22, "height": 22}
+            },
+            {
+              "id": "notices-permission-source",
+              "type": "ItemSource",
+              "layout": {"left": 42, "top": 10, "right": 34, "height": 12}
+            },
+            {
+              "id": "notices-permission-title",
+              "type": "ItemTitle",
+              "layout": {"left": 42, "top": 24, "right": 34, "height": 16}
+            },
+            {
+              "id": "notices-permission-message",
+              "type": "ItemMessage",
+              "layout": {"left": 42, "top": 42, "right": 14, "height": 28}
+            },
+            {
+              "id": "notices-permission-actions",
+              "type": "ItemActions",
+              "layout": {"left": 42, "right": 12, "bottom": 10, "height": 24}
+            },
+            {
+              "id": "notices-permission-dismiss",
+              "type": "ItemDismiss",
+              "layout": {"top": 10, "right": 10, "width": 18, "height": 18}
+            }
+          ]
+        },
+        {
+          "id": "notices-dialog",
+          "type": "Item",
+          "item": {"height": 128, "kind": "dialog", "background": "glass", "border": "outline", "cornerRadius": 18},
+          "children": [
+            {
+              "id": "notices-dialog-icon",
+              "type": "ItemIcon",
+              "layout": {"left": 12, "top": 12, "width": 22, "height": 22}
+            },
+            {
+              "id": "notices-dialog-source",
+              "type": "ItemSource",
+              "layout": {"left": 42, "top": 10, "right": 34, "height": 12}
+            },
+            {
+              "id": "notices-dialog-title",
+              "type": "ItemTitle",
+              "layout": {"left": 42, "top": 24, "right": 34, "height": 16}
+            },
+            {
+              "id": "notices-dialog-message",
+              "type": "ItemMessage",
+              "layout": {"left": 42, "top": 42, "right": 14, "height": 16}
+            },
+            {
+              "id": "notices-dialog-field",
+              "type": "ItemField",
+              "layout": {"left": 42, "right": 12, "bottom": 42, "height": 24}
+            },
+            {
+              "id": "notices-dialog-actions",
+              "type": "ItemActions",
+              "layout": {"left": 42, "right": 12, "bottom": 10, "height": 24}
+            },
+            {
+              "id": "notices-dialog-dismiss",
+              "type": "ItemDismiss",
+              "layout": {"top": 10, "right": 10, "width": 18, "height": 18}
+            }
+          ]
+        },
+        {
+          "id": "notices-login",
+          "type": "Item",
+          "item": {"height": 160, "kind": "login", "background": "glass", "border": "outline", "cornerRadius": 18},
+          "children": [
+            {
+              "id": "notices-login-icon",
+              "type": "ItemIcon",
+              "layout": {"left": 12, "top": 12, "width": 22, "height": 22}
+            },
+            {
+              "id": "notices-login-source",
+              "type": "ItemSource",
+              "layout": {"left": 42, "top": 10, "right": 34, "height": 12}
+            },
+            {
+              "id": "notices-login-title",
+              "type": "ItemTitle",
+              "layout": {"left": 42, "top": 24, "right": 34, "height": 16}
+            },
+            {
+              "id": "notices-login-message",
+              "type": "ItemMessage",
+              "layout": {"left": 42, "top": 42, "right": 14, "height": 16}
+            },
+            {
+              "id": "notices-login-field",
+              "type": "ItemField",
+              "layout": {"left": 42, "right": 12, "bottom": 42, "height": 56}
+            },
+            {
+              "id": "notices-login-actions",
+              "type": "ItemActions",
+              "layout": {"left": 42, "right": 12, "bottom": 10, "height": 24}
+            },
+            {
+              "id": "notices-login-dismiss",
+              "type": "ItemDismiss",
+              "layout": {"top": 10, "right": 10, "width": 18, "height": 18}
+            }
+          ]
+        },
+        {
+          "id": "notices-custom",
+          "type": "Item",
+          "item": {"height": 96, "kind": "custom", "background": "glass", "border": "outline", "cornerRadius": 18},
+          "children": [
+            {
+              "id": "notices-custom-icon",
+              "type": "ItemIcon",
+              "layout": {"left": 12, "top": 12, "width": 22, "height": 22}
+            },
+            {
+              "id": "notices-custom-source",
+              "type": "ItemSource",
+              "layout": {"left": 42, "top": 10, "right": 34, "height": 12}
+            },
+            {
+              "id": "notices-custom-title",
+              "type": "ItemTitle",
+              "layout": {"left": 42, "top": 24, "right": 34, "height": 16}
+            },
+            {
+              "id": "notices-custom-message",
+              "type": "ItemMessage",
+              "layout": {"left": 42, "top": 42, "right": 14, "height": 14}
+            },
+            {
+              "id": "notices-custom-actions",
+              "type": "ItemActions",
+              "layout": {"left": 42, "right": 12, "bottom": 10, "height": 24}
+            },
+            {
+              "id": "notices-custom-dismiss",
+              "type": "ItemDismiss",
+              "layout": {"top": 10, "right": 10, "width": 18, "height": 18}
+            }
+          ]
+        }
+      ]
     }
   ]
 }

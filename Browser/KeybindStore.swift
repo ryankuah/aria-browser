@@ -63,8 +63,9 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "findPrevious", arg: nil, label: "Find Previous"),
         .init(command: "history", arg: nil, label: "Show History"),
         .init(command: "settings", arg: nil, label: "Settings"),
+        .init(command: "openKeybinds", arg: nil, label: "Keybinds Settings"),
+        .init(command: "openProfiles", arg: nil, label: "Profiles Settings"),
         .init(command: "console", arg: nil, label: "Show Console"),
-        .init(command: "customize", arg: nil, label: "Customize Layout"),
         .init(command: "downloads", arg: nil, label: "Toggle Downloads"),
         .init(command: "quickSettings", arg: nil, label: "Toggle Quick Settings"),
         .init(command: "zoomIn", arg: nil, label: "Zoom In"),
@@ -72,8 +73,11 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "resetZoom", arg: nil, label: "Actual Size"),
         .init(command: "muteTab", arg: nil, label: "Mute Tab"),
         .init(command: "bookmarkTab", arg: nil, label: "Bookmark Tab"),
-    ] + (1...9).map { n in
-        .init(command: "selectItem", arg: AnyJSON(n), label: "Select Item \(n)")
+    ]
+
+    /// Commands that can't be bound to keys: they're reached from menus instead.
+    static func isRetired(_ command: String) -> Bool {
+        command == "selectItem" || command == "customize"
     }
 
     static func label(for command: String, arg: AnyJSON?) -> String {
@@ -96,12 +100,42 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
     }
 }
 
+/// An existing profile can keep the original array format until it customizes a component shortcut.
+private struct KeybindFile: Codable {
+    var browser: [KeybindEntry]
+    var components: [String: String]
+    private enum CodingKeys: CodingKey { case browser, components }
+
+    init(browser: [KeybindEntry], components: [String: String]) {
+        self.browser = browser
+        self.components = components
+    }
+
+    init(from decoder: Decoder) throws {
+        if let fields = try? decoder.container(keyedBy: CodingKeys.self) {
+            browser = try fields.decode([KeybindEntry].self, forKey: .browser)
+            components = try fields.decodeIfPresent([String: String].self, forKey: .components) ?? [:]
+        } else {
+            browser = try [KeybindEntry](from: decoder)
+            components = [:]
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        if components.isEmpty { try browser.encode(to: encoder); return }
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(browser, forKey: .browser)
+        try fields.encode(components, forKey: .components)
+    }
+}
+
 /// Manages Aria's built-in keyboard shortcuts in `keybinds.json`.
 /// Users can customize or remove every keybind, including removing all of them.
 @MainActor
 final class KeybindStore: ObservableObject {
     static let shared = KeybindStore()
 
+    @Published private(set) var componentOverrides: [String: String] = [:]
     @Published private(set) var keybinds: [KeybindEntry] = []
     @Published private(set) var fileError: String?
     @Published private(set) var hasReadError = false
@@ -110,7 +144,7 @@ final class KeybindStore: ObservableObject {
     /// Active keybind recorders keyed by recorder instance ID -> hosting NSWindow.windowNumber (nil if unknown).
     private var activeRecorders: [UUID: Int?] = [:]
 
-    let directory: URL
+    private(set) var directory: URL
     var fileURL: URL { directory.appendingPathComponent("keybinds.json") }
     private var lastLoadedData: Data?
 
@@ -118,29 +152,48 @@ final class KeybindStore: ObservableObject {
         KeybindEntry(keys: "cmd+t", command: "newTab"),
         KeybindEntry(keys: "cmd+shift+t", command: "reopenTab"),
         KeybindEntry(keys: "cmd+w", command: "closeTab"),
-        KeybindEntry(keys: "cmd+,", command: "settings"),
         KeybindEntry(keys: "cmd+l", command: "editAddress"),
         KeybindEntry(keys: "cmd+r", command: "reload"),
         KeybindEntry(keys: "cmd+[", command: "back"),
         KeybindEntry(keys: "cmd+]", command: "forward"),
+        KeybindEntry(keys: "cmd+y", command: "history"),
         KeybindEntry(keys: "cmd+f", command: "find"),
         KeybindEntry(keys: "cmd+g", command: "findNext"),
         KeybindEntry(keys: "cmd+shift+g", command: "findPrevious"),
-        KeybindEntry(keys: "cmd+y", command: "history"),
-        KeybindEntry(keys: "cmd+shift+c", command: "copyLink"),
-        KeybindEntry(keys: "cmd+opt+j", command: "console"),
-        KeybindEntry(keys: "cmd+opt+l", command: "customize"),
         KeybindEntry(keys: "cmd+=", command: "zoomIn"),
         KeybindEntry(keys: "cmd+shift+plus", command: "zoomIn"),
         KeybindEntry(keys: "cmd+-", command: "zoomOut"),
         KeybindEntry(keys: "cmd+0", command: "resetZoom"),
-    ] + (1...9).map { n in
-        KeybindEntry(keys: "cmd+\(n)", command: "selectItem", arg: AnyJSON(n))
+    ]
+
+    /// Commands that moved from component files into the browser's own keybinds. A file from before
+    /// gets their defaults, where nothing else uses the keys.
+    private static let pageToolCommands: Set<String> = ["find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom"]
+
+    private static func addingPageTools(to entries: [KeybindEntry]) -> [KeybindEntry] {
+        let commands = Set(entries.map(\.command))
+        let taken = Set(entries.compactMap(\.shortcut))
+        let missing = defaultKeybinds.filter { entry in
+            pageToolCommands.contains(entry.command) && !commands.contains(entry.command)
+                && entry.shortcut.map { !taken.contains($0) } ?? false
+        }
+        return entries + missing
     }
 
     init(directory: URL? = nil) {
-        self.directory = directory ?? URL.applicationSupportDirectory
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.ryankuah.browser", isDirectory: true)
+        self.directory = directory ?? ProfileStore.shared.activeDirectory
+        loadOrInitialize()
+    }
+
+    func switchDirectory(to newDirectory: URL) {
+        guard newDirectory != directory else { return }
+        directory = newDirectory
+        keybinds = Self.defaultKeybinds
+        componentOverrides = [:]
+        lastLoadedData = nil
+        fileError = nil
+        hasReadError = false
+        validationError = nil
         loadOrInitialize()
     }
 
@@ -188,9 +241,11 @@ final class KeybindStore: ObservableObject {
         do {
             let data = try Data(contentsOf: fileURL)
             guard data != lastLoadedData || hasReadError else { return }
-            let decoded = try JSONDecoder().decode([KeybindEntry].self, from: data)
+            let decoded = try JSONDecoder().decode(KeybindFile.self, from: data)
+            let current = Self.addingPageTools(to: decoded.browser.filter { !KeybindCommandOption.isRetired($0.command) })
             lastLoadedData = data
-            keybinds = decoded
+            keybinds = current
+            componentOverrides = decoded.components
             fileError = nil
             hasReadError = false
         } catch {
@@ -199,7 +254,7 @@ final class KeybindStore: ObservableObject {
         }
     }
 
-    func save(_ entries: [KeybindEntry], allowOverwriteCorrupt: Bool = false) throws {
+    func save(_ entries: [KeybindEntry], overrides: [String: String]? = nil, allowOverwriteCorrupt: Bool = false) throws {
         if hasReadError {
             guard allowOverwriteCorrupt else {
                 let message = "keybinds.json couldn’t be read, so Aria didn’t overwrite it. Fix the file or choose Back Up & Reset."
@@ -215,11 +270,13 @@ final class KeybindStore: ObservableObject {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(entries)
+        let file = KeybindFile(browser: entries, components: overrides ?? componentOverrides)
+        let data = try encoder.encode(file)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)
         lastLoadedData = data
         keybinds = entries
+        componentOverrides = file.components
         fileError = nil
         hasReadError = false
         validationError = nil
@@ -232,9 +289,9 @@ final class KeybindStore: ObservableObject {
         }
     }
 
-    private func commit(_ entries: [KeybindEntry], allowOverwriteCorrupt: Bool = false) -> Bool {
+    private func commit(_ entries: [KeybindEntry], overrides: [String: String]? = nil, allowOverwriteCorrupt: Bool = false) -> Bool {
         do {
-            try save(entries, allowOverwriteCorrupt: allowOverwriteCorrupt)
+            try save(entries, overrides: overrides, allowOverwriteCorrupt: allowOverwriteCorrupt)
             return true
         } catch {
             fileError = error.localizedDescription
@@ -244,7 +301,7 @@ final class KeybindStore: ObservableObject {
 
     @discardableResult
     func add(keys: String, command: String, arg: AnyJSON? = nil) -> Bool {
-        guard let shortcut = KeyShortcut(keys) else { return false }
+        guard !KeybindCommandOption.isRetired(command), let shortcut = KeyShortcut(keys) else { return false }
         if let conflict = conflictingEntry(for: keys) {
             let label = KeybindCommandOption.label(for: conflict.command, arg: conflict.arg)
             validationError = "\(shortcut.display) is already assigned to \(label). Remove or rebind it first."
@@ -280,7 +337,49 @@ final class KeybindStore: ObservableObject {
     }
 
     func resetToDefaults(allowOverwriteCorrupt: Bool = false) {
-        _ = commit(Self.defaultKeybinds, allowOverwriteCorrupt: allowOverwriteCorrupt)
+        _ = commit(Self.defaultKeybinds, overrides: [:], allowOverwriteCorrupt: allowOverwriteCorrupt)
+    }
+
+    /// Use the same resolved bindings for event dispatch, menus and the Keybinds page.
+    func componentBindings(in definitions: [ComponentDefinition]) -> [ComponentShortcutRow] {
+        let overrides = componentOverrides
+        return definitions.flatMap { component in
+            var rows: [ComponentShortcutRow] = []
+            func append(_ declared: KeyShortcut, kind: String, action: PieceAction) {
+                guard !AriaSDK.Policy.isReservedSystemShortcut(declared) else { return }
+                let id = "\(component.type)/\(kind)/\(declared.display)"
+                let override = overrides[id].flatMap(KeyShortcut.init)
+                let shortcut = override.flatMap { AriaSDK.Policy.isReservedSystemShortcut($0) ? nil : $0 } ?? declared
+                rows.append(ComponentShortcutRow(id: id, component: component.type, title: component.title, icon: component.icon,
+                                                 componentGroup: component.group, original: declared, shortcut: shortcut, action: action))
+            }
+            for binding in component.keys { append(binding.shortcut, kind: "key", action: binding.action) }
+            for activator in component.activators where activator.kind == .shortcut {
+                if let keys = activator.keys, let shortcut = KeyShortcut(keys) {
+                    append(shortcut, kind: "open", action: PieceAction(kind: .toggle, target: component.type))
+                }
+            }
+            return rows
+        }
+    }
+
+    func rebind(_ row: ComponentShortcutRow, to keys: String?, among rows: [ComponentShortcutRow]) {
+        let shortcut = keys.flatMap(KeyShortcut.init) ?? row.original
+        guard !AriaSDK.Policy.isReservedSystemShortcut(shortcut) else {
+            validationError = "\(shortcut.display) is reserved by macOS."
+            return
+        }
+        if let other = rows.first(where: { $0.id != row.id && $0.shortcut == shortcut }) {
+            validationError = "\(shortcut.display) is already assigned to \(other.label)."
+            return
+        }
+        if let other = keybinds.first(where: { $0.shortcut == shortcut }) {
+            validationError = "\(shortcut.display) is already assigned to \(KeybindCommandOption.label(for: other.command, arg: other.arg))."
+            return
+        }
+        var overrides = componentOverrides
+        overrides[row.id] = shortcut == row.original ? nil : keys
+        _ = commit(keybinds, overrides: overrides)
     }
 
     func matching(_ event: NSEvent) -> KeybindEntry? {
@@ -293,6 +392,55 @@ final class KeybindStore: ObservableObject {
 }
 
 // MARK: - Keybinds UI
+
+/// Keybind sections. Components are listed under their `group`, the same name as their layout editor tab.
+enum ShortcutGroup {
+    static let order = ["Navigation", "Tabs", "Page tools", "Panels", "Downloads", "Passwords", "Developer", "Settings"]
+    static let other = "Other"
+
+    static func forCommand(_ name: String) -> String? {
+        switch name {
+        case "newTab", "reopenTab", "closeTab", "muteTab", "bookmarkTab", "selectTab", "moveTab": "Tabs"
+        case "editAddress", "back", "forward", "reload", "history", "copyLink", "navigate": "Navigation"
+        case "find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom": "Page tools"
+        case "downloads": "Downloads"
+        case "console": "Developer"
+        case "settings", "quickSettings", "openKeybinds", "openProfiles": "Settings"
+        default: nil
+        }
+    }
+}
+
+struct ComponentShortcutRow: Identifiable {
+    let id: String
+    let component: String
+    let title: String
+    let icon: String
+    let componentGroup: String?
+    let original: KeyShortcut
+    let shortcut: KeyShortcut
+    let action: PieceAction
+
+    var group: String {
+        if action.kind == .command, let group = ShortcutGroup.forCommand(action.target) { return group }
+        if LayoutDocument.panelID(component) != nil { return "Panels" }
+        return componentGroup ?? ShortcutGroup.other
+    }
+
+    var label: String {
+        let target = action.target.isEmpty || action.target == component ? title : action.target
+        return switch action.kind {
+        case .toggle: "Toggle \(target)"
+        case .open: "Open \(target)"
+        case .close: "Close \(target)"
+        case .command: KeybindCommandOption.label(for: action.target, arg: action.arg)
+        case .openTab: "Open Tab"
+        case .navigate: "Navigate"
+        case .set: "Update \(action.target)"
+        case .fn: title
+        }
+    }
+}
 
 private struct KeybindWindowObserver: NSViewRepresentable {
     let onWindow: (NSWindow?) -> Void
@@ -310,6 +458,7 @@ private struct KeybindWindowObserver: NSViewRepresentable {
 
 struct KeybindsEditorContent: View {
     @ObservedObject var store: KeybindStore
+    var componentShortcuts: [ComponentShortcutRow] = []
 
     @State private var recorderID = UUID()
     @State private var hostWindowNumber: Int?
@@ -318,8 +467,15 @@ struct KeybindsEditorContent: View {
     @State private var newKeys: String = ""
     @State private var keyMonitor: Any?
 
+    /// The standard sections, then any other groups components declare, then Other.
+    private var groups: [String] {
+        let extra = Set(componentShortcuts.map(\.group)).subtracting(ShortcutGroup.order + [ShortcutGroup.other]).sorted()
+        return ShortcutGroup.order + extra + [ShortcutGroup.other]
+    }
+
     private enum RecordingTarget: Equatable {
         case existing(UUID)
+        case component(String)
         case newEntry
     }
 
@@ -329,13 +485,8 @@ struct KeybindsEditorContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Built-in keyboard shortcuts. Rebind, add, or remove any shortcut — or remove them all.")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             HStack(spacing: 8) {
-                KeybindActionButton(title: "Remove All", systemName: "trash", disabled: store.keybinds.isEmpty || store.hasReadError) {
+                KeybindActionButton(title: "Remove Browser Shortcuts", systemName: "trash", disabled: store.keybinds.isEmpty || store.hasReadError) {
                     stopRecording()
                     store.removeAll()
                 }
@@ -407,7 +558,7 @@ struct KeybindsEditorContent: View {
 
                 KeybindActionButton(title: "Add", systemName: "plus", disabled: KeyShortcut(newKeys) == nil || store.hasReadError) {
                     stopRecording()
-                    if store.add(keys: newKeys, command: selectedOption.command, arg: selectedOption.arg) {
+                    if canAssignBrowserShortcut(newKeys), store.add(keys: newKeys, command: selectedOption.command, arg: selectedOption.arg) {
                         newKeys = ""
                     }
                 }
@@ -421,7 +572,7 @@ struct KeybindsEditorContent: View {
 
             Divider().opacity(0.32)
 
-            if store.keybinds.isEmpty {
+            if store.keybinds.isEmpty && componentShortcuts.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "keyboard")
                         .font(.system(size: 14, weight: .medium))
@@ -438,67 +589,14 @@ struct KeybindsEditorContent: View {
                         .fill(Color.primary.opacity(0.03))
                 }
             } else {
-                VStack(spacing: 6) {
-                    ForEach(store.keybinds) { entry in
-                        HStack(spacing: 10) {
-                            Text(KeybindCommandOption.label(for: entry.command, arg: entry.arg))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            Button {
-                                toggleRecording(.existing(entry.id))
-                            } label: {
-                                Text(recordingTarget == .existing(entry.id)
-                                     ? "Press keys…"
-                                     : (entry.shortcut?.display ?? entry.keys))
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(entry.shortcut == nil ? .orange : .primary)
-                                    .padding(.horizontal, 10)
-                                    .frame(minWidth: 74, minHeight: 24)
-                                    .background {
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .fill(recordingTarget == .existing(entry.id)
-                                                  ? Color.accentColor.opacity(0.24)
-                                                  : Color.primary.opacity(0.08))
-                                    }
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(recordingTarget == .existing(entry.id)
-                                                          ? Color.accentColor
-                                                          : Color.primary.opacity(0.08), lineWidth: 1)
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.hasReadError)
-                            .cursor(.pointingHand)
-                            .help("Click and press a key combination to rebind")
-
-                            Button {
-                                if recordingTarget == .existing(entry.id) { stopRecording() }
-                                store.remove(id: entry.id)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .frame(width: 26, height: 26)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.hasReadError)
-                            .foregroundStyle(.secondary)
-                            .cursor(.pointingHand)
-                            .accessibilityLabel("Remove keybind")
-                            .help("Remove")
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(Color.primary.opacity(0.04))
-                        }
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+                ForEach(groups, id: \.self) { group in
+                    let entries = store.keybinds.filter { (ShortcutGroup.forCommand($0.command) ?? ShortcutGroup.other) == group }
+                    let components = componentShortcuts.filter { $0.group == group }
+                    if !entries.isEmpty || !components.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(group).font(.headline)
+                            ForEach(entries) { entry in bindingRow(entry) }
+                            ForEach(components) { row in componentRow(row) }
                         }
                     }
                 }
@@ -516,6 +614,111 @@ struct KeybindsEditorContent: View {
             }
         )
         .onDisappear { stopRecording() }
+    }
+
+    private func bindingRow(_ entry: KeybindEntry) -> some View {
+        let shadowing = componentShortcuts.first { $0.shortcut == entry.shortcut }?.title
+        return shortcutRow(KeybindCommandOption.label(for: entry.command, arg: entry.arg),
+                           note: shadowing.map { "Overridden by \($0)" },
+                           keys: entry.shortcut?.display ?? entry.keys, isValid: entry.shortcut != nil,
+                           target: .existing(entry.id)) {
+            rowButton("trash", label: "Remove keybind") {
+                if recordingTarget == .existing(entry.id) { stopRecording() }
+                store.remove(id: entry.id)
+            }
+        }
+    }
+
+    private func componentRow(_ row: ComponentShortcutRow) -> some View {
+        shortcutRow(row.label, icon: row.icon, keys: row.shortcut.display, target: .component(row.id)) {
+            if row.shortcut != row.original {
+                rowButton("arrow.uturn.backward", label: "Restore \(row.original.display)") {
+                    store.rebind(row, to: nil, among: componentShortcuts)
+                }
+            } else {
+                Color.clear.frame(width: 26, height: 26)
+            }
+        }
+    }
+
+    /// One shortcut: its name, the keys (click to record new ones) and a trailing button.
+    private func shortcutRow<Trailing: View>(_ title: String, icon: String? = nil, note: String? = nil, keys: String,
+                                             isValid: Bool = true, target: RecordingTarget,
+                                             @ViewBuilder trailing: () -> Trailing) -> some View {
+        let recording = recordingTarget == target
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                if let icon {
+                    Image(systemName: icon).font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 16)
+                }
+                Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                if let note {
+                    Text(note)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button { toggleRecording(target) } label: { keyCap(recording ? "Press keys…" : keys, isValid: isValid, recording: recording) }
+            .buttonStyle(.plain)
+            .disabled(store.hasReadError)
+            .cursor(.pointingHand)
+            .help("Click and press a key combination to rebind")
+            .accessibilityLabel("Rebind \(title), \(keys)")
+
+            trailing()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.05), lineWidth: 1)
+        }
+    }
+
+    private func keyCap(_ text: String, isValid: Bool, recording: Bool) -> some View {
+        let fill: Color = recording ? .accentColor.opacity(0.24) : .primary.opacity(0.08)
+        let stroke: Color = recording ? .accentColor : .primary.opacity(0.08)
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return Text(text)
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(isValid ? Color.primary : Color.orange)
+            .padding(.horizontal, 10)
+            .frame(minWidth: 74, minHeight: 24)
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(stroke, lineWidth: 1))
+    }
+
+    private func rowButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.hasReadError)
+        .foregroundStyle(.secondary)
+        .cursor(.pointingHand)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private func canAssignBrowserShortcut(_ keys: String) -> Bool {
+        if let used = componentShortcuts.first(where: { $0.shortcut == KeyShortcut(keys) }) {
+            store.validationError = "\(used.shortcut.display) is already assigned to \(used.label)."
+            return false
+        }
+        return true
     }
 
     private func toggleRecording(_ target: RecordingTarget) {
@@ -544,7 +747,12 @@ struct KeybindsEditorContent: View {
                 return nil
             }
             switch target {
+            case .component(let id):
+                if let row = componentShortcuts.first(where: { $0.id == id }) {
+                    store.rebind(row, to: captured, among: componentShortcuts)
+                }
             case .existing(let id):
+                guard canAssignBrowserShortcut(captured) else { stopRecording(); return nil }
                 store.update(id: id, keys: captured)
             case .newEntry:
                 newKeys = captured

@@ -1,10 +1,13 @@
 // Types for Aria's component files.
 // Aria rewrites this file on launch so it always matches the app.
 //
-// Aria draws almost nothing itself: the page, the window frame, and the camera,
-// microphone and password prompts. Everything else, from the sidebar to the
-// new-tab prompt, is a component file in Components/. Edit them, delete them,
-// or add your own.
+// Aria draws the web page, the window's traffic lights, panels — boxes you place in the
+// layout editor to hold things, opened by hover, a button or keybinds — and lists: tabs,
+// bookmarks, history, downloads, notifications, suggestions and profiles, each row drawn
+// as an item you design in the editor. Everything else — buttons, the address field,
+// error pages, the password manager, page accents — is a component file in Components/.
+// Each draws one thing; the editor places it freely in the window, in a panel, or inside
+// a list's items and sections. Edit them, delete them, or add your own.
 //
 // Start each file in Components/ with:
 //   // @ts-check
@@ -41,7 +44,7 @@ declare const prop: {
 
 // MARK: Browser state
 
-/** A token for favicon(): a tab's, a bookmark's, or a suggestion's. */
+/** A token for favicon(): a tab's, a bookmark's, or a history entry's. */
 type FaviconToken = string;
 
 interface Tab {
@@ -89,6 +92,15 @@ interface Download {
   readonly source: string | null;
 }
 
+interface PageFailure {
+  readonly title: string;
+  readonly summary: string;
+  readonly url: string;
+  readonly domain: string;
+  readonly code: number;
+  readonly technicalDetails: string;
+}
+
 interface PageState {
   /** 1 is actual size. */
   readonly zoom: number;
@@ -104,9 +116,20 @@ interface PageState {
   readonly camera: boolean;
   readonly microphone: boolean;
   /** The last find in page. `matched` is null before a search. */
-  readonly find: { readonly query: string; readonly matched: boolean | null };
+  readonly find: { readonly query: string; readonly matched: boolean | null; readonly focus: number };
   /** The page failed to load. */
   readonly failed: boolean;
+  /** Failure details when `failed` is true; otherwise null. */
+  readonly failure: PageFailure | null;
+}
+
+/** Shared state for address editing across address fields and suggestions. */
+interface AddressState {
+  readonly editing: boolean;
+  readonly mode: "navigate" | "newTab";
+  readonly text: string;
+  readonly selected: number;
+  readonly focus: number;
 }
 
 interface Option {
@@ -120,20 +143,55 @@ interface SettingsState {
   readonly bezelStyles: readonly Option[];
   readonly searchEngine: string;
   readonly searchEngines: readonly Option[];
-  readonly passwordAutofill: boolean;
-  readonly passwordSavePrompt: boolean;
   readonly removeQuarantine: boolean;
   readonly isDefaultBrowser: boolean;
   readonly downloadsFolder: string;
-  readonly scriptsFolder: string;
 }
 
-interface UserScript {
+interface BrowserProfileSummary {
   readonly id: string;
   readonly name: string;
-  readonly enabled: boolean;
-  /** Set when the script asks for a button (`@sidebar-icon`). Run it with run("runScript", id). */
-  readonly button?: { readonly icon: string; readonly label: string };
+  readonly icon: string;
+  readonly accent: string;
+  readonly isActive: boolean;
+  readonly isDefault: boolean;
+}
+
+interface ProfilesState {
+  readonly activeId: string;
+  readonly activeName: string;
+  readonly items: readonly BrowserProfileSummary[];
+}
+
+interface DatabaseTable {
+  readonly name: string;
+  readonly columns: readonly string[];
+  readonly rowCount: number;
+}
+
+interface DatabaseQueryResult {
+  readonly sql: string;
+  readonly columns: readonly string[];
+  readonly rows: readonly Readonly<Record<string, JSONData>>[];
+  readonly rowCount: number;
+  readonly truncated: boolean;
+  readonly error: string | null;
+}
+
+interface DatabaseState {
+  /** Absolute path to the browser SQLite database file. */
+  readonly path: string;
+  /** Home-relative display path to the browser SQLite database file. */
+  readonly displayPath: string;
+  readonly tables: readonly DatabaseTable[];
+  /** Named query results populated by sdk.db.query(id, sql, params?, limit?). */
+  readonly queries: Readonly<Record<string, DatabaseQueryResult>>;
+  /** Persistent key/value namespaces stored in the `addon_kv` table. */
+  readonly kv: Readonly<Record<string, Readonly<Record<string, JSONData>>>>;
+  /** Raw key/value rows from the `settings` table. */
+  readonly settings: Readonly<Record<string, string>>;
+  readonly lastError: string | null;
+  readonly lastChanges: number;
 }
 
 interface ConsoleMessage {
@@ -145,15 +203,26 @@ interface ConsoleMessage {
   readonly time: string;
 }
 
-/** A download notice. Camera, microphone and password prompts stay with Aria. */
+interface NoticeAction {
+  readonly id: string;
+  readonly label: string;
+  readonly primary: boolean;
+  readonly destructive: boolean;
+}
+
+/** A notification from Aria (downloads, permissions) or any add-on via `sdk.notices.show(...)`. */
 interface Notice {
   readonly id: string;
+  /** "dialog" is a page's alert, confirm or prompt, or a question from Aria; "login" a site asking to sign in. */
+  readonly kind: "download" | "permission" | "dialog" | "login" | "custom";
   readonly title: string;
   readonly message: string;
   readonly icon: string;
-  readonly status: "pending" | "success" | "failure";
+  readonly status: "info" | "pending" | "success" | "failure";
   readonly progress: number | null;
   readonly downloadId: string | null;
+  readonly source: string | null;
+  readonly actions: readonly NoticeAction[];
 }
 
 interface HistoryVisit {
@@ -196,8 +265,30 @@ interface HistoryState {
   readonly journeys: readonly HistoryJourney[];
 }
 
+interface PasswordItem {
+  readonly id: string;
+  readonly origin: string;
+  readonly scheme: string;
+  readonly host: string;
+  readonly displayHost: string;
+  readonly port: number | null;
+  readonly username: string;
+  readonly updatedAt: number;
+  readonly lastUsedAt: number | null;
+}
+
+interface PasswordsState {
+  /** Exact normalized origin (`scheme://host[:port]`) of the active page, or null. */
+  readonly currentOrigin: string | null;
+  /** IDs of saved logins whose origin matches `currentOrigin` exactly. */
+  readonly matchingIds: readonly string[];
+  /** Metadata for all saved logins in the active profile (secrets stay in macOS Keychain). */
+  readonly items: readonly PasswordItem[];
+  readonly lastError: string | null;
+}
+
 /** The parts of the state a component names in `uses` to read them. */
-type StateSection = "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "scripts" | "console" | "notices";
+type StateSection = "address" | "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "profiles" | "db" | "passwords" | "console" | "notices";
 
 /**
  * What render, when() rules and functions can read. The first group is always
@@ -219,6 +310,8 @@ interface BrowserState {
   readonly isFullscreen: boolean;
   readonly appearance: { readonly dark: boolean; readonly accent: string };
 
+  /** Shared address editing state. Needs uses: ["address"]. */
+  readonly address: AddressState;
   /** Open tabs, in order. Needs uses: ["tabs"]. */
   readonly tabs: readonly Tab[];
   /** Needs uses: ["bookmarks"]. */
@@ -231,12 +324,21 @@ interface BrowserState {
   readonly page: PageState;
   /** Needs uses: ["settings"]. */
   readonly settings: SettingsState;
-  /** Needs uses: ["scripts"]. */
-  readonly scripts: readonly UserScript[];
+  /** User profiles and active profile info. Needs uses: ["profiles"]. */
+  readonly profiles: ProfilesState;
+  /** Browser SQLite database tables, query results, addon KV store, and raw settings. Needs uses: ["db"]. */
+  readonly db: DatabaseState;
+  /** Saved login metadata backed by macOS Keychain. Needs uses: ["passwords"]. */
+  readonly passwords: PasswordsState;
   /** The latest 500 messages. Needs uses: ["console"]. */
   readonly console: readonly ConsoleMessage[];
   /** Needs uses: ["notices"]. */
   readonly notices: readonly Notice[];
+  /**
+   * For a component placed inside a list item: the row it's drawn for. Each row draws the
+   * component again, with its own state, so a button can act on its own download or tab.
+   */
+  readonly item?: ListRow;
 }
 
 /** A component's own state: what it set with set(), over its file's `local`. Cleared when it closes. */
@@ -249,35 +351,49 @@ type Local = { readonly [key: string]: JSONData };
  *
  * Page: back, forward, reload (stops while loading), stop, retry, zoomIn, zoomOut,
  *   resetZoom, copyLink, copy (text), togglePermission ("camera" | "microphone"),
- *   find ({ query, backwards } or the query), findNext, findPrevious, clearFind.
+ *   find ({ query, backwards } or the query), findNext, findPrevious, clearFind,
+ *   evalPage ({ code, tabId? } or code string; interactive actions only).
  * Tabs: newTab (an address, or nothing for a blank tab), closeTab (id, or the active tab),
- *   reopenTab, selectTab (id), selectItem (1 to 9: bookmarks, then tabs), moveTab ({ id, before }),
- *   muteTab (id), bookmarkTab (id), unpinTab (id).
+ *   reopenTab, selectTab (id), selectItem (1 to 9: bookmarks, then tabs),
+ *   moveTab ({ id, before }), muteTab (id), bookmarkTab (id), unpinTab (id).
+ * Profiles: switchProfile (id), openProfiles.
+ * Database: refreshDatabase, queryDatabase ({ id, sql, params?, limit? }),
+ *   executeDatabase ({ sql, params?, refreshQueryId? } or sql), clearDatabaseQuery (id),
+ *   setDatabaseKV ({ namespace, key, value }), removeDatabaseKV ({ namespace, key }),
+ *   clearDatabaseKV (namespace), setDatabaseSetting ({ key, value }), openDatabaseFolder.
  * Bookmarks: openBookmark, editBookmark, copyBookmark, removeBookmark (each takes an id).
  * Downloads: openDownload (direct click only), revealDownload, cancelDownload, retryDownload,
- *   copyDownloadPath, copyDownloadSource (each takes an id), openDownloadsFolder, dismissNotice (a notice's id).
+ *   copyDownloadPath, copyDownloadSource (each takes an id), openDownloadsFolder.
+ * Notices: showNotice (options), dismissNotice (id), respondNotice ({ id, actionId }; direct click only),
+ *   setNoticeField ({ id, field, value }: what's typed into a dialog's field), clearNotices.
  * History: refreshHistory (reloads history visits and journeys from disk).
- * Settings: setBezelStyle (id), setSearchEngine (id), setPasswordAutofill, setPasswordSavePrompt,
- *   (each true or false), makeDefaultBrowser. Download quarantine is controlled in native Settings.
- * Scripts and console: runScript (id), setScriptEnabled ({ id, enabled }), reloadScripts,
- *   openScriptsFolder, clearConsole, copyConsole.
- * Windows: settings, customize.
+ * Settings: setBezelStyle (id), setSearchEngine (id), setRemoveQuarantine (true or false), makeDefaultBrowser.
+ * Console: clearConsole, copyConsole.
+ * Windows: settings (optional SettingsSection),
+ *   customize (opens Settings -> Layout), openKeybinds, setAccent (hex | null | { color, tabId }).
  * Prompts, pages and panels Aria doesn't draw, which do nothing until an active component `handles` them:
  *   console, editAddress, history, downloads, quickSettings.
+ * Suggestions lists: addressKey ("up" | "down" | "tab" | "submit") and openSuggestion (the clicked item's id),
+ *   for the component that ranks suggestions to handle.
  *
  * Any command can be taken over: see `handles`.
  */
 type Command =
   | "back" | "forward" | "reload" | "stop" | "retry" | "zoomIn" | "zoomOut" | "resetZoom" | "copyLink" | "copy"
-  | "togglePermission" | "find" | "findNext" | "findPrevious" | "clearFind"
-  | "newTab" | "closeTab" | "reopenTab" | "selectTab" | "selectItem" | "moveTab" | "muteTab" | "bookmarkTab" | "unpinTab"
+  | "togglePermission" | "find" | "findNext" | "findPrevious" | "clearFind" | "evalPage"
+  | "newTab" | "closeTab" | "reopenTab" | "selectTab" | "selectItem" | "moveTab"
+  | "muteTab" | "bookmarkTab" | "unpinTab"
+  | "switchProfile" | "openProfiles" | "openKeybinds" | "resetLayout"
+  | "refreshDatabase" | "queryDatabase" | "executeDatabase" | "clearDatabaseQuery"
+  | "setDatabaseKV" | "removeDatabaseKV" | "clearDatabaseKV" | "setDatabaseSetting" | "openDatabaseFolder"
+  | "refreshPasswords" | "savePassword" | "fillPassword" | "copyPassword" | "copyPasswordUsername" | "deletePassword"
   | "openBookmark" | "editBookmark" | "copyBookmark" | "removeBookmark"
   | "openDownload" | "revealDownload" | "cancelDownload" | "retryDownload" | "copyDownloadPath" | "copyDownloadSource"
-  | "openDownloadsFolder" | "dismissNotice" | "refreshHistory"
-  | "setBezelStyle" | "setSearchEngine" | "setPasswordAutofill" | "setPasswordSavePrompt"
-  | "makeDefaultBrowser" | "runScript" | "setScriptEnabled" | "reloadScripts" | "openScriptsFolder"
-  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "console" | "editAddress"
-  | "downloads" | "quickSettings";
+  | "openDownloadsFolder" | "showNotice" | "dismissNotice" | "respondNotice" | "setNoticeField" | "clearNotices" | "refreshHistory"
+  | "setBezelStyle" | "setSearchEngine" | "setRemoveQuarantine" | "makeDefaultBrowser"
+  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "setAccent" | "console" | "editAddress"
+  | "typeAddress" | "selectAddressSuggestion" | "addressKey" | "openSuggestion" | "submitAddress" | "blurAddress"
+  | "endAddress" | "downloads" | "quickSettings";
 
 interface ActionValue {
   readonly kind: "open" | "close" | "toggle" | "command" | "set" | "openTab" | "navigate";
@@ -374,23 +490,70 @@ interface PageAPI<R> {
   findPrevious(): R;
   clearFind(): R;
   editAddress(): R;
+  /** Evaluates JavaScript in the active tab (or `tabId`). Interactive actions only. */
+  eval(code: string | (() => void), tabId?: string): R;
 }
 
-interface SettingsAPI<R> {
+interface ProfilesAPI<R> {
+  /** Switches the browser to another profile by id. */
+  "switch"(id: string): R;
+  /** Opens Settings -> Profiles to manage profiles. */
   open(): R;
+}
+
+interface DatabaseAPI<R> {
+  /** Reloads table metadata, addon KV entries, and raw settings from `browser.sqlite`. */
+  refresh(): R;
+  /** Runs a SQL query and stores its result under `state.db.queries[id]`. */
+  query(id: string, sql: string, params?: readonly JSONData[], limit?: number): R;
+  /** Executes a SQL write statement (`INSERT`/`UPDATE`/`DELETE`/`CREATE`/etc.), optionally re-running a query id. */
+  exec(sql: string, params?: readonly JSONData[], refreshQueryId?: string): R;
+  /** Removes a cached query result from `state.db.queries`. */
+  clearQuery(id: string): R;
+  /** Stores a JSON value in the persistent `addon_kv` table under `(namespace, key)`. */
+  set(namespace: string, key: string, value: JSONData): R;
+  /** Removes a key from the persistent `addon_kv` table. */
+  remove(namespace: string, key: string): R;
+  /** Deletes all keys for a namespace in the persistent `addon_kv` table. */
+  clear(namespace: string): R;
+  /** Writes a raw string entry into the `settings` table. */
+  setSetting(key: string, value: string): R;
+  /** Reveals `browser.sqlite` in Finder. Interactive actions only. */
+  openFolder(): R;
+}
+
+interface SavePasswordPayload {
+  origin: string;
+  username?: string;
+  password: string;
+  usernameFieldName?: string;
+  passwordFieldName?: string;
+}
+
+interface PasswordsAPI<R> {
+  /** Reloads saved login metadata for the active profile. Requires uses: ["passwords"]. */
+  refresh(): R;
+  /** Saves or updates a login in macOS Keychain for the exact origin. Requires uses: ["passwords"]. */
+  save(payload: SavePasswordPayload): R;
+  /** Fills a saved login into the active page if its origin matches exactly. Interactive actions only. */
+  fill(id: string): R;
+  /** Copies a saved password to the concealed pasteboard. Interactive actions only. */
+  copyPassword(id: string): R;
+  /** Copies a saved username to the clipboard. Interactive actions only. */
+  copyUsername(id: string): R;
+  /** Deletes a saved login from Keychain and metadata storage. Interactive actions only. */
+  remove(id: string): R;
+}
+
+type SettingsSection = "general" | "layout" | "pages" | "keybinds" | "profiles";
+
+interface SettingsAPI<R> {
+  open(section?: SettingsSection): R;
   toggleQuick(): R;
   setBezelStyle(id: string): R;
   setSearchEngine(id: string): R;
-  setPasswordAutofill(enabled?: boolean): R;
-  setPasswordSavePrompt(enabled?: boolean): R;
+  setRemoveQuarantine(enabled?: boolean): R;
   makeDefaultBrowser(): R;
-}
-
-interface ScriptsAPI<R> {
-  run(id: string): R;
-  setEnabled(id: string, enabled: boolean): R;
-  reload(): R;
-  openFolder(): R;
 }
 
 interface ConsoleAPI<R> {
@@ -399,8 +562,40 @@ interface ConsoleAPI<R> {
   copy(): R;
 }
 
+interface ShowNoticeAction {
+  /** Optional identifier (defaults to array index). */
+  id?: string;
+  label: string;
+  primary?: boolean;
+  destructive?: boolean;
+  /** One or more declarative SDK actions (e.g. `sdk.db.set(...)`, `sdk.tabs.open(...)`, `open(...)`). */
+  action?: Command | ActionValue | readonly (Command | ActionValue)[];
+}
+
+interface ShowNoticeOptions {
+  /** Optional deduplication tag; showing another notice with the same id replaces it. */
+  id?: string;
+  title: string;
+  message?: string;
+  /** SF Symbol name. Defaults to `"bell.fill"`. */
+  icon?: string;
+  status?: "info" | "pending" | "success" | "failure";
+  /** Auto-dismiss delay in seconds (`0` keeps it open until dismissed; defaults to 5s when no actions are given). */
+  duration?: number;
+  /** Optional add-on source name displayed or filtered by notice renderers. */
+  source?: string;
+  actions?: readonly ShowNoticeAction[];
+}
+
 interface NoticesAPI<R> {
+  /** Displays a notification in `state.notices`. A notification area in the layout shows it as a card. */
+  show(options: ShowNoticeOptions | string): R;
+  /** Dismisses a notification by id. */
   dismiss(id: string): R;
+  /** Triggers an action button on a notification. Requires a direct pointer click. */
+  respond(id: string, actionId: string): R;
+  /** Clears all active notifications. */
+  clear(): R;
 }
 
 interface ClipboardAPI<R> {
@@ -409,23 +604,51 @@ interface ClipboardAPI<R> {
 
 interface WindowAPI<R> {
   customize(): R;
+  /** Sets the window accent color (`#RRGGBB`), or `null` to reset. Pass `tabId` to scope to one tab. */
+  setAccent(hex: string | null, tabId?: string): R;
 }
 
+/**
+ * Opens and closes components, by name, or this component when the name is left out.
+ * A component that is always open where it's placed, inside a panel that opens on demand,
+ * opens and closes with that panel: `sdk.components.toggle()` in the downloads list
+ * toggles the Downloads panel around it.
+ */
 interface ComponentsAPI<R> {
   open(name?: string): R;
   close(name?: string): R;
   toggle(name?: string): R;
 }
 
+interface AddressAPI<R> {
+  /** Begins editing the current page's address. */
+  edit(text?: string): R;
+  /** Updates the address text while typing. */
+  type(text?: string): R;
+  /** Selects a suggestion index (`-1` clears selection). */
+  select(index: number): R;
+  /** Sends a navigation key ("up" | "down" | "tab" | "submit") to the suggestions component. */
+  key(name: "up" | "down" | "tab" | "submit"): R;
+  /** Navigates or opens a tab using the typed address. */
+  submit(text?: string): R;
+  /** Signals that an address field lost keyboard focus. */
+  blur(): R;
+  /** Ends address editing and closes linked panels. */
+  end(): R;
+}
+
 /** Structured SDK exposing browser capabilities to add-ons. */
 interface AriaSDK<R> {
+  readonly address: AddressAPI<R>;
   readonly downloads: DownloadsAPI<R>;
   readonly history: HistoryAPI<R>;
   readonly tabs: TabsAPI<R>;
   readonly bookmarks: BookmarksAPI<R>;
   readonly page: PageAPI<R>;
+  readonly profiles: ProfilesAPI<R>;
+  readonly db: DatabaseAPI<R>;
+  readonly passwords: PasswordsAPI<R>;
   readonly settings: SettingsAPI<R>;
-  readonly scripts: ScriptsAPI<R>;
   readonly console: ConsoleAPI<R>;
   readonly notices: NoticesAPI<R>;
   readonly clipboard: ClipboardAPI<R>;
@@ -457,7 +680,13 @@ interface Aria extends AriaSDK<void> {
  * A function the component's file runs when the action happens. `event` is what
  * happened: the text in a text field, what was dropped, or a command's argument.
  */
-type ActionFunction = (aria: Aria, state: BrowserState, local: Local, event: JSONData) => void;
+type ActionFunction = (
+  aria: Aria,
+  state: BrowserState,
+  local: Local,
+  event: JSONData,
+  props?: Readonly<Record<string, JSONValue>>
+) => void;
 
 type Action = Command | ActionValue | ActionFunction;
 
@@ -514,6 +743,12 @@ interface PieceOptions {
   hoverGroup?: boolean;
   /** Shown only while the pointer is over the nearest hoverGroup around it. */
   showOnHover?: boolean;
+  /**
+   * A floating panel under this piece, as wide as it, drawn above the page and other components.
+   * It shows whenever it's given, so return it only while it should be open, like suggestions
+   * while an address field is being edited. Give it its own background, such as "glass".
+   */
+  dropdown?: Child;
 }
 
 interface Piece {
@@ -565,6 +800,10 @@ type FieldKey = "up" | "down" | "escape" | "tab" | "shift+tab" | "shift+enter";
 interface TextFieldOptions extends PieceOptions {
   /** The key of the component's own state that holds the text. Defaults to "text". */
   bind?: string;
+  /** Controlled text value driven by browser state instead of local state. */
+  text?: string;
+  /** Incrementing token that requests keyboard focus (and selects all when `selectAll` is true). */
+  focusKey?: number;
   placeholder?: string;
   /** A point size. Defaults to 13. */
   size?: number;
@@ -573,53 +812,36 @@ interface TextFieldOptions extends PieceOptions {
   autofocus?: boolean;
   /** Select its text when it appears. */
   selectAll?: boolean;
+  /** Mask characters as a password field (`SecureField`). */
+  secure?: boolean;
   enabled?: boolean;
-  /**
-   * A key of the component's own state to keep address suggestions in, for what's typed:
-   * { query, items: Suggestion[], completion }. `completion` is the address the top
-   * site or page would complete the text to.
-   */
-  suggest?: string;
   /** Runs on Return. The event is the text. */
   onSubmit?: Action;
   /** Runs as the text changes. The event is the text. */
   onChange?: Action;
   /** Runs on keys the field would otherwise keep. The event is the text. */
   onKey?: Partial<Record<FieldKey, Action>>;
-}
-
-/** An address suggestion, in the key a text field's `suggest` names. */
-interface Suggestion {
-  readonly id: string;
-  readonly kind: "tab" | "site" | "page";
-  readonly title: string;
-  readonly subtitle: string;
-  readonly address: string;
-  /** For an open tab. */
-  readonly tabId?: string;
-  readonly favicon: FaviconToken;
-}
-
-interface SlotOptions extends PieceOptions {
-  /** "row" (the default) or "column". */
-  direction?: "row" | "column";
-  /** Space between the components in it. Defaults to 8. */
-  spacing?: number;
-  align?: StackOptions["align"];
+  /** Runs when the field gains keyboard focus. The event is the text. */
+  onFocus?: Action;
+  /**
+   * Runs when the field loses keyboard focus, or disappears while focused. A click in the field's
+   * own dropdown finishes first. The event is the text.
+   */
+  onBlur?: Action;
 }
 
 /** Children side by side. */
-declare function row(children: Child[], options?: StackOptions): Piece & LayoutPiece;
+declare function row(children: Child[], options?: StackOptions): Piece;
 /** Children top to bottom. They take the column's full width. */
-declare function column(children: Child[], options?: StackOptions): Piece & LayoutPiece;
+declare function column(children: Child[], options?: StackOptions): Piece;
 /** Children on top of each other, the first at the back. `align` places them. */
 declare function layers(children: Child[], options?: StackOptions): Piece;
 /** Children in a column, or a row with direction: "row", that scrolls when they don't fit. */
 /** Supply a changing followEnd token to scroll to the newest entry. */
 declare function scroll(children: Child[], options?: StackOptions & { direction?: "row" | "column"; indicators?: boolean; followEnd?: string }): Piece;
 /** Takes up leftover space in a row or column. */
-declare function spacer(options?: PieceOptions): Piece & LayoutPiece;
-declare function divider(options?: PieceOptions): Piece & LayoutPiece;
+declare function spacer(options?: PieceOptions): Piece;
+declare function divider(options?: PieceOptions): Piece;
 declare function text(value: string | number, options?: TextOptions): Piece;
 /** An SF Symbol. */
 declare function icon(name: string, options?: PieceOptions & { size?: number; weight?: TextOptions["weight"] }): Piece;
@@ -635,36 +857,6 @@ declare function switchControl(options: PieceOptions & { on: boolean; label?: st
 declare function button(options: ButtonOptions): Piece;
 /** An area that moves the window when dragged, for a custom title bar. */
 declare function dragRegion(options?: PieceOptions): Piece;
-/** The window's close, minimise and zoom buttons. */
-declare function windowControls(options?: PieceOptions): Piece;
-/**
- * A place for other components. In the layout editor, drag components into it;
- * they line up in a row or column, each drawn by its own file. Components in a
- * slot that aren't open aren't drawn, so a slot can hold panels a button opens.
- */
-declare function slot(name: string, options?: SlotOptions): Piece & LayoutPiece;
-
-// MARK: Parts
-
-/** Where a part goes in a component's layout. */
-interface LayoutPiece {
-  readonly kind: "row" | "column" | "spacer" | "divider" | "part" | "slot";
-}
-
-/** A part the component's `parts` defines, placed in its layout. */
-declare function part(name: string, options?: PieceOptions): LayoutPiece & Piece;
-
-/** One named part: draws one thing, like a button or the tab list. */
-type PartDefinition<Props> =
-  | ((props: Props, state: BrowserState, local: Local) => Child)
-  | {
-      /** The name shown in the layout editor. Defaults to the part's key. */
-      title?: string;
-      /** An SF Symbol name for the layout editor. */
-      icon?: string;
-      render(props: Props, state: BrowserState, local: Local): Child;
-    };
-
 // MARK: Activators
 
 interface Activator {
@@ -688,6 +880,51 @@ declare function when(test: (state: BrowserState, local: Local) => boolean): Act
 
 type Edge = "left" | "right" | "top" | "bottom";
 
+/** Bridge available inside `pageScripts` (both as parameter and in lexical scope as `aria`). */
+interface PageScriptBridge {
+  /** Sends a named event with JSON-serializable data back to this component's `onPageEvent[name]` handler. */
+  emit(name: string, data?: JSONData): void;
+}
+
+/** Event payload received by `onPageEvent` handlers when a pageScript calls `aria.emit(name, data)`. */
+interface PageEvent {
+  readonly component: string;
+  readonly name: string;
+  readonly data: JSONData;
+  /** WKFrameInfo-verified origin of the emitting frame (`scheme://host[:port]`). */
+  readonly origin: string;
+  /** WKFrameInfo-verified URL of the emitting frame. */
+  readonly href: string;
+  /** Whether the emitting frame is the tab's top-level main frame. */
+  readonly isMainFrame: boolean;
+  readonly tabId: string;
+  readonly isActiveTab: boolean;
+}
+
+/** JavaScript injected into matching web pages by a component. */
+interface PageScriptSpec {
+  /** Optional identifier for debugging. */
+  id?: string;
+  /** URL wildcard patterns (`*://example.com/*`, `<all_urls>`). Defaults to `["<all_urls>"]`. */
+  matches?: string | readonly string[];
+  /** When to inject into matching pages. Defaults to `"document-end"`. */
+  runAt?: "document-start" | "document-end";
+  /** Which frames receive the script. Defaults to `"main"`. */
+  frames?: "main" | "all";
+  /** JavaScript source string or a self-contained function serialized and invoked in the page. */
+  code: string | ((aria: PageScriptBridge) => void);
+}
+
+interface ComponentPreset<Props extends Record<string, PropDeclaration<JSONValue>>> {
+  readonly title: string;
+  readonly icon?: string;
+  readonly group?: string;
+  readonly summary?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly props: Partial<{ readonly [K in keyof Props]: Props[K]["default"] }> & Readonly<Record<string, JSONValue>>;
+}
+
 interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>> {
   /** The component's name. Starts with a capital letter; letters and digits only. */
   name: string;
@@ -696,11 +933,17 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   /** An SF Symbol name. */
   icon?: string;
   summary?: string;
+  /** The layout editor tab and Keybinds section it's listed under, like "Navigation" or "Sidebar". Defaults to "Other". */
+  group?: string;
+  /** When true, each placement gets its own title and props in the layout file. */
+  instanced?: boolean;
+  /** Pre-configured placements shown in the layout editor library. */
+  presets?: readonly ComponentPreset<Props>[];
   /** The parts of the state it reads, beyond the basics. */
   uses?: StateSection[];
   /**
    * What opens it, besides buttons in other components. With none, it is always
-   * open where it's placed: in the window, or in another component's slot.
+   * open where it's placed: in the window, or inside a panel.
    */
   activate?: Activator[];
   /** Set false for a component only buttons, commands or keys open. */
@@ -709,16 +952,22 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
    * "placed": where you place it in the layout editor (the default).
    * "overlay": over the window, while something has it open.
    * "page": as a browser tab at `browser://<route>`.
-   * "none": nowhere, for a component that only adds keys or takes over commands.
+   * "none": nowhere, for a component that only adds keys, handles commands, or injects pageScripts.
    * For a popover, render a button with a `popover`.
    */
   opensAs?: "placed" | "overlay" | "page" | "none";
   /**
+   * Overlay positioning scope when `opensAs: "overlay"`.
+   * "window" (default): centered/top over the whole window.
+   * "webview": constrained inside the active WebView frame so browser chrome and Settings stay interactive.
+   */
+  scope?: "window" | "webview";
+  /**
    * The `browser://<route>` slug when `opensAs: "page"`. Defaults to the lowercased component name.
-   * Must be lowercase letters, digits and hyphens, and cannot collide with reserved routes like "settings".
+   * Must be lowercase letters, digits and hyphens.
    */
   route?: string;
-  /** Its size when it opens as an overlay, or when it's first placed in the window. */
+  /** Its size when it opens as an overlay, or when it's first placed in the window or a panel. */
   width?: number;
   height?: number;
   /** How it appears. "slide" comes in from `slideFrom`, its hover edge, or the edge it sits nearest. */
@@ -727,7 +976,7 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   /** An overlay's backdrop, which closes it when clicked. "none" leaves the window usable. */
   scrim?: "dim" | "accent" | "none";
   /** Where an overlay sits. */
-  align?: "center" | "top";
+  align?: "center" | "top" | "top-left" | "top-right" | "bottom" | "bottom-left" | "bottom-right";
   /** Clicks pass through it, for something that only shows information. */
   clickThrough?: boolean;
   /** Defaults for the style props every component gets. The background defaults to "none". */
@@ -750,29 +999,62 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
    * runs a command it handles, Aria runs it, so it can take one over and still use it.
    */
   handles?: Partial<Record<Command, Action>>;
+  /** Scripts injected into matching web pages while this component is active in the layout. */
+  pageScripts?: readonly PageScriptSpec[];
+  /**
+   * Handlers invoked when one of this component's `pageScripts` calls `aria.emit(name, data)`.
+   * Receives a `PageEvent` as `event`. Use `"*"` as a catch-all handler.
+   */
+  onPageEvent?: Record<string, Command | ActionValue | ((aria: Aria, state: BrowserState, local: Local, event: PageEvent) => void)>;
   /** Runs when it opens. */
   onOpen?: Action;
   /** Runs when it closes. */
   onClose?: Action;
   /**
    * Draws the component. Aria runs it again when its props, its own state or the
-   * state it uses change. Give either render, or parts and a layout.
+   * state it uses change. Optional for `opensAs: "none"`.
+   *
+   * A component draws one thing, like a button or the tab list. The layout editor
+   * places components freely in the window or inside panels, so put each piece
+   * you want to move on its own in its own file.
    */
   render?(props: ResolvedProps<Props>, state: BrowserState, local: Local): Child;
   /**
-   * Named parts, each drawing one thing. The layout arranges them, and the layout
-   * editor can rearrange them: double-click the component there.
+   * What a list Aria draws shows, for a component that supplies one, like Suggestions for Suggestions
+   * lists. Each item has an `id` and a `kind`, which picks the item the layout draws it as, and fields
+   * its parts show: `title`, `message`, `icon`, `favicon`, `badge` and `selected`. Runs with `render`.
    */
-  parts?: Record<string, PartDefinition<ResolvedProps<Props>>>;
-  /**
-   * How the parts are arranged, made of row, column, spacer, divider, part and slot.
-   * It can't depend on props or state; a part can draw nothing instead.
-   *
-   * For the layout editor to save changes, put a comment containing <aria:layout>
-   * on the line before it and one containing </aria:layout> on the line after.
-   * The editor rewrites the lines between them and leaves the rest of the file alone.
-   */
-  layout?: LayoutPiece;
+  items?(props: ResolvedProps<Props>, state: BrowserState, local: Local): readonly ListItem[];
+}
+
+/** One thing a list shows. See `items`. */
+interface ListItem {
+  readonly id: string;
+  readonly kind: string;
+  readonly title?: string;
+  readonly message?: string | null;
+  readonly icon?: string | null;
+  readonly favicon?: FaviconToken;
+  readonly badge?: string | null;
+  /** Highlighted, like the suggestion the arrow keys are on. */
+  readonly selected?: boolean;
+}
+
+/**
+ * The row a component placed inside a list item is drawn for: `state.item`. Besides what every
+ * list row has, each source adds its own: a tab's or bookmark's `tabId` and `url`, a download's
+ * `downloadId`, `status` and `progress`, a notice's `source` and `actions`, a visit's `url`.
+ */
+interface ListRow extends ListItem {
+  /** The current tab, bookmark or profile. */
+  readonly active?: boolean;
+  readonly tabId?: string | null;
+  readonly url?: string;
+  readonly downloadId?: string | null;
+  readonly status?: "info" | "pending" | "success" | "failure";
+  readonly progress?: number | null;
+  readonly source?: string | null;
+  readonly [key: string]: JSONData | undefined;
 }
 
 type ResolvedProps<Props extends Record<string, PropDeclaration<JSONValue>>> =

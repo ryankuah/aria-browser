@@ -73,6 +73,62 @@ final class SQLiteStatement {
         }
     }
 
+    func bind(json value: AnyJSON, at index: Int32) throws {
+        switch value {
+        case .null:
+            try check(sqlite3_bind_null(statement, index))
+        case .bool(let flag):
+            try bind(Int64(flag ? 1 : 0), at: index)
+        case .number(let number):
+            if number.isFinite, number.rounded(.towardZero) == number,
+               number >= Double(Int64.min), number <= Double(Int64.max) {
+                try bind(Int64(number), at: index)
+            } else {
+                try bind(number, at: index)
+            }
+        case .string(let text):
+            try bind(text, at: index)
+        case .array, .object:
+            let data = try JSONEncoder().encode(value)
+            let encoded = String(data: data, encoding: .utf8) ?? "null"
+            try bind(encoded, at: index)
+        }
+    }
+
+    var columnCount: Int32 {
+        sqlite3_column_count(statement)
+    }
+
+    var isReadOnly: Bool {
+        sqlite3_stmt_readonly(statement) != 0
+    }
+
+    func columnName(at index: Int32) -> String {
+        guard let name = sqlite3_column_name(statement, index) else {
+            return "column_\(index)"
+        }
+        return String(cString: name)
+    }
+
+    func columnJSONValue(at index: Int32) -> AnyJSON {
+        switch sqlite3_column_type(statement, index) {
+        case SQLITE_NULL:
+            return .null
+        case SQLITE_INTEGER:
+            return .number(Double(sqlite3_column_int64(statement, index)))
+        case SQLITE_FLOAT:
+            let value = sqlite3_column_double(statement, index)
+            return value.isFinite ? .number(value) : .null
+        case SQLITE_TEXT:
+            return text(at: index).map(AnyJSON.string) ?? .null
+        case SQLITE_BLOB:
+            let byteCount = Int(sqlite3_column_bytes(statement, index))
+            return .string("[BLOB \(byteCount) bytes]")
+        default:
+            return .null
+        }
+    }
+
     func step() throws -> Int32 {
         let result = sqlite3_step(statement)
         guard result == SQLite.row || result == SQLite.done else {
@@ -149,6 +205,7 @@ enum SQLite {
     static let done = SQLITE_DONE
     static let null = SQLITE_NULL
 
+    static let openReadOnly = SQLITE_OPEN_READONLY
     static let openReadWrite = SQLITE_OPEN_READWRITE
     static let openCreate = SQLITE_OPEN_CREATE
     static let openFullMutex = SQLITE_OPEN_FULLMUTEX

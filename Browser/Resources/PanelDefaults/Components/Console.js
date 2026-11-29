@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Messages pages log, with errors in red. ⌥⌘J or Show Console opens it.
+// Developer console. Press ⌥⌘J to toggle live page console logs.
 
 /** @type {Record<string, string>} */
 const levelColor = { error: "red", warn: "orange", warning: "orange", info: "blue", debug: "secondary" };
@@ -26,19 +26,25 @@ const messageRow = (message) =>
 
 export default defineComponent({
   name: "Console",
+  group: "Developer",
+  title: "Console",
   icon: "terminal",
-  summary: "Messages the page logs.",
+  summary: "Live page console log viewer with errors, warnings, and copy/clear actions (⌥⌘J).",
   uses: ["console"],
+  opensAs: "overlay",
+  scrim: "none",
+  align: "bottom",
   alwaysOpen: false,
-  width: 640,
+  width: 680,
   height: 260,
   transition: "slide",
   slideFrom: "bottom",
   background: "glass",
   cornerRadius: 12,
   border: "outline",
+  activate: [shortcut("cmd+opt+j")],
   handles: { console: sdk.components.toggle() },
-  render: (props, state) =>
+  render: (_props, state) =>
     column([
       row([
         text("Console", { size: 12, weight: "semibold", grow: true }),

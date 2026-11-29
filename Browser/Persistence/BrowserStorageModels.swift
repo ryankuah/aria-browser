@@ -45,43 +45,10 @@ struct StoredHistoryTreeNode: Sendable, Identifiable {
     let faviconData: Data?
 }
 
-struct StoredAutocompleteSite: Sendable {
-    let host: String
-    let registrableDomain: String
-    let subdomain: String?
-    let title: String
-    let url: URL
-    let visitCount: Int
-    let lastVisitedAt: Date
-    let faviconData: Data?
-}
-
-struct StoredAutocompletePage: Sendable {
-    let url: URL
-    let title: String
-    let host: String
-    let registrableDomain: String
-    let subdomain: String?
-    let visitCount: Int
-    let lastVisitedAt: Date
-    let faviconData: Data?
-}
-
 struct StoredMediaPermissionDecision: Sendable {
     let origin: String
     let deviceKind: String
     let isAllowed: Bool
-}
-
-struct StoredBrowserUserScript: Sendable {
-    let id: UUID
-    let position: Int
-    let name: String
-    let matchPatterns: String
-    let source: String
-    let isEnabled: Bool
-    let injectionTime: String
-    let forMainFrameOnly: Bool
 }
 
 struct StoredLoginCredential: Sendable, Identifiable, Equatable {
@@ -95,15 +62,95 @@ struct StoredLoginCredential: Sendable, Identifiable, Equatable {
     let passwordFieldName: String?
     let createdAt: Date
     let updatedAt: Date
-    let lastUsedAt: Date?
+    var lastUsedAt: Date?
 
     var displayHost: String {
-        host.removingWWWPrefix
+        if let port {
+            return "\(host):\(port)"
+        }
+        return host
     }
 
-    var displayUsername: String {
-        username.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "Unnamed account"
+    /// Canonical normalized origin (`scheme://host[:nonDefaultPort]`) used for strict origin matching.
+    var normalizedOrigin: String {
+        Self.canonicalOrigin(scheme: scheme, host: host, port: port)
     }
+
+    static func canonicalOrigin(scheme: String, host: String, port: Int?) -> String {
+        let lowerScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectivePort = effectivePort(for: lowerScheme, explicitPort: port)
+        let defaultPort = defaultPort(for: lowerScheme)
+        if let effectivePort, effectivePort != defaultPort {
+            return "\(lowerScheme)://\(lowerHost):\(effectivePort)"
+        }
+        return "\(lowerScheme)://\(lowerHost)"
+    }
+
+    static func parseOrigin(from raw: String) -> (origin: String, scheme: String, host: String, port: Int?)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let defaultP = defaultPort(for: scheme)
+        let normalizedPort: Int? = {
+            guard let p = components.port, p != defaultP else { return nil }
+            return p
+        }()
+        let origin = canonicalOrigin(scheme: scheme, host: host, port: normalizedPort)
+        return (origin, scheme, host, normalizedPort)
+    }
+
+    static func normalizedOrigin(for url: URL?) -> String? {
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        return canonicalOrigin(scheme: scheme, host: host, port: url.port)
+    }
+
+    private static func defaultPort(for scheme: String) -> Int? {
+        switch scheme {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    private static func effectivePort(for scheme: String, explicitPort: Int?) -> Int? {
+        explicitPort ?? defaultPort(for: scheme)
+    }
+}
+
+struct StoredDatabaseTable: Sendable, Equatable {
+    let name: String
+    let columns: [String]
+    let rowCount: Int
+}
+
+struct StoredDatabaseQueryResult: Sendable, Equatable {
+    let sql: String
+    let columns: [String]
+    let rows: [[String: AnyJSON]]
+    let rowCount: Int
+    let truncated: Bool
+    let error: String?
+}
+
+struct StoredDatabaseOverview: Sendable {
+    let path: String
+    let tables: [StoredDatabaseTable]
+    let kv: [String: [String: AnyJSON]]
+    let settings: [String: String]
 }
 
 enum BrowserDatabaseError: LocalizedError {

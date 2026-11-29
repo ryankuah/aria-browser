@@ -14,11 +14,17 @@ struct PropSpec: Equatable, Identifiable, Sendable {
     let kind: PropKind
     let defaultValue: JSONValue
     var id: String { name }
+    var isComponentSetting: Bool {
+        switch name {
+        case "background", "cornerRadius", "corners", "border", "paddingX", "paddingY": false
+        default: true
+        }
+    }
 }
 
 /// Where a component appears.
 enum OpensAs: String, Sendable {
-    /// Where it is placed in the editor: in the window, or in another component's slot.
+    /// Where it is placed in the editor: in the window, or inside a panel.
     case placed
     /// In the middle of the window, over everything else, while something has it open.
     case overlay
@@ -38,6 +44,8 @@ enum ActionOrigin: Equatable, Sendable {
     case inputChange
     /// Automatic lifecycle hook (`onOpen` / `onClose`).
     case lifecycle
+    /// Event emitted from a component's injected page script via `aria.emit(...)`.
+    case pageEvent
 }
 
 /// How a component appears and disappears.
@@ -54,7 +62,7 @@ struct KeyBinding: Equatable, Sendable {
 
 /// The parts of the browser state a component can ask for in `uses`. The rest is always given.
 enum StateSection {
-    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "scripts", "console", "notices"]
+    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords", "console", "notices", "address"]
 }
 
 /// Something that opens a component, declared in its file.
@@ -79,11 +87,29 @@ struct Activator: Equatable, Sendable {
     var closeDelay: Double?
 }
 
+/// A ready-made way to place an instanced component, listed in the library under its own name:
+/// "Back" is a Button that goes back.
+struct ComponentPreset: Equatable, Hashable, Identifiable, Sendable {
+    /// The component it places.
+    var type: String
+    var title: String
+    var icon: String
+    var summary: String
+    /// The library tab it's listed under, like "Navigation".
+    var group: String
+    var props: [String: JSONValue]
+    var width: CGFloat?
+    var height: CGFloat?
+    var id: String { "\(type)/\(title)" }
+}
+
 struct ComponentDefinition: Identifiable, Sendable {
     let type: String
     let title: String
     let icon: String
     let summary: String
+    /// The layout editor tab it's listed under, like "Navigation". Nil lists it under Other.
+    var group: String?
     var props: [PropSpec]
     var activators: [Activator] = []
     var opensAs: OpensAs = .placed
@@ -92,14 +118,8 @@ struct ComponentDefinition: Identifiable, Sendable {
     /// Its size when placed freely in the window, or as an overlay. Nil fits the content.
     var width: CGFloat?
     var height: CGFloat?
-    /// The component's file.
+    /// The component's file. Nil for what Aria draws itself: the WebView, the traffic lights and panels.
     var source: URL?
-    /// The named parts its layout arranges, in the order the file lists them.
-    var parts: [PartInfo] = []
-    /// How its parts are arranged, when it has parts rather than one render function.
-    var layout: PartLayout?
-    /// Its file marks where the layout is, so the editor can rewrite it.
-    var layoutEditable = false
     /// Set by the file's `alwaysOpen`. Without it, a component with no activators is always open.
     var alwaysOpenOverride: Bool?
     /// The parts of the browser state it reads, beyond the basics.
@@ -109,6 +129,10 @@ struct ComponentDefinition: Identifiable, Sendable {
     var keys: [KeyBinding] = []
     /// Commands it takes over, like newTab or find, and what it does instead.
     var handles: [String: PieceAction] = [:]
+    /// Scripts injected into matching web pages across active engines.
+    var pageScripts: [ComponentPageScript] = []
+    /// Handlers for events emitted from this component's `pageScripts` via `aria.emit(name, data)`.
+    var onPageEvent: [String: PieceAction] = [:]
     var onOpen: PieceAction?
     var onClose: PieceAction?
     var transition: ComponentTransition = .fade
@@ -118,13 +142,20 @@ struct ComponentDefinition: Identifiable, Sendable {
     var scrim = "dim"
     /// Where an overlay sits: "center" or "top".
     var overlayAlign = "center"
+    /// Where an overlay is bounded: "window" (default) or "webview".
+    var overlayScope = "window"
     /// Clicks go through it to whatever is below.
     var clickThrough = false
+    /// Each placement has settings of its own and renders on its own, like a Button.
+    var instanced = false
+    /// Ready-made settings the library lists by name.
+    var presets: [ComponentPreset] = []
+    /// For one placement of an instanced component, the component it renders.
+    var baseType: String?
     var id: String { type }
 
-    func part(_ name: String) -> PartInfo? { parts.first { $0.name == name } }
-
-    var isWebView: Bool { type == LayoutDocument.webViewType }
+    /// Drawn by Aria rather than a component file, so it never waits for a render.
+    var isBuiltIn: Bool { source == nil }
     var naturalSize: CGSize { CGSize(width: width ?? 260, height: height ?? 420) }
     /// A component with nothing to open it is always open, unless its file says otherwise.
     /// Webpage components open as tabs, so they aren't always open on launch.
@@ -153,6 +184,7 @@ struct ComponentDefinition: Identifiable, Sendable {
 
     func natural(_ role: LayoutNode.Role) -> CGSize {
         switch role {
+        case .button: return CGSize(width: 28, height: 28)
         case .view:
             return naturalSize
         case .hover:
@@ -161,214 +193,6 @@ struct ComponentDefinition: Identifiable, Sendable {
             return hover?.edge.map { $0.vertical } ?? true
                 ? CGSize(width: thickness, height: 320) : CGSize(width: 320, height: thickness)
         }
-    }
-}
-
-// MARK: Parts
-
-/// A named part of a component, declared in its file's `parts`.
-struct PartInfo: Equatable, Sendable, Decodable {
-    var name: String
-    var title: String
-    var icon: String?
-}
-
-/// How a component's parts are arranged: its file's `layout`. The layout editor
-/// rearranges it and writes it back into the file.
-struct PartLayout: Codable, Hashable, Sendable {
-    enum Kind: String, Codable, Sendable {
-        case row, column, spacer, divider, part, slot
-    }
-
-    var kind: Kind
-    /// A part's or a slot's name.
-    var name: String?
-    var children: [PartLayout] = []
-    var spacing: Double?
-    var align: String?
-    /// A slot's direction: "row" or "column".
-    var direction: String?
-    var grow: Bool?
-    var width: Double?
-    var height: Double?
-    /// Horizontal and vertical padding.
-    var padding: [Double]?
-
-    init(kind: Kind, name: String? = nil, children: [PartLayout] = []) {
-        self.kind = kind
-        self.name = name
-        self.children = children
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case kind, name, children, spacing, align, direction, grow, width, height, padding
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        kind = try c.decode(Kind.self, forKey: .kind)
-        name = try c.decodeIfPresent(String.self, forKey: .name)
-        children = try c.decodeIfPresent([PartLayout].self, forKey: .children) ?? []
-        spacing = try c.decodeIfPresent(Double.self, forKey: .spacing)
-        align = try c.decodeIfPresent(String.self, forKey: .align)
-        direction = try c.decodeIfPresent(String.self, forKey: .direction)
-        grow = try c.decodeIfPresent(Bool.self, forKey: .grow)
-        width = try c.decodeIfPresent(Double.self, forKey: .width)
-        height = try c.decodeIfPresent(Double.self, forKey: .height)
-        padding = try c.decodeIfPresent([Double].self, forKey: .padding)
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(kind, forKey: .kind)
-        try c.encodeIfPresent(name, forKey: .name)
-        if isContainer { try c.encode(children, forKey: .children) }
-        try c.encodeIfPresent(spacing, forKey: .spacing)
-        try c.encodeIfPresent(align, forKey: .align)
-        try c.encodeIfPresent(direction, forKey: .direction)
-        try c.encodeIfPresent(grow, forKey: .grow)
-        try c.encodeIfPresent(width, forKey: .width)
-        try c.encodeIfPresent(height, forKey: .height)
-        try c.encodeIfPresent(padding, forKey: .padding)
-    }
-
-    var isContainer: Bool { kind == .row || kind == .column }
-
-    /// The node at a path of child indexes. The empty path is this node.
-    subscript(path: [Int]) -> PartLayout? {
-        var node = self
-        for index in path {
-            guard node.children.indices.contains(index) else { return nil }
-            node = node.children[index]
-        }
-        return node
-    }
-
-    mutating func modify(_ path: [Int], _ change: (inout PartLayout) -> Void) {
-        guard let first = path.first else { change(&self); return }
-        guard children.indices.contains(first) else { return }
-        children[first].modify(Array(path.dropFirst()), change)
-    }
-
-    /// Every path in the tree, depth first, starting with this node's.
-    var paths: [[Int]] {
-        [[]] + children.enumerated().flatMap { index, child in child.paths.map { [index] + $0 } }
-    }
-
-    /// The names of the parts this layout uses.
-    var partNames: [String] { paths.compactMap { self[$0].flatMap { $0.kind == .part ? $0.name : nil } } }
-    var slotNames: [String] { paths.compactMap { self[$0].flatMap { $0.kind == .slot ? $0.name : nil } } }
-
-    @discardableResult
-    mutating func remove(at path: [Int]) -> PartLayout? {
-        guard let index = path.last, self[path] != nil else { return nil }
-        var removed: PartLayout?
-        modify(Array(path.dropLast())) { removed = $0.children.remove(at: index) }
-        return removed
-    }
-
-    mutating func insert(_ node: PartLayout, into container: [Int], at index: Int) {
-        modify(container) { $0.children.insert(node, at: min(max(0, index), $0.children.count)) }
-    }
-
-    /// Moves a node into a container. The index counts the container's children
-    /// without the moved node. Returns the node's new path.
-    @discardableResult
-    mutating func move(_ path: [Int], into container: [Int], at index: Int) -> [Int]? {
-        guard let removedIndex = path.last, !container.starts(with: path), self[container]?.isContainer == true else { return nil }
-        let parent = Array(path.dropLast())
-        var container = container
-        // Taking the node out shifts later siblings of its parent's branch.
-        if container.count > parent.count, container.starts(with: parent), container[parent.count] > removedIndex {
-            container[parent.count] -= 1
-        }
-        guard let node = remove(at: path), let target = self[container] else { return nil }
-        let clamped = min(max(0, index), target.children.count)
-        insert(node, into: container, at: clamped)
-        return container + [clamped]
-    }
-
-    /// Puts the node at `path` inside a new row or column.
-    mutating func wrap(_ path: [Int], in kind: Kind) {
-        modify(path) { node in node = PartLayout(kind: kind, children: [node]) }
-    }
-
-    /// Replaces a row or column with its children.
-    mutating func ungroup(_ path: [Int]) {
-        guard let index = path.last, let node = self[path], node.isContainer else { return }
-        modify(Array(path.dropLast())) { $0.children.replaceSubrange(index...index, with: node.children) }
-    }
-
-    // MARK: Writing the file
-
-    /// The layout as JavaScript, the way a component file writes it.
-    func javaScript(indent: String = "") -> String {
-        let options = optionsLiteral
-        switch kind {
-        case .part, .slot:
-            return "\(kind.rawValue)(\(Self.string(name ?? ""))\(options.isEmpty ? "" : ", " + options))"
-        case .spacer, .divider:
-            return "\(kind.rawValue)(\(options))"
-        case .row, .column:
-            let tail = "]" + (options.isEmpty ? "" : ", " + options) + ")"
-            let inline = "\(kind.rawValue)([" + children.map { $0.javaScript() }.joined(separator: ", ") + tail
-            if !children.contains(where: \.isContainer), indent.count + inline.count <= 110 { return inline }
-            let inner = indent + "  "
-            return "\(kind.rawValue)([\n" + children.map { inner + $0.javaScript(indent: inner) + ",\n" }.joined() + indent + tail
-        }
-    }
-
-    private var optionsLiteral: String {
-        var entries: [String] = []
-        if let spacing { entries.append("spacing: \(Self.number(spacing))") }
-        if let align { entries.append("align: \(Self.string(align))") }
-        if kind == .slot, direction == "column" { entries.append("direction: \"column\"") }
-        if grow == true { entries.append("grow: true") }
-        if let width { entries.append("width: \(Self.number(width))") }
-        if let height { entries.append("height: \(Self.number(height))") }
-        if let padding, padding.count == 2 {
-            entries.append(padding[0] == padding[1] ? "padding: \(Self.number(padding[0]))"
-                           : "padding: [\(Self.number(padding[0])), \(Self.number(padding[1]))]")
-        }
-        return entries.isEmpty ? "" : "{ " + entries.joined(separator: ", ") + " }"
-    }
-
-    private static func number(_ value: Double) -> String {
-        value.rounded() == value && abs(value) < 1e15 ? String(Int(value)) : String(value)
-    }
-
-    private static func string(_ value: String) -> String {
-        (try? JSONEncoder().encode(value)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
-    }
-}
-
-/// Finds and rewrites the layout in a component file.
-enum ComponentFile {
-    static let startMarker = "<aria:layout>"
-    static let endMarker = "</aria:layout>"
-
-    /// The lines between the markers, when the file has both.
-    static func layoutRange(in lines: [String]) -> Range<Int>? {
-        guard let start = lines.firstIndex(where: { $0.contains(startMarker) }),
-              let end = lines[(start + 1)...].firstIndex(where: { $0.contains(endMarker) }) else { return nil }
-        return (start + 1)..<end
-    }
-
-    static func hasLayoutMarkers(_ source: String) -> Bool {
-        layoutRange(in: source.components(separatedBy: "\n")) != nil
-    }
-
-    /// The file with everything between the markers replaced by `layout`.
-    static func replacingLayout(in source: String, with layout: PartLayout) throws -> String {
-        var lines = source.components(separatedBy: "\n")
-        guard let range = layoutRange(in: lines) else {
-            throw NSError(domain: "Aria.Components", code: 4, userInfo: [NSLocalizedDescriptionKey:
-                "Put // \(startMarker) and // \(endMarker) on the lines around layout so Aria can rewrite it."])
-        }
-        let indent = String(lines[range.lowerBound - 1].prefix { $0 == " " || $0 == "\t" })
-        let code = indent + "layout: " + layout.javaScript(indent: indent) + ","
-        lines.replaceSubrange(range, with: code.components(separatedBy: "\n"))
-        return lines.joined(separator: "\n")
     }
 }
 
@@ -430,14 +254,12 @@ struct Piece: Decodable, Equatable, Sendable {
     var active = false
     var badge: Double?
     var action: PieceAction?
-    /// A slot's name.
-    var name: String?
-    /// A slot's direction: "row" or "column".
+    /// A scroll area's direction: "row" or "column".
     var direction: String?
     /// What a button shows in a popover when clicked. Empty, or one piece.
     var popover: [Piece] = []
-    /// Where a piece made from the component's layout sits in it, like "0.2". The root is "".
-    var at: String?
+    /// A floating panel drawn under this piece, above the page and other components. Empty, or one piece.
+    var dropdown: [Piece] = []
 
     // Options any piece takes.
     var minWidth: Double?
@@ -467,12 +289,16 @@ struct Piece: Decodable, Equatable, Sendable {
     // Text fields.
     var bind: String?
     var placeholder: String?
-    var suggest: String?
     var autofocus = false
     var selectAll = false
+    var secure = false
     var onSubmit: PieceAction?
     var onChange: PieceAction?
+    var onFocus: PieceAction?
+    var onBlur: PieceAction?
     var onKey: [String: PieceAction] = [:]
+    /// A text field takes the keyboard whenever this changes.
+    var focusKey: Double?
 
     // Favicons, progress bars, switches and scroll areas.
     var src: String?
@@ -483,10 +309,10 @@ struct Piece: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, children, text, icon, label, help, style, align, spacing, size, width, height, padding
-        case grow, enabled, active, badge, action, name, direction, popover, at
+        case grow, enabled, active, badge, action, direction, popover, dropdown
         case minWidth, maxWidth, minHeight, maxHeight, color, background, hoverBackground, border, cornerRadius, opacity
         case hoverGroup, showOnHover, menu, drag, onDrop, weight, lineLimit, truncate, monospaced
-        case bind, placeholder, suggest, autofocus, selectAll, onSubmit, onChange, onKey, src, value, on, indicators, followEnd
+        case bind, placeholder, autofocus, selectAll, secure, onSubmit, onChange, onFocus, onBlur, onKey, focusKey, src, value, on, indicators, followEnd
     }
 
     init(kind: String, children: [Piece] = []) {
@@ -514,10 +340,9 @@ struct Piece: Decodable, Equatable, Sendable {
         active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
         badge = try c.decodeIfPresent(Double.self, forKey: .badge)
         action = try c.decodeIfPresent(PieceAction.self, forKey: .action)
-        name = try c.decodeIfPresent(String.self, forKey: .name)
         direction = try c.decodeIfPresent(String.self, forKey: .direction)
         popover = try c.decodeIfPresent([Piece].self, forKey: .popover) ?? []
-        at = try c.decodeIfPresent(String.self, forKey: .at)
+        dropdown = try c.decodeIfPresent([Piece].self, forKey: .dropdown) ?? []
         minWidth = try c.decodeIfPresent(Double.self, forKey: .minWidth)
         maxWidth = try c.decodeIfPresent(Double.self, forKey: .maxWidth)
         minHeight = try c.decodeIfPresent(Double.self, forKey: .minHeight)
@@ -539,36 +364,21 @@ struct Piece: Decodable, Equatable, Sendable {
         monospaced = try c.decodeIfPresent(Bool.self, forKey: .monospaced) ?? false
         bind = try c.decodeIfPresent(String.self, forKey: .bind)
         placeholder = try c.decodeIfPresent(String.self, forKey: .placeholder)
-        suggest = try c.decodeIfPresent(String.self, forKey: .suggest)
         autofocus = try c.decodeIfPresent(Bool.self, forKey: .autofocus) ?? false
         selectAll = try c.decodeIfPresent(Bool.self, forKey: .selectAll) ?? false
+        secure = try c.decodeIfPresent(Bool.self, forKey: .secure) ?? false
         onSubmit = try c.decodeIfPresent(PieceAction.self, forKey: .onSubmit)
         onChange = try c.decodeIfPresent(PieceAction.self, forKey: .onChange)
+        onFocus = try c.decodeIfPresent(PieceAction.self, forKey: .onFocus)
+        onBlur = try c.decodeIfPresent(PieceAction.self, forKey: .onBlur)
         onKey = try c.decodeIfPresent([String: PieceAction].self, forKey: .onKey) ?? [:]
+        focusKey = try c.decodeIfPresent(Double.self, forKey: .focusKey)
         src = try c.decodeIfPresent(String.self, forKey: .src)
         value = try c.decodeIfPresent(Double.self, forKey: .value)
         on = try c.decodeIfPresent(Bool.self, forKey: .on) ?? false
         followEnd = try c.decodeIfPresent(String.self, forKey: .followEnd)
         indicators = try c.decodeIfPresent(Bool.self, forKey: .indicators) ?? false
     }
-
-    /// The names of the slots in this piece and everything inside it.
-    var slotNames: [String] {
-        (kind == "slot" ? [name ?? ""] : []) + children.flatMap(\.slotNames)
-    }
-
-    /// Whether this piece or any descendant (including popovers) has the given kind.
-    func contains(kind target: String) -> Bool {
-        kind == target || children.contains { $0.contains(kind: target) } || popover.contains { $0.contains(kind: target) }
-    }
-
-    /// Whether this piece or any directly rendered child (excluding unopened popovers) has the given kind.
-    func containsVisible(kind target: String) -> Bool {
-        kind == target || children.contains { $0.containsVisible(kind: target) }
-    }
-
-    /// Pieces Aria draws itself, because only it can.
-    static let builtIns: Set<String> = ["windowControls"]
 }
 
 /// One item of a piece's right-click menu, or a divider.
@@ -591,6 +401,12 @@ struct MenuItem: Decodable, Equatable, Sendable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         divider = try c.decodeIfPresent(Bool.self, forKey: .divider) ?? false
     }
+}
+
+/// Library tabs the editor shows only inside a list or an item.
+enum ComponentCatalogGroups {
+    static let list = "List"
+    static let parts = "Parts"
 }
 
 enum ComponentCatalog {
@@ -618,6 +434,109 @@ enum ComponentCatalog {
         ],
         width: 800, height: 600)
 
+    static let trafficLights = ComponentDefinition(
+        type: LayoutDocument.trafficLightsType, title: "Traffic lights", icon: "macwindow",
+        summary: "The window’s close, minimize and zoom buttons. When they aren’t placed, macOS shows its own in the top-left corner.",
+        props: [], width: 54, height: 14)
+
+    /// What the editor shows for a new panel, before it is placed.
+    static let panelTemplate = ComponentDefinition(
+        type: LayoutDocument.panelType, title: "Panel", icon: "rectangle.dashed",
+        summary: "A box that holds components. Double-click it in the preview to place things inside it.",
+        props: [], width: 260, height: 420)
+
+    /// What the editor shows for a list before its source is known.
+    static let listTemplate = ComponentDefinition(
+        type: LayoutDocument.listType, title: "List", icon: "list.bullet.rectangle",
+        summary: "Stacks what Aria fills it with. Double-click it to edit each kind of item.",
+        props: [], width: 320, height: 360)
+
+    /// A placed list of one source. Its items sit in its stack, so it's always showing where it's placed;
+    /// opening it opens the panels around it.
+    static func list(_ source: ListSource) -> ComponentDefinition {
+        let size: CGSize = switch source {
+        case .notices: CGSize(width: 320, height: 360)
+        case .downloads: CGSize(width: 280, height: 300)
+        case .suggestions: CGSize(width: 500, height: 320)
+        case .tabs: CGSize(width: 216, height: 400)
+        case .bookmarks: CGSize(width: 216, height: 200)
+        case .history: CGSize(width: 280, height: 240)
+        case .profiles: CGSize(width: 200, height: 120)
+        }
+        let group = switch source {
+        case .notices: "Notifications"
+        case .downloads: "Downloads"
+        case .suggestions: "Navigation"
+        case .tabs: "Tabs"
+        case .bookmarks: "Bookmarks"
+        case .history: "History"
+        case .profiles: "Settings"
+        }
+        var definition = ComponentDefinition(type: source.name, title: source.title, icon: source.icon, summary: source.summary,
+                                             group: group, props: [], width: size.width, height: size.height)
+        definition.transition = .none
+        return definition
+    }
+
+    /// What the editor places for each kind of list.
+    static let listPresets: [ComponentPreset] = ListSource.allCases.map { source in
+        let definition = list(source)
+        return ComponentPreset(type: LayoutDocument.listType, title: source.title, icon: source.icon, summary: source.summary,
+                               group: definition.group ?? "Other", props: ["source": .string(source.rawValue)],
+                               width: definition.width, height: definition.height)
+    }
+
+    static let item = ComponentDefinition(
+        type: LayoutDocument.itemType, title: "Item", icon: "rectangle.portrait.on.rectangle.portrait",
+        summary: "How one kind of item looks. Double-click it to move its parts.",
+        props: [], width: 320, height: 72)
+
+    static let section = ComponentDefinition(
+        type: LayoutDocument.sectionType, title: "Section", icon: "rectangle.topthird.inset.filled",
+        summary: "A header, a footer, or what the list shows when it's empty. It holds components, like a title or a button.",
+        group: ComponentCatalogGroups.list, props: [], width: 320, height: 40)
+
+    /// The parts an item is made of, by type. Which go in which kind of item is up to `ListSource.parts`.
+    static let itemParts: [String: ComponentDefinition] = Dictionary(uniqueKeysWithValues: [
+        ("ItemIcon", "Icon", "app.badge", "A symbol for the item, like a download’s status, a tab playing sound, or what picking a suggestion does.", 22.0, 22.0),
+        ("ItemFavicon", "Site icon", "globe", "The icon of the site it’s for.", 30, 30),
+        ("ItemSource", "Source", "building.2", "Who it’s from: a site, or the component that showed it.", 160, 12),
+        ("ItemTitle", "Title", "textformat", "Its name or headline.", 200, 16),
+        ("ItemMessage", "Detail", "text.alignleft", "The line under the title, like a download’s size or a page’s address.", 200, 14),
+        ("ItemBadge", "Label", "tag", "A short word about it, like Switch to Tab, or when a page was visited.", 80, 16),
+        ("ItemProgress", "Progress", "chart.bar.fill", "A download’s progress bar, while it’s downloading.", 200, 6),
+        ("ItemActions", "Buttons", "rectangle.and.hand.point.up.left", "Its buttons, like Allow, or Open once a download finishes.", 200, 24),
+        ("ItemDismiss", "Close button", "xmark", "Dismisses a card, or closes a tab. A tab’s shows on hover and on the active tab.", 18, 18),
+        ("ItemField", "Fields", "character.cursor.ibeam", "What a dialog asks for: a prompt’s text, or a site’s username and password.", 200, 24),
+    ].map { type, title, icon, summary, width, height in
+        (type, ComponentDefinition(type: type, title: title, icon: icon, summary: summary, group: ComponentCatalogGroups.parts,
+                                   props: [], width: CGFloat(width), height: CGFloat(height)))
+    })
+
+    /// A placed panel, as something that opens and closes like a component.
+    static func panel(_ node: LayoutNode) -> ComponentDefinition {
+        let settings = node.settings
+        var activators: [Activator] = []
+        if settings.opens(by: .hover) {
+            activators.append(Activator(kind: .hover, edge: settings.slideFrom, size: 6, closeDelay: settings.closeDelay))
+        }
+        if settings.opens(by: .keybind) {
+            for keys in settings.keybinds where KeyShortcut(keys) != nil {
+                activators.append(Activator(kind: .shortcut, keys: keys))
+            }
+        }
+        var definition = ComponentDefinition(
+            type: node.panelKey, title: settings.title.isEmpty ? "Panel" : settings.title,
+            icon: settings.icon ?? PanelSettings.defaultIcon,
+            summary: panelTemplate.summary, props: [], activators: activators,
+            width: panelTemplate.width, height: panelTemplate.height)
+        definition.alwaysOpenOverride = settings.alwaysShowing
+        definition.transition = settings.animation == .slide ? .slide : .none
+        definition.slideFrom = settings.slideFrom
+        definition.clickThrough = settings.clickThrough
+        return definition
+    }
+
     // MARK: Component files
 
     /// The shape `defineComponent` describes, after the sandbox normalises it.
@@ -642,10 +561,18 @@ enum ComponentCatalog {
             var keys: String?
             var closeDelay: Double?
         }
+        struct PageScript: Decodable {
+            var id: String?
+            var matches: [String]?
+            var runAt: String?
+            var frames: String?
+            var code: String
+        }
         var name: String
         var title: String?
         var icon: String?
         var summary: String?
+        var group: String?
         var opensAs: String?
         var route: String?
         var width: Double?
@@ -657,8 +584,6 @@ enum ComponentCatalog {
         var activate: [Activate]
         var props: [Prop]
         var hasRender: Bool
-        var parts: [PartInfo]?
-        var layout: PartLayout?
         var corners: String?
         var border: String?
         var alwaysOpen: Bool?
@@ -666,13 +591,28 @@ enum ComponentCatalog {
         var local: [String: AnyJSON]?
         var keys: [String: PieceAction]?
         var handles: [String: PieceAction]?
+        var pageScripts: [PageScript]?
+        var onPageEvent: [String: PieceAction]?
         var onOpen: PieceAction?
         var onClose: PieceAction?
         var transition: String?
         var slideFrom: String?
         var scrim: String?
         var align: String?
+        var scope: String?
         var clickThrough: Bool?
+        var instanced: Bool?
+        var presets: [Preset]?
+
+        struct Preset: Decodable {
+            var title: String
+            var icon: String?
+            var summary: String?
+            var group: String?
+            var props: [String: JSONValue]?
+            var width: Double?
+            var height: Double?
+        }
     }
 
     static func definition(from spec: UserSpec, source: URL) throws -> ComponentDefinition {
@@ -682,12 +622,15 @@ enum ComponentCatalog {
         guard spec.name.range(of: "^[A-Z][A-Za-z0-9]*$", options: .regularExpression) != nil else {
             throw fail("name must start with a capital letter and use only letters and digits.")
         }
-        guard spec.name != LayoutDocument.webViewType else { throw fail("WebView is built in.") }
-        guard spec.hasRender || spec.layout != nil else {
-            throw fail("give render, a function that returns pieces, or parts and a layout.")
-        }
+        guard !LayoutDocument.builtInTypes.contains(spec.name) else { throw fail("\(spec.name) is built in.") }
         guard let opensAs = OpensAs(rawValue: spec.opensAs ?? "placed") else {
             throw fail("opensAs must be \"placed\", \"overlay\", \"page\" or \"none\". For a popover, give a button a popover.")
+        }
+        let hasBehaviorOnly = opensAs == .nowhere
+            && (!(spec.pageScripts ?? []).isEmpty || !(spec.onPageEvent ?? [:]).isEmpty
+                || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty)
+        guard spec.hasRender || hasBehaviorOnly else {
+            throw fail("give render, a function that returns pieces.")
         }
         if spec.route != nil && opensAs != .page {
             throw fail("route only applies when opensAs is \"page\".")
@@ -761,6 +704,38 @@ enum ComponentCatalog {
                 throw fail("keys \"\(keys)\" needs modifiers and one key, like \"cmd+shift+d\".")
             }
             return KeyBinding(keys: keys, shortcut: shortcut, action: action)
+        }.filter { $0.action.kind != .command || !KeybindCommandOption.isRetired($0.action.target) }
+        let pageScripts: [ComponentPageScript] = try (spec.pageScripts ?? []).enumerated().map { index, item in
+            let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else {
+                throw fail("pageScripts[\(index)] must provide non-empty code.")
+            }
+            let rawMatches = (item.matches ?? ComponentPageScript.defaultMatches)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let matches = rawMatches.isEmpty ? ComponentPageScript.defaultMatches : rawMatches
+            let runAt: ComponentPageScriptRunAt
+            if let rawRunAt = item.runAt {
+                guard let parsed = ComponentPageScriptRunAt(raw: rawRunAt) else {
+                    throw fail("pageScripts[\(index)].runAt must be \"document-start\" or \"document-end\".")
+                }
+                runAt = parsed
+            } else {
+                runAt = .documentEnd
+            }
+            let frames = (item.frames ?? "main").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard frames == "main" || frames == "all" else {
+                throw fail("pageScripts[\(index)].frames must be \"main\" or \"all\".")
+            }
+            let scriptID = item.id?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "\(spec.name)#\(index)"
+            return ComponentPageScript(
+                id: scriptID,
+                component: spec.name,
+                matches: matches,
+                runAt: runAt,
+                allFrames: frames == "all",
+                code: code
+            )
         }
         guard let transition = ComponentTransition(rawValue: spec.transition ?? "fade") else {
             throw fail("transition must be \"fade\", \"slide\", \"scale\" or \"none\".")
@@ -774,25 +749,75 @@ enum ComponentCatalog {
             type: spec.name, title: spec.title ?? spec.name, icon: spec.icon ?? "square.on.square",
             summary: spec.summary ?? source.lastPathComponent, props: props, activators: activators,
             opensAs: opensAs, pageRoute: pageRoute, width: spec.width.map { CGFloat($0) }, height: spec.height.map { CGFloat($0) },
-            source: source, parts: spec.parts ?? [], layout: spec.layout)
+            source: source)
         definition.alwaysOpenOverride = spec.alwaysOpen
+        definition.group = spec.group
         definition.uses = uses
         definition.local = spec.local ?? [:]
         definition.keys = keys
         definition.handles = spec.handles ?? [:]
+        definition.pageScripts = pageScripts
+        definition.onPageEvent = spec.onPageEvent ?? [:]
         definition.onOpen = spec.onOpen
         definition.onClose = spec.onClose
         definition.transition = transition
         definition.slideFrom = slideFrom
         definition.scrim = spec.scrim ?? "dim"
         definition.overlayAlign = spec.align ?? "center"
+        definition.overlayScope = (spec.scope == "webview") ? "webview" : "window"
         definition.clickThrough = spec.clickThrough ?? false
+        definition.instanced = spec.instanced ?? false
+        if definition.instanced {
+            guard opensAs == .placed else { throw fail("only placed components can be instanced.") }
+            guard activators.isEmpty, keys.isEmpty, (spec.handles ?? [:]).isEmpty, pageScripts.isEmpty else {
+                throw fail("an instanced component is placed many times, so it can't have activate, keys, handles or pageScripts.")
+            }
+        }
+        definition.presets = try (spec.presets ?? []).map { preset in
+            guard definition.instanced else { throw fail("presets need instanced: true.") }
+            let known = Set(props.map(\.name))
+            if let unknown = (preset.props ?? [:]).keys.sorted().first(where: { !known.contains($0) }) {
+                throw fail("preset \"\(preset.title)\" sets \(unknown), which isn't a prop.")
+            }
+            return ComponentPreset(type: spec.name, title: preset.title, icon: preset.icon ?? definition.icon,
+                                   summary: preset.summary ?? definition.summary, group: preset.group ?? spec.group ?? "Other",
+                                   props: preset.props ?? [:], width: preset.width.map { CGFloat($0) },
+                                   height: preset.height.map { CGFloat($0) })
+        }
+        return definition
+    }
+
+    /// One placement of an instanced component, as something with its own name: the component's
+    /// definition, named "<type>#<id>" and titled after the placement.
+    static func instance(_ base: ComponentDefinition, node: LayoutNode) -> ComponentDefinition {
+        let props = node.props ?? [:]
+        let customIcon = props["icon"]?.string?.trimmingCharacters(in: .whitespaces)
+        let matchingPreset = base.presets.first { preset in
+            if let title = node.title, !title.isEmpty, preset.title == title { return true }
+            return !preset.props.isEmpty && preset.props.allSatisfy { key, value in
+                (props[key] ?? base.props.first(where: { $0.name == key })?.defaultValue) == value
+            }
+        }
+        let icon = (customIcon?.isEmpty == false ? customIcon : nil) ?? matchingPreset?.icon ?? base.icon
+        var definition = ComponentDefinition(
+            type: node.name, title: node.title ?? base.title, icon: icon, summary: matchingPreset?.summary ?? base.summary,
+            group: matchingPreset?.group ?? base.group, props: base.props, activators: [], opensAs: .placed,
+            width: matchingPreset?.width ?? base.width, height: matchingPreset?.height ?? base.height, source: base.source)
+        definition.alwaysOpenOverride = base.alwaysOpenOverride
+        definition.uses = base.uses
+        definition.local = base.local
+        definition.onOpen = base.onOpen
+        definition.onClose = base.onClose
+        definition.transition = base.transition
+        definition.slideFrom = base.slideFrom
+        definition.clickThrough = base.clickThrough
+        definition.baseType = base.type
         return definition
     }
 }
 
 /// A shortcut written like "cmd+shift+d".
-struct KeyShortcut: Equatable, Sendable {
+struct KeyShortcut: Hashable, Sendable {
     var command = false, shift = false, option = false, control = false
     var key: String
 

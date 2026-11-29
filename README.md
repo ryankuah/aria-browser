@@ -27,11 +27,11 @@
 
 Aria gives almost the entire window to the page. A thin bezel frames what you’re reading, watching, or working on.
 
-A fresh profile opens with the page, an on-demand address field and keyboard shortcuts. The optional standard layout adds the edge-hover sidebar shown here.
+New profiles start with the Arc layout and its edge-hover sidebar. In **Settings → Layout**, you can switch to Chrome style, with tabs, an editable address bar and a bookmarks bar along the top, or start with an empty layout.
 
 ## A new tab, without losing your place
 
-Press **⌘ T** and a floating search field appears over your current page. Type a website or search query, then press **Return** to open it. Your page stays in view until you’re ready to go.
+In Arc style, press **⌘ T** and a floating search field appears over your current page. Type a website or search query, then press **Return** to open it. Your page stays in view until you’re ready to go.
 
 Suggestions help you return to visited pages and switch to tabs you already have open.
 
@@ -53,41 +53,54 @@ Built with **SwiftUI and WebKit**, Aria uses the web engine supplied with macOS.
 | **Session restore** | Return to your open tabs after relaunching, or reopen a tab you just closed. |
 | **Downloads** | See progress and transfer speed, open completed files, and reveal them in Finder. |
 | **Your choice of search** | Choose Google, DuckDuckGo, or Brave. |
-| **Userscripts** | Customise websites with JavaScript, URL matching, and optional sidebar buttons. |
-| **Saved passwords** | Save website passwords in the macOS Keychain and autofill returning logins. |
+| **Saved passwords** | Save website passwords in the macOS Keychain. They're offered and filled only on the exact site they were saved for. |
+| **Profiles** | Keep separate profiles, each with its own layout, components, keybinds, history, passwords and cookies. Switch from the **Profiles** menu. |
+| **Components** | Every control around the page is a JavaScript component you can edit, replace or remove. |
 | **Site permissions** | Control camera and microphone access for the current website. |
 | **Appearance** | Choose a simple bezel, or Liquid Glass on macOS 26 and later. |
 
+## Settings
+
+Open **Aria → Settings…** to manage the active profile.
+
+- **General** includes the default browser, search, window material, downloads and storage.
+- **Layout** includes the visual editor and the Arc and Chrome style presets. Drag a component from the component strip onto the canvas.
+- **Pages** lists Settings, History and the pages your components add. Select a row to open it, or use **Source File** to edit it.
+- **Keybinds** groups browser and component shortcuts by function, using the same groups as the layout editor's component tabs. Browser defaults cover navigation and tabs.
+- **Profiles** lets you create, rename, switch and delete profiles, or copy a profile’s layout, components and keybinds.
+
+To switch between Arc and Chrome, open **Settings → Layout → Layout Style…**, choose a preset and press **Save** to apply the draft. To recover a missing page area, choose **Aria → Reset Layout to Default**.
+
 ## Customize the layout
 
-A fresh profile places only the WebView in the window. Two JavaScript files supply the floating address field (**⌘L** or **⌘T**) and keyboard bindings. Aria provides the window, page engine, internal History and Settings pages, layout editor and native security prompts.
-
-For the sidebar, download controls, quick settings, find bar, console and notifications shown in the demos, open **View → Customize Layout…**. In the **…** menu, choose **Install Add-ons → Install All**, then **Use Standard Layout**, then **Save**. Installation copies missing JavaScript files into your profile immediately and preserves edited files. The layout choice takes effect on Save.
+Aria ships the browser controls, Find in Page, Page Zoom, Developer Console, Password Manager and Page Accent as editable files. Each profile receives its own copies in `Components/`.
 
 ### The layout editor
 
-Open **View → Customize Layout…** (⌥⌘L). It fills the window and has four parts:
-- **Layers**, on the left, lists what's placed. Components inside another component's slot are indented under it.
-- **The strip** above the preview lists what you can place: the WebView, each component, and a **hover area** for each component that opens on hover.
+Open **Settings → Layout**. Everything is placed freely: there are no rows, columns or spacers. It has four parts:
+- **Layers** takes over the left sidebar when you open Layout. Choose **Back to Settings** at the top to see the settings pages while keeping the editor open. Choose **Layout** again to return to Layers. Layers start collapsed. Each panel groups its trigger (Button or Hover zone) and Panel body. Select either to edit its position and size.
+- **The component tabs** above the preview group available items by function, including Sidebar, Navigation, Downloads and Notifications. You can place the **WebView**, the **Traffic lights** (the window's close, minimize and zoom buttons), a **Panel**, and the individual placeable components. Panel triggers are configured on their panel.
 - **The preview**, in the middle, is drawn with the real controls.
-- **The inspector**, on the right, shows the selected item.
+- **Notification area** is the outlined region where notifications slide in and stack. Move or resize it on the canvas, and choose which edge new cards arrive at, the spacing, how many show at once, and the slide. It holds a **Download**, **Permission** and **Notice** card, each with its own example. Select a card in Layers to preview it at the arrival edge. Double-click the selected card to drag its parts: icon, source, title, message, progress bar, buttons and close button. Each kind of card keeps its own arrangement, height and look. Add parts from the Notifications tab while a card is open.
+- **Find in Page** and **Page Zoom** are ordinary panels with keybind triggers, listed in Layers like the sidebar.
+- **The inspector**, on the right, shows trigger controls when you select a panel’s main layer. Other components show their settings or content, such as the links saved in Bookmarks.
 
 How placing works:
-- **Placing.** Drag anything from the strip onto the window. Drag to move it anywhere, and use the handles to resize it. Hold ⇧ to snap to edges and neighbours.
-- **Slots.** Some components have slots, like the Sidebar's row of buttons. While you drag, slots are outlined; drop a component into one and it lines up with the others there. Drag it out to place it in the window again.
-- **Docking.** Drag the WebView's edges to make room. Drop a component beside it and it fills the gap; dragging its inner edge resizes both. Hold ⌥ to place it freely instead. When a docked component closes, the WebView grows back into the space, unless you turn off **Fill gaps of closed components**.
-- **Parts.** Double-click a component that's made of parts, like the Sidebar, to edit them. Click a part to select it, or drag it into another row or column. The strip above the preview then lists the parts the layout doesn't use, plus spacers, dividers, rows and columns, ready to drag in. The inspector moves, wraps, groups, sizes and pads the selected part. **Save** writes the new arrangement into the component's file.
-- **What shows.** Components that something opens are hidden until you select them, so the window looks as it does when they're closed. Hover areas are drawn in orange. Double-click a hover area to show what it opens. Double-clicking a component without parts opens its file.
+- **Placing.** Drag anything from the strip onto the window. Click an item to select it, then drag to move it or use its handles to resize it. Clicking outside clears the selection. ⌘C copies the selected item, ⌘V pastes into the current editing level, and ⌘Z undoes one edit or drag. Hold ⇧ to snap to edges and neighbours.
+- **Panels.** A panel is a box that holds components, like the Arc-style sidebar or the Chrome-style toolbar. Enable **Always showing** to keep it visible. Otherwise choose **Button** or **Hover zone** under **Triggered by**. The trigger and panel body have independent positions. A Downloads or Quick settings button can sit inside the sidebar while its panel opens anywhere in the window. Double-click a panel to zoom in on it, then drag things into it and place them inside it. Click outside it, press Esc or choose **Done** to zoom back out.
+- **Traffic lights.** Place them anywhere, in the window or inside a panel. When they aren't placed, macOS shows its own in the top-left corner.
+- **Docking.** Drag the WebView's edges to make room. Drop a component or panel beside it and it fills the gap; dragging its inner edge resizes both. Hold ⌥ to place it freely instead. When a docked item closes, the WebView grows back into the space, unless you turn off **Fill gaps of closed components**.
+- **What shows.** Components and panels that something opens are hidden until you select them, so the window looks as it does when they're closed. Use the eye beside a hidden panel to keep it visible while selecting another. Hover areas are drawn in orange. Double-click a hover area to show what it opens. Double-clicking a component opens its file.
 
-Press **Save** (⌘S) to apply the layout, or **Cancel** to discard your changes.
+Press **Save** (⌘S) to apply the layout, or **Revert** to discard your changes. Unsaved changes are kept if you switch to another Settings section and come back.
 
 ### Component files
 
-Use **Open Components Folder** in the editor to add, edit or remove a JavaScript file. Switch back to Aria or choose **Reload Components** to load it. Deleted files stay removed across launches. Choose an individual bundled file under **Install Add-ons**, then place it in the layout if it draws a panel. The separate Video Controls userscript is off on new installs and can be enabled in Settings.
+Aria watches your profile's `Components/` folder, so adding, editing or deleting a `.js` file reloads it straight away.
 
-Aria stores the installed files in `Components/`, their type declarations in `aria.d.ts` and the window layout in `ui-config.json` under `~/Library/Application Support/com.ryankuah.browser/`. When upgrading an older layout format, Aria backs up the layout and the component directory with their old version number and installs the standard layout.
+Each profile keeps its components in `Components/`, their type declarations in `aria.d.ts`, the window layout in `ui-config.json`, shortcuts in `keybinds.json` and its data in `browser.sqlite`. The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`; others live under its `Profiles/` folder. When a profile's `ui-config.json` is from another layout version, Aria starts that profile over with the Arc layout and fresh components. It keeps the old files as `ui-config.backup.<time>.json` and `Components.backup.<time>/`.
 
-For example, save this as `Components/DownloadCount.js`, reload the components and drag **DownloadCount** from the editor strip into the window.
+For example, save this as `Components/DownloadCount.js` and Aria detects it immediately — then drag **DownloadCount** from the editor strip into the window (or use `opensAs: "overlay"` to activate it right away).
 
 ```js
 // @ts-check
@@ -95,6 +108,7 @@ For example, save this as `Components/DownloadCount.js`, reload the components a
 
 export default defineComponent({
   name: "DownloadCount",
+  group: "Downloads",
   icon: "arrow.down.circle",
   width: 36,
   height: 30,
@@ -107,35 +121,24 @@ export default defineComponent({
 });
 ```
 
-A component can draw where it is placed, open as an overlay, or provide only key bindings and command handlers with `opensAs: "none"`. Use `hover({ edge, size, closeDelay })`, `shortcut(keys)` or `when(test)` to control visibility. A component with `alwaysOpen: false` can be opened by another component. Use `slot("name")` to accept children in the editor.
+`group` names the layout editor tab and Keybinds section the component is listed under. Any name other than the built-in ones gets its own tab.
 
-`render(props, state, local)` returns a tree of native controls. Choose from rows, columns, layers, scrolling areas, text, icons, favicons, buttons, switches, progress bars, text fields, window controls and drag regions. Pieces can have tap actions, context menus, drag payloads, drop handlers and hover styles.
+A component can draw where it is placed, open as an overlay, or provide only key bindings and command handlers with `opensAs: "none"`. Use `hover({ edge, size, closeDelay })`, `shortcut(keys)` or `when(test)` to control visibility. A component with `alwaysOpen: false` can be opened by another component. A panel opens the same way, by its name: `open("panel:sidebar")`.
 
-**Parts** split a component into pieces the layout editor can rearrange. Instead of `render`, give `parts`, each drawing one thing, and a `layout` that arranges them:
+`render(props, state, local)` returns a tree of native controls. Choose from rows, columns, layers, scrolling areas, text, icons, favicons, buttons, switches, progress bars, text fields and drag regions. Pieces can have tap actions, context menus, drag payloads, drop handlers and hover styles.
 
-```js
-export default defineComponent({
-  name: "Toolbar",
-  parts: {
-    back: { title: "Back", icon: "chevron.left", render: (props, state) =>
-      button({ icon: "chevron.left", action: "back", enabled: state.canGoBack }) },
-    address: { title: "Address bar", render: (_, state) => button({ label: state.host || "Open location", action: "editAddress" }) },
-  },
-  // <aria:layout>
-  layout: row([part("back"), part("address", { grow: true }), slot("buttons")]),
-  // </aria:layout>
-});
-```
-
-- A layout is made of `row`, `column`, `spacer`, `divider`, `part("name")` and `slot("name")`. It's fixed: it can't read props or state, but a part can draw nothing.
-- The `<aria:layout>` comments mark the lines the editor rewrites when you save. The parts and everything else in the file stay as you wrote them. Without the markers, the editor shows the parts but can't change them.
-- A part that fails to render shows a warning sign, and the rest of the component keeps working.
+Keep each component to one thing, like a button, the address bar or the tab list, and arrange them with panels in the layout editor. `width` and `height` give a component's size when it's first placed. A component that leaves out `height` fits its content, up to the space it's placed in, so a popup like quick settings grows from the edge it's pinned to.
 
 Any piece takes `grow`, `width`, `height` and `padding`. A `false` or `null` child is skipped, so `state.isLoading && text("Loading")` works.
 
-Use a command name for simple actions or supply an argument, such as `run("selectTab", tab.id)`. A function action receives `(aria, state, local, event)`. It can update local state, open or close components, navigate, open tabs and run commands. Use `keys` to bind an action and `handles` to supply its behavior when invoked from a menu, shortcut or another add-on. Local state resets when the component closes.
+Use a command name for simple actions or supply an argument, such as `run("selectTab", tab.id)`. A function action receives `(aria, state, local, event)`. It can update local state, open or close components, navigate, open tabs and run commands. Use `keys` to bind an action and `handles` to supply its behavior when invoked from a menu, shortcut or another component. Local state resets when the component closes.
 
-Every component receives the active page address, navigation availability, appearance, tab count and active download count. Declare additional data in `uses`, for example `uses: ["tabs", "downloads"]`. Other available sections include bookmarks, page details, settings, userscripts, console messages and download notices. The browser handles permission grants and password prompts in native UI.
+Every component receives the active page address, navigation availability, appearance, tab count and active download count. Declare additional data in `uses`, for example `uses: ["tabs", "downloads"]`. The sections are `tabs`, `bookmarks`, `downloads`, `history`, `page`, `settings`, `profiles`, `db`, `passwords`, `console` and `notices`. Database and password commands only work for a component that declares the matching section.
+
+- **Page code.** `pageScripts` injects code into matching pages. Page code calls `aria.emit(name, data)` and the component's `onPageEvent` handler receives it, along with the page's real origin.
+- **Notifications.** Any component can show a notice with `sdk.notices.show(...)`. Camera and microphone requests also appear as notices. They appear as cards in the layout's notification area. Answering one needs a real click. If the layout has no notification area and no active component uses `notices`, WebKit shows its own prompt instead.
+- **Database.** `sdk.db` runs SQL on the profile's `browser.sqlite`. Queries are read-only, writes can't touch the core browser tables, and other database files can't be attached. Each component also gets its own key-value namespace.
+- **Passwords.** Passwords stay in the macOS Keychain. Components see only the site and username. Filling or copying a password needs a direct user action, and filling is refused on any other site.
 
 See the [typed component API](Browser/Resources/PanelDefaults/aria.d.ts) for all controls, state fields and commands. The [bundled components](Browser/Resources/PanelDefaults/Components) include working examples of suggestions, drag-and-drop, keyboard bindings and conditional panels. Files run in disposable WebKit workers with a one-second time limit. The editor reports load and render errors.
 
@@ -153,13 +156,15 @@ Requires **macOS 15 or later**. Install updates from the releases page.
 | Action | Shortcut |
 | --- | --- |
 | Open a new tab | ⌘ T |
+| Edit the address | ⌘ L |
 | Close the current tab | ⌘ W |
 | Reopen a closed tab | ⇧ ⌘ T |
 | Find in page | ⌘ F |
 | Next / previous match | ⌘ G / ⇧ ⌘ G |
 | Show history | ⌘ Y |
-| Copy the page link | ⇧ ⌘ C |
 | Zoom in / out / reset | ⌘ + / ⌘ − / ⌘ 0 |
+
+Rebind any of these in **Settings → Keybinds**. Components can add their own, such as ⇧ ⌘ P for the password manager.
 
 </details>
 

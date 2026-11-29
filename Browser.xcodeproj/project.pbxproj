@@ -19,6 +19,9 @@
 		F1EB00000000000000000004 /* LayoutRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000004 /* LayoutRenderer.swift */; };
 		F1EB00000000000000000007 /* KeybindStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000007 /* KeybindStore.swift */; };
 		F1EB00000000000000000008 /* AriaSDK.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000008 /* AriaSDK.swift */; };
+		F1EB00000000000000000009 /* ProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000009 /* ProfileStore.swift */; };
+		F1EB0000000000000000000A /* BrowserSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000000A /* BrowserSettingsPage.swift */; };
+		F1EB0000000000000000000B /* BrowserOnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000000B /* BrowserOnboardingView.swift */; };
 		2B336D762C3D4C8300B63C2B /* TrafficLightControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B336D752C3D4C8300B63C2B /* TrafficLightControls.swift */; };
 		2B336D782C3D4C8300B63C2B /* LiquidGlassView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B336D772C3D4C8300B63C2B /* LiquidGlassView.swift */; };
 		2B336D7E2C3D4C8400B63C2B /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B336D7D2C3D4C8400B63C2B /* BrowserState.swift */; };
@@ -30,15 +33,10 @@
 		2BC100112D1D000100000001 /* BrowserInternalPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC100102D1D000100000001 /* BrowserInternalPage.swift */; };
 		2B336D8B2C3D4C8700B63C2B /* BrowserPersistenceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B336D8C2C3D4C8700B63C2B /* BrowserPersistenceStore.swift */; };
 		2B336D912C3D4C8800B63C2B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2B336D902C3D4C8800B63C2B /* Assets.xcassets */; };
-		2B0B8466F7425FEBAA3AA46F /* BrowserFailureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BE48B6A936220AE0C933BFB /* BrowserFailureView.swift */; };
-		2BA155E22421955C0E3D7A81 /* BrowserFullSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B20600C79A775026EFE02AE /* BrowserFullSettingsPage.swift */; };
-		2B69F0B907CDDCAFBD14A503 /* BrowserToasts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B53DCE0285482951017ECF8 /* BrowserToasts.swift */; };
 		2BB13BB91B85465D924F9C18 /* BrowserWindowOcclusion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B80BA7A6CEBF38327BFC67D /* BrowserWindowOcclusion.swift */; };
-		2BC200012D22000100000001 /* BrowserCredentialKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC200002D22000100000001 /* BrowserCredentialKeychain.swift */; };
-		2BC300012D23000100000001 /* BrowserUserScriptStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC300002D23000100000001 /* BrowserUserScriptStore.swift */; };
-		2BC300032D23000100000001 /* video-controls.js in Resources */ = {isa = PBXBuildFile; fileRef = 2BC300022D23000100000001 /* video-controls.js */; };
 		F1ED00000000000000000003 /* PanelDefaults in Resources */ = {isa = PBXBuildFile; fileRef = F1EC00000000000000000003 /* PanelDefaults */; };
 		2BDCF270B83A14E422BE8B72 /* BrowserStorageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B82629A612B3E12E1731A81 /* BrowserStorageModels.swift */; };
+		2B7A9E12C4F041A29D8B3001 /* BrowserCredentialKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B7A9E12C4F041A29D8B3002 /* BrowserCredentialKeychain.swift */; };
 		2BB103B19E83796381BD27EE /* SQLiteSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B8222F79C78DBED7751697F /* SQLiteSupport.swift */; };
 		2BC1000D2D1B000100000001 /* BrowserExternalURLRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC1000C2D1B000100000001 /* BrowserExternalURLRouter.swift */; };
 /* End PBXBuildFile section */
@@ -59,6 +57,9 @@
 		F1EA00000000000000000004 /* LayoutRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutRenderer.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000007 /* KeybindStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeybindStore.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000008 /* AriaSDK.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AriaSDK.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000009 /* ProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileStore.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000000A /* BrowserSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSettingsPage.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000000B /* BrowserOnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserOnboardingView.swift; sourceTree = "<group>"; };
 		2B336D752C3D4C8300B63C2B /* TrafficLightControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrafficLightControls.swift; sourceTree = "<group>"; };
 		2B336D772C3D4C8300B63C2B /* LiquidGlassView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassView.swift; sourceTree = "<group>"; };
 		2B336D7D2C3D4C8400B63C2B /* BrowserState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserState.swift; sourceTree = "<group>"; };
@@ -70,14 +71,9 @@
 		2BC100102D1D000100000001 /* BrowserInternalPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserInternalPage.swift; sourceTree = "<group>"; };
 		2B336D8C2C3D4C8700B63C2B /* BrowserPersistenceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserPersistenceStore.swift; sourceTree = "<group>"; };
 		2B336D902C3D4C8800B63C2B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		2BE48B6A936220AE0C933BFB /* BrowserFailureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFailureView.swift; sourceTree = "<group>"; };
-		2B20600C79A775026EFE02AE /* BrowserFullSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFullSettingsPage.swift; sourceTree = "<group>"; };
-		2B53DCE0285482951017ECF8 /* BrowserToasts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserToasts.swift; sourceTree = "<group>"; };
 		2B80BA7A6CEBF38327BFC67D /* BrowserWindowOcclusion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserWindowOcclusion.swift; sourceTree = "<group>"; };
 		2B82629A612B3E12E1731A81 /* BrowserStorageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserStorageModels.swift; sourceTree = "<group>"; };
-		2BC200002D22000100000001 /* BrowserCredentialKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserCredentialKeychain.swift; sourceTree = "<group>"; };
-		2BC300002D23000100000001 /* BrowserUserScriptStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserUserScriptStore.swift; sourceTree = "<group>"; };
-		2BC300022D23000100000001 /* video-controls.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = Resources/video-controls.js; sourceTree = "<group>"; };
+		2B7A9E12C4F041A29D8B3002 /* BrowserCredentialKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserCredentialKeychain.swift; sourceTree = "<group>"; };
 		F1EC00000000000000000003 /* PanelDefaults */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/PanelDefaults; sourceTree = "<group>"; };
 		2B8222F79C78DBED7751697F /* SQLiteSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLiteSupport.swift; sourceTree = "<group>"; };
 		2BC1000C2D1B000100000001 /* BrowserExternalURLRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserExternalURLRouter.swift; sourceTree = "<group>"; };
@@ -123,11 +119,11 @@
 					F1EA00000000000000000004 /* LayoutRenderer.swift */,
 					F1EA00000000000000000007 /* KeybindStore.swift */,
 					F1EA00000000000000000008 /* AriaSDK.swift */,
+					F1EA00000000000000000009 /* ProfileStore.swift */,
 					2B336D862C3D4C8700B63C2B /* BrowserModels.swift */,
 					2B336D8A2C3D4C8700B63C2B /* BrowserNavigation.swift */,
 					2BC100102D1D000100000001 /* BrowserInternalPage.swift */,
 					2BC1000C2D1B000100000001 /* BrowserExternalURLRouter.swift */,
-					2BC300002D23000100000001 /* BrowserUserScriptStore.swift */,
 					2B336D7D2C3D4C8400B63C2B /* BrowserState.swift */,
 					2B336D882C3D4C8700B63C2B /* BrowserTab.swift */,
 					2B336D662C3D4C8000B63C2B /* WebView.swift */,
@@ -138,7 +134,6 @@
 				2B336D902C3D4C8800B63C2B /* Assets.xcassets */,
 				2B336D952C3D5EA000B63C2B /* Info.plist */,
 				2BC100152D1F000100000001 /* Browser.entitlements */,
-				2BC300022D23000100000001 /* video-controls.js */,
 				F1EC00000000000000000003 /* PanelDefaults */,
 			);
 			path = Browser;
@@ -157,10 +152,9 @@
 			children = (
 				2B336D6F2C3D4C8200B63C2B /* WindowAccessor.swift */,
 				2B336D772C3D4C8300B63C2B /* LiquidGlassView.swift */,
-				2BE48B6A936220AE0C933BFB /* BrowserFailureView.swift */,
-				2B20600C79A775026EFE02AE /* BrowserFullSettingsPage.swift */,
-				2B53DCE0285482951017ECF8 /* BrowserToasts.swift */,
 				2B80BA7A6CEBF38327BFC67D /* BrowserWindowOcclusion.swift */,
+				F1EA0000000000000000000A /* BrowserSettingsPage.swift */,
+				F1EA0000000000000000000B /* BrowserOnboardingView.swift */,
 			);
 			path = Window;
 			sourceTree = "<group>";
@@ -169,9 +163,9 @@
 				isa = PBXGroup;
 					children = (
 						2B336D7F2C3D4C8500B63C2B /* BrowserDatabase.swift */,
-						2BC200002D22000100000001 /* BrowserCredentialKeychain.swift */,
 						2B336D8C2C3D4C8700B63C2B /* BrowserPersistenceStore.swift */,
 						2B82629A612B3E12E1731A81 /* BrowserStorageModels.swift */,
+						2B7A9E12C4F041A29D8B3002 /* BrowserCredentialKeychain.swift */,
 						2B8222F79C78DBED7751697F /* SQLiteSupport.swift */,
 				);
 				path = Persistence;
@@ -240,7 +234,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				2B336D912C3D4C8800B63C2B /* Assets.xcassets in Resources */,
-				2BC300032D23000100000001 /* video-controls.js in Resources */,
 				F1ED00000000000000000003 /* PanelDefaults in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -262,6 +255,9 @@
 					F1EB00000000000000000004 /* LayoutRenderer.swift in Sources */,
 					F1EB00000000000000000007 /* KeybindStore.swift in Sources */,
 					F1EB00000000000000000008 /* AriaSDK.swift in Sources */,
+					F1EB00000000000000000009 /* ProfileStore.swift in Sources */,
+					F1EB0000000000000000000A /* BrowserSettingsPage.swift in Sources */,
+					F1EB0000000000000000000B /* BrowserOnboardingView.swift in Sources */,
 					2B336D852C3D4C8700B63C2B /* BrowserModels.swift in Sources */,
 					2B336D892C3D4C8700B63C2B /* BrowserNavigation.swift in Sources */,
 					2BC100112D1D000100000001 /* BrowserInternalPage.swift in Sources */,
@@ -275,13 +271,9 @@
 				2B336D832C3D4C8600B63C2B /* CursorModifier.swift in Sources */,
 				2B336D702C3D4C8200B63C2B /* WindowAccessor.swift in Sources */,
 				2B336D782C3D4C8300B63C2B /* LiquidGlassView.swift in Sources */,
-					2B0B8466F7425FEBAA3AA46F /* BrowserFailureView.swift in Sources */,
-					2BA155E22421955C0E3D7A81 /* BrowserFullSettingsPage.swift in Sources */,
-					2B69F0B907CDDCAFBD14A503 /* BrowserToasts.swift in Sources */,
 					2BB13BB91B85465D924F9C18 /* BrowserWindowOcclusion.swift in Sources */,
-					2BC200012D22000100000001 /* BrowserCredentialKeychain.swift in Sources */,
-					2BC300012D23000100000001 /* BrowserUserScriptStore.swift in Sources */,
 						2BDCF270B83A14E422BE8B72 /* BrowserStorageModels.swift in Sources */,
+						2B7A9E12C4F041A29D8B3001 /* BrowserCredentialKeychain.swift in Sources */,
 						2BB103B19E83796381BD27EE /* SQLiteSupport.swift in Sources */,
 				);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -325,7 +317,7 @@
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -388,7 +380,7 @@
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -413,7 +405,7 @@
 				CODE_SIGN_ENTITLEMENTS = Browser/Browser.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 41;
+				CURRENT_PROJECT_VERSION = 42;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -423,8 +415,11 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.5.4;
-				OTHER_LDFLAGS = "-lsqlite3";
+				MARKETING_VERSION = 1.6.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lsqlite3",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.ryankuah.browser;
 				PRODUCT_NAME = Aria;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -440,7 +435,7 @@
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 41;
+				CURRENT_PROJECT_VERSION = 42;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -451,8 +446,11 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.5.4;
-				OTHER_LDFLAGS = "-lsqlite3";
+				MARKETING_VERSION = 1.6.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lsqlite3",
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.ryankuah.browser;
 				PRODUCT_NAME = Aria;
 				SWIFT_EMIT_LOC_STRINGS = YES;

@@ -49,7 +49,9 @@ final class BrowserWebContainerView: NSView {
         didSet {
             hostedWebView?.occlusionRects = occlusionRects
             window?.invalidateCursorRects(for: self)
-            hostedWebView.map { window?.invalidateCursorRects(for: $0) }
+            if let hostedWebView {
+                window?.invalidateCursorRects(for: hostedWebView)
+            }
         }
     }
 
@@ -77,13 +79,13 @@ final class BrowserWebContainerView: NSView {
         nil
     }
 
-    func setWebView(_ webView: BrowserWebView?) {
-        guard hostedWebView !== webView else {
+    func setWebView(_ targetWebView: BrowserWebView?) {
+        guard hostedWebView !== targetWebView else {
             return
         }
 
         if hostedWebView?.isElementFullscreenTransitionActive == true {
-            pendingWebView = webView
+            pendingWebView = targetWebView
             hasPendingWebView = true
             return
         }
@@ -92,20 +94,20 @@ final class BrowserWebContainerView: NSView {
         hasPendingWebView = false
         fullscreenObservation = nil
         hostedWebView?.removeFromSuperview()
-        hostedWebView = webView
+        hostedWebView = targetWebView
         isMountNotificationPending = false
 
-        guard let webView else {
+        guard let targetWebView else {
             return
         }
 
-        webView.occlusionRects = occlusionRects
-        webView.removeFromSuperview()
-        webView.translatesAutoresizingMaskIntoConstraints = true
-        webView.autoresizingMask = [.width, .height]
-        webView.frame = webViewHost.bounds
-        webViewHost.addSubview(webView)
-        fullscreenObservation = webView.observe(\.fullscreenState, options: [.new]) { [weak self] webView, _ in
+        targetWebView.occlusionRects = occlusionRects
+        targetWebView.removeFromSuperview()
+        targetWebView.translatesAutoresizingMaskIntoConstraints = true
+        targetWebView.autoresizingMask = [.width, .height]
+        targetWebView.frame = webViewHost.bounds
+        webViewHost.addSubview(targetWebView)
+        fullscreenObservation = targetWebView.observe(\.fullscreenState, options: [.new]) { [weak self] webView, _ in
             DispatchQueue.main.async {
                 guard !webView.isElementFullscreenTransitionActive else {
                     return
@@ -130,15 +132,16 @@ final class BrowserWebContainerView: NSView {
             return
         }
 
-        let webView = pendingWebView
+        let nextWebView = pendingWebView
         pendingWebView = nil
         hasPendingWebView = false
-        setWebView(webView)
+        setWebView(nextWebView)
     }
 
     override func layout() {
         super.layout()
         webViewHost.frame = bounds
+        hostedWebView?.frame = webViewHost.bounds
         notifyMountedIfReady()
     }
 
@@ -156,7 +159,7 @@ final class BrowserWebContainerView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        focusHostedWebView()
+        focusHostedContent()
         super.mouseDown(with: event)
     }
 
@@ -177,13 +180,27 @@ final class BrowserWebContainerView: NSView {
 
         hostedWebView.frame = webViewHost.bounds
         hostedWebView.layoutSubtreeIfNeeded()
-        focusHostedWebView()
+        // A newly shown tab shouldn't take the keyboard from a field being typed in, like an
+        // address bar focused by New Tab.
+        if !isEditingTextOutsidePage {
+            focusHostedContent()
+        }
 
         isMountNotificationPending = false
         onWebViewMounted?()
     }
 
-    private func focusHostedWebView() {
+    private var isEditingTextOutsidePage: Bool {
+        guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor else { return false }
+        var view: NSView? = editor
+        while let current = view {
+            if current is WKWebView { return false }
+            view = current.superview
+        }
+        return true
+    }
+
+    private func focusHostedContent() {
         guard let hostedWebView,
               window?.firstResponder !== hostedWebView else {
             return
@@ -318,20 +335,18 @@ final class BrowserWebView: WKWebView {
         super.cursorUpdate(with: event)
     }
 
-    static func makeConfiguration(userScripts: [BrowserUserScript] = []) -> WKWebViewConfiguration {
+    static func makeConfiguration(pageScripts: [ComponentPageScript] = []) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
-        configure(configuration, userScripts: userScripts)
+        configure(configuration, pageScripts: pageScripts)
         return configuration
     }
 
     static func configure(
         _ configuration: WKWebViewConfiguration,
         consoleMessageHandler: WKScriptMessageHandler? = nil,
-        autofillMessageHandler: WKScriptMessageHandler? = nil,
+        pageEventMessageHandler: WKScriptMessageHandler? = nil,
         mediaMessageHandler: WKScriptMessageHandler? = nil,
-        userScriptMessageHandler: WKScriptMessageHandler? = nil,
-        userScriptBridgeToken: String? = nil,
-        userScripts: [BrowserUserScript] = []
+        pageScripts: [ComponentPageScript] = []
     ) {
         configuration.applicationNameForUserAgent = Self.safariUserAgentSuffix
         configuration.preferences.isElementFullscreenEnabled = true
@@ -344,41 +359,32 @@ final class BrowserWebView: WKWebView {
         if let consoleMessageHandler {
             userContentController.add(consoleMessageHandler, name: "browserConsole")
         }
-        if let autofillMessageHandler {
-            userContentController.add(autofillMessageHandler, contentWorld: .defaultClient, name: "browserAutofill")
+        if let pageEventMessageHandler {
+            userContentController.add(pageEventMessageHandler, contentWorld: .defaultClient, name: "ariaPageEvent")
         }
         if let mediaMessageHandler {
             userContentController.add(mediaMessageHandler, name: "browserMedia")
         }
-        if let userScriptMessageHandler {
-            userContentController.add(userScriptMessageHandler, contentWorld: .defaultClient, name: "browserUserScript")
-        }
-        installConfiguredUserScripts(
+        installConfiguredScripts(
             on: userContentController,
             includeConsoleBridge: consoleMessageHandler != nil,
-            includeAutofillBridge: autofillMessageHandler != nil,
             includeMediaBridge: mediaMessageHandler != nil,
-            userScriptBridgeToken: userScriptBridgeToken,
-            userScripts: userScripts
+            pageScripts: pageScripts
         )
     }
 
-    static func replaceConfiguredUserScripts(
+    static func replaceConfiguredScripts(
         on userContentController: WKUserContentController,
         includeConsoleBridge: Bool,
-        includeAutofillBridge: Bool,
         includeMediaBridge: Bool,
-        userScriptBridgeToken: String? = nil,
-        userScripts: [BrowserUserScript]
+        pageScripts: [ComponentPageScript]
     ) {
         userContentController.removeAllUserScripts()
-        installConfiguredUserScripts(
+        installConfiguredScripts(
             on: userContentController,
             includeConsoleBridge: includeConsoleBridge,
-            includeAutofillBridge: includeAutofillBridge,
             includeMediaBridge: includeMediaBridge,
-            userScriptBridgeToken: userScriptBridgeToken,
-            userScripts: userScripts
+            pageScripts: pageScripts
         )
     }
 
@@ -533,28 +539,17 @@ final class BrowserWebView: WKWebView {
         return json
     }
 
-    private static func installConfiguredUserScripts(
+    private static func installConfiguredScripts(
         on userContentController: WKUserContentController,
         includeConsoleBridge: Bool,
-        includeAutofillBridge: Bool,
         includeMediaBridge: Bool,
-        userScriptBridgeToken: String?,
-        userScripts: [BrowserUserScript]
+        pageScripts: [ComponentPageScript]
     ) {
         if includeConsoleBridge {
             userContentController.addUserScript(WKUserScript(
                 source: consoleBridgeScript,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false
-            ))
-        }
-
-        if includeAutofillBridge {
-            userContentController.addUserScript(WKUserScript(
-                source: autofillBridgeScript,
-                injectionTime: .atDocumentEnd,
-                forMainFrameOnly: false,
-                in: .defaultClient
             ))
         }
 
@@ -566,21 +561,18 @@ final class BrowserWebView: WKWebView {
             ))
         }
 
-        for userScript in userScripts where userScript.isRunnable {
+        for script in pageScripts where script.isRunnable {
             userContentController.addUserScript(WKUserScript(
-                source: wrappedUserScriptSource(
-                    for: userScript,
-                    bridgeToken: userScriptBridgeToken
-                ),
-                injectionTime: webKitInjectionTime(for: userScript.injectionTime),
-                forMainFrameOnly: userScript.forMainFrameOnly,
+                source: wrappedPageScriptSource(for: script),
+                injectionTime: webKitInjectionTime(for: script.runAt),
+                forMainFrameOnly: !script.allFrames,
                 in: .defaultClient
             ))
         }
     }
 
-    private static func webKitInjectionTime(for injectionTime: BrowserUserScriptInjectionTime) -> WKUserScriptInjectionTime {
-        switch injectionTime {
+    private static func webKitInjectionTime(for runAt: ComponentPageScriptRunAt) -> WKUserScriptInjectionTime {
+        switch runAt {
         case .documentStart:
             return .atDocumentStart
         case .documentEnd:
@@ -588,58 +580,12 @@ final class BrowserWebView: WKWebView {
         }
     }
 
-    private static func wrappedUserScriptSource(
-        for userScript: BrowserUserScript,
-        bridgeToken: String?
-    ) -> String {
-        let resolvedBridgeToken = bridgeToken ?? ""
-        let sidebarActionEventName = resolvedBridgeToken.isEmpty
-            ? BrowserUserScript.sidebarActionEventName
-            : BrowserUserScript.sidebarActionEventName(bridgeToken: resolvedBridgeToken)
-
+    private static func wrappedPageScriptSource(for script: ComponentPageScript) -> String {
         return #"""
         (() => {
-          const scriptID = __BROWSER_USER_SCRIPT_ID__;
-          const scriptName = __BROWSER_USER_SCRIPT_NAME__;
-          const patterns = __BROWSER_USER_SCRIPT_PATTERNS__;
-          const sidebarActionEventName = __BROWSER_USER_SCRIPT_SIDEBAR_EVENT__;
-          const bridgeToken = __BROWSER_USER_SCRIPT_BRIDGE_TOKEN__;
-          const browserUserScript = Object.freeze({
-            id: scriptID,
-            onSidebarAction(handler) {
-              if (typeof handler !== "function") return () => {};
-              const listener = event => {
-                if (event?.detail?.id === scriptID) handler(event);
-              };
-              window.addEventListener(sidebarActionEventName, listener);
-              return () => window.removeEventListener(sidebarActionEventName, listener);
-            },
-            download(values, options = {}) {
-              if (!bridgeToken) return 0;
-              const urls = (Array.isArray(values) ? values : [values])
-                .map(value => String(value || "").trim())
-                .filter(Boolean)
-                .slice(0, 500);
-              if (urls.length === 0) return 0;
-
-              const folderName = typeof options?.folderName === "string"
-                ? options.folderName.trim().slice(0, 160)
-                : "";
-
-              try {
-                window.webkit.messageHandlers.browserUserScript.postMessage({
-                  action: "download",
-                  token: bridgeToken,
-                  scriptID,
-                  urls,
-                  folderName
-                });
-                return urls.length;
-              } catch (_) {
-                return 0;
-              }
-            }
-          });
+          const scriptID = __ARIA_PAGE_SCRIPT_ID__;
+          const componentName = __ARIA_PAGE_SCRIPT_COMPONENT__;
+          const patterns = __ARIA_PAGE_SCRIPT_PATTERNS__;
           const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const wildcardToRegExp = value => new RegExp(`^${String(value).split("*").map(escapeRegExp).join(".*")}$`);
           const matchesHost = (pattern, host) => {
@@ -678,25 +624,33 @@ final class BrowserWebView: WKWebView {
 
           if (!patterns.some(matchesPattern)) return;
 
+          const aria = Object.freeze({
+            emit(name, data) {
+              if (typeof name !== "string" || !name) return;
+              try {
+                const payload = JSON.stringify({
+                  component: componentName,
+                  name,
+                  data: data === undefined ? null : data,
+                  origin: String(location.origin || ""),
+                  href: String(location.href || "")
+                });
+                window.webkit?.messageHandlers?.ariaPageEvent?.postMessage(payload);
+              } catch (_) {}
+            }
+          });
+
           try {
-        __BROWSER_USER_SCRIPT_SOURCE__
+        __ARIA_PAGE_SCRIPT_SOURCE__
           } catch (error) {
-            console.error(`[Browser user script: ${scriptName}]`, error);
+            console.error(`[Aria PageScript: ${scriptID}]`, error);
           }
         })();
         """#
-        .replacingOccurrences(of: "__BROWSER_USER_SCRIPT_ID__", with: javascriptStringLiteral(userScript.id))
-        .replacingOccurrences(of: "__BROWSER_USER_SCRIPT_NAME__", with: javascriptStringLiteral(userScript.displayName))
-        .replacingOccurrences(of: "__BROWSER_USER_SCRIPT_PATTERNS__", with: javascriptArrayLiteral(userScript.normalizedMatchPatternLines))
-        .replacingOccurrences(
-            of: "__BROWSER_USER_SCRIPT_SIDEBAR_EVENT__",
-            with: javascriptStringLiteral(sidebarActionEventName)
-        )
-        .replacingOccurrences(
-            of: "__BROWSER_USER_SCRIPT_BRIDGE_TOKEN__",
-            with: javascriptStringLiteral(resolvedBridgeToken)
-        )
-        .replacingOccurrences(of: "__BROWSER_USER_SCRIPT_SOURCE__", with: indentedUserScriptSource(userScript.source))
+        .replacingOccurrences(of: "__ARIA_PAGE_SCRIPT_ID__", with: javascriptStringLiteral(script.id))
+        .replacingOccurrences(of: "__ARIA_PAGE_SCRIPT_COMPONENT__", with: javascriptStringLiteral(script.component))
+        .replacingOccurrences(of: "__ARIA_PAGE_SCRIPT_PATTERNS__", with: javascriptArrayLiteral(script.matches))
+        .replacingOccurrences(of: "__ARIA_PAGE_SCRIPT_SOURCE__", with: indentedScriptSource(script.code))
     }
 
     private static func javascriptStringLiteral(_ value: String) -> String {
@@ -717,7 +671,7 @@ final class BrowserWebView: WKWebView {
         return literal
     }
 
-    private static func indentedUserScriptSource(_ source: String) -> String {
+    private static func indentedScriptSource(_ source: String) -> String {
         source
             .components(separatedBy: .newlines)
             .map { "            \($0)" }
@@ -945,278 +899,6 @@ final class BrowserWebView: WKWebView {
     })();
     """#
 
-    private static let autofillBridgeScript = #"""
-    (() => {
-      if (window.__browserAutofillBridgeInstalled) return;
-      window.__browserAutofillBridgeInstalled = true;
-
-      const autofillAttribute = "data-browser-autofill-id";
-      const reportedForms = new Map();
-      let scanTimer = null;
-      let lastSubmission = null;
-
-      const post = payload => {
-        try {
-          window.webkit.messageHandlers.browserAutofill.postMessage({
-            ...payload,
-            origin: String(location.origin),
-            href: String(location.href)
-          });
-        } catch (_) {}
-      };
-
-      const normalized = value => String(value || "").toLowerCase();
-      const fieldSignature = field => normalized([
-        field.name,
-        field.id,
-        field.autocomplete,
-        field.placeholder,
-        field.getAttribute("aria-label")
-      ].filter(Boolean).join(" "));
-
-      const isVisible = element => {
-        if (!(element instanceof HTMLElement)) return false;
-        if (element.disabled || element.readOnly || element.type === "hidden") return false;
-        const style = window.getComputedStyle(element);
-        if (style.visibility === "hidden" || style.display === "none") return false;
-        const rect = element.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
-      };
-
-      const isIgnoredPassword = field => {
-        const signature = fieldSignature(field);
-        return /\b(one-time-code|otp|2fa|mfa|verification|verify|code|pin)\b/.test(signature) ||
-          /\b(new-password|new password|confirm|confirmation|repeat|reset)\b/.test(signature);
-      };
-
-      const isPasswordField = field => {
-        return field instanceof HTMLInputElement &&
-          normalized(field.type) === "password" &&
-          isVisible(field) &&
-          !isIgnoredPassword(field);
-      };
-
-      const isUsernameCandidate = field => {
-        if (!(field instanceof HTMLInputElement)) return false;
-        const type = normalized(field.type || "text");
-        if (!["text", "email", "search", "tel", "url", ""].includes(type)) return false;
-        if (!isVisible(field)) return false;
-        const signature = fieldSignature(field);
-        return !/\b(one-time-code|otp|2fa|mfa|verification|verify|code|pin|captcha|search)\b/.test(signature);
-      };
-
-      const usernameScore = field => {
-        const signature = fieldSignature(field);
-        let score = 0;
-        if (normalized(field.type) === "email") score += 20;
-        if (/\b(email|e-mail|username|user name|login|account|identifier)\b/.test(signature)) score += 16;
-        if (/\b(user|mail)\b/.test(signature)) score += 8;
-        if (field.autocomplete && /username|email/.test(normalized(field.autocomplete))) score += 12;
-        return score;
-      };
-
-      const ownerFor = field => {
-        return field.form ||
-          field.closest("form,[role='form'],[data-testid*='login' i],[class*='login' i],[class*='signin' i],[class*='sign-in' i]") ||
-          field.closest("section,main,article,div") ||
-          document.body;
-      };
-
-      const controlsIn = owner => {
-        return Array.from(owner.querySelectorAll("input")).filter(field => field instanceof HTMLInputElement);
-      };
-
-      const fieldName = field => {
-        return field ? (field.name || field.id || field.autocomplete || field.getAttribute("aria-label") || "") : "";
-      };
-
-      const ensureFormID = owner => {
-        let id = owner.getAttribute(autofillAttribute);
-        if (!id) {
-          id = (crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-          owner.setAttribute(autofillAttribute, id);
-        }
-        return id;
-      };
-
-      const detectOwner = owner => {
-        if (!(owner instanceof Element)) return null;
-        const controls = controlsIn(owner);
-        const passwordFields = controls.filter(isPasswordField);
-        if (passwordFields.length !== 1) return null;
-
-        const passwordField = passwordFields[0];
-        const usernameCandidates = controls
-          .filter(isUsernameCandidate)
-          .filter(field => field.compareDocumentPosition(passwordField) & Node.DOCUMENT_POSITION_FOLLOWING);
-
-        usernameCandidates.sort((left, right) => usernameScore(right) - usernameScore(left));
-        const usernameField = usernameCandidates[0] || null;
-        return {
-          owner,
-          formID: ensureFormID(owner),
-          usernameField,
-          passwordField,
-          usernameFieldName: fieldName(usernameField),
-          passwordFieldName: fieldName(passwordField)
-        };
-      };
-
-      const detectFromPasswordField = passwordField => detectOwner(ownerFor(passwordField));
-
-      const detectUsernameOnlyOwner = owner => {
-        if (!(owner instanceof Element)) return null;
-        const controls = controlsIn(owner);
-        if (controls.some(isPasswordField)) return null;
-
-        const usernameCandidates = controls.filter(isUsernameCandidate);
-        usernameCandidates.sort((left, right) => usernameScore(right) - usernameScore(left));
-        const usernameField = usernameCandidates[0] || null;
-        if (!usernameField || usernameScore(usernameField) < 12) return null;
-
-        return {
-          owner,
-          formID: ensureFormID(owner),
-          usernameField,
-          usernameFieldName: fieldName(usernameField)
-        };
-      };
-
-      const reportDetected = detected => {
-        const signature = `${detected.usernameFieldName}|${detected.passwordFieldName}|${detected.usernameField ? "combined" : "password-only"}`;
-        if (reportedForms.get(detected.formID) === signature) return;
-        reportedForms.set(detected.formID, signature);
-        post({
-          type: "formDetected",
-          formID: detected.formID,
-          usernameFieldName: detected.usernameFieldName,
-          passwordFieldName: detected.passwordFieldName,
-          hasUsernameField: !!detected.usernameField
-        });
-      };
-
-      const scan = () => {
-        scanTimer = null;
-        const seen = new Set();
-        for (const passwordField of Array.from(document.querySelectorAll("input[type='password']"))) {
-          const detected = detectFromPasswordField(passwordField);
-          if (!detected || seen.has(detected.formID)) continue;
-          seen.add(detected.formID);
-          reportDetected(detected);
-        }
-      };
-
-      const scheduleScan = () => {
-        if (scanTimer !== null) return;
-        scanTimer = window.setTimeout(scan, 150);
-      };
-
-      const setValue = (field, value) => {
-        const prototype = Object.getPrototypeOf(field);
-        const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
-        if (descriptor && descriptor.set) {
-          descriptor.set.call(field, value);
-        } else {
-          field.value = value;
-        }
-        try {
-          field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText" }));
-        } catch (_) {
-          field.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-        field.dispatchEvent(new Event("change", { bubbles: true }));
-      };
-
-      window.__browserAutofillFill = payload => {
-        if (!payload || typeof payload.formID !== "string") return false;
-        const owner = Array.from(document.querySelectorAll(`[${autofillAttribute}]`))
-          .find(element => element.getAttribute(autofillAttribute) === payload.formID);
-        const detected = owner ? detectOwner(owner) : null;
-        if (!detected) return false;
-
-        if (detected.usernameField) {
-          setValue(detected.usernameField, String(payload.username || ""));
-        }
-        setValue(detected.passwordField, String(payload.password || ""));
-        return true;
-      };
-
-      const postOnce = payload => {
-        const signature = JSON.stringify(payload);
-        const now = Date.now();
-        if (lastSubmission && lastSubmission.signature === signature && now - lastSubmission.time < 1000) return;
-        lastSubmission = { signature, time: now };
-        post(payload);
-      };
-
-      const captureSubmission = owner => {
-        const detected = detectOwner(owner);
-        if (detected) {
-          const username = detected.usernameField ? String(detected.usernameField.value || "").trim() : "";
-          const password = String(detected.passwordField.value || "");
-          if (!password) return;
-
-          postOnce({
-            type: "credentialsSubmitted",
-            formID: detected.formID,
-            username,
-            password,
-            usernameFieldName: detected.usernameFieldName,
-            passwordFieldName: detected.passwordFieldName
-          });
-          return;
-        }
-
-        const usernameOnly = detectUsernameOnlyOwner(owner);
-        if (!usernameOnly) return;
-        const username = String(usernameOnly.usernameField.value || "").trim();
-        if (!username) return;
-
-        postOnce({
-          type: "usernameSubmitted",
-          formID: usernameOnly.formID,
-          username,
-          usernameFieldName: usernameOnly.usernameFieldName
-        });
-      };
-
-      const submissionOwner = target => {
-        if (!(target instanceof Element)) return null;
-        if (target instanceof HTMLInputElement && normalized(target.type) === "password") return ownerFor(target);
-        return target.closest("form") || ownerFor(target);
-      };
-
-      document.addEventListener("submit", event => {
-        if (event.target instanceof HTMLFormElement) captureSubmission(event.target);
-      }, true);
-
-      document.addEventListener("click", event => {
-        if (!(event.target instanceof Element)) return;
-        const trigger = event.target.closest("button,input[type='submit'],input[type='image'],[role='button']");
-        if (!trigger) return;
-        const owner = submissionOwner(trigger);
-        if (owner) captureSubmission(owner);
-      }, true);
-
-      document.addEventListener("keydown", event => {
-        if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return;
-        const owner = submissionOwner(event.target);
-        if (owner) captureSubmission(owner);
-      }, true);
-
-      document.addEventListener("focusin", scheduleScan, true);
-      window.addEventListener("load", scheduleScan, { once: true });
-      if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", scheduleScan, { once: true });
-      } else {
-        scheduleScan();
-      }
-
-      const observer = new MutationObserver(scheduleScan);
-      observer.observe(document.documentElement, { childList: true, subtree: true });
-    })();
-    """#
-
 }
 
 final class BrowserConsoleScriptMessageHandler: NSObject, WKScriptMessageHandler {
@@ -1233,7 +915,7 @@ final class BrowserConsoleScriptMessageHandler: NSObject, WKScriptMessageHandler
     }
 }
 
-final class BrowserAutofillScriptMessageHandler: NSObject, WKScriptMessageHandler {
+final class BrowserPageEventScriptMessageHandler: NSObject, WKScriptMessageHandler {
     weak var browser: BrowserState?
 
     init(browser: BrowserState) {
@@ -1241,11 +923,14 @@ final class BrowserAutofillScriptMessageHandler: NSObject, WKScriptMessageHandle
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let body = message.body
+        let webView = message.webView as? BrowserWebView
+        let frameInfo = message.frameInfo
         Task { @MainActor [weak browser] in
-            browser?.receiveAutofillMessage(
-                message.body,
-                webView: message.webView as? BrowserWebView,
-                frameInfo: message.frameInfo
+            browser?.receivePageEventMessage(
+                body,
+                webView: webView,
+                frameInfo: frameInfo
             )
         }
     }
@@ -1261,24 +946,6 @@ final class BrowserMediaScriptMessageHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         Task { @MainActor [weak browser] in
             browser?.receiveMediaStateMessage(
-                message.body,
-                webView: message.webView as? BrowserWebView,
-                frameInfo: message.frameInfo
-            )
-        }
-    }
-}
-
-final class BrowserUserScriptMessageHandler: NSObject, WKScriptMessageHandler {
-    weak var browser: BrowserState?
-
-    init(browser: BrowserState) {
-        self.browser = browser
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        Task { @MainActor [weak browser] in
-            browser?.receiveUserScriptMessage(
                 message.body,
                 webView: message.webView as? BrowserWebView,
                 frameInfo: message.frameInfo

@@ -1,10 +1,84 @@
 import AppKit
+import CoreServices
 import WebKit
+
+enum BrowserStylePreset: String, CaseIterable, Identifiable, Sendable {
+    case arc
+    case chrome
+
+    var id: String { rawValue }
+    var fileName: String { self == .arc ? "standard-layout.json" : "chrome-layout.json" }
+}
+
+/// Watches a directory recursively using macOS FSEvents so files added, edited,
+/// renamed, or deleted by external editors are detected live.
+private final class DirectoryEventWatcher {
+    private var stream: FSEventStreamRef?
+    private let queue = DispatchQueue(label: "com.aria.browser.components-watcher", qos: .utility)
+    private let onChange: @Sendable () -> Void
+
+    init(path: String, onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+        start(path: path)
+    }
+
+    private func start(path: String) {
+        let pathsToWatch = [path] as CFArray
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes
+                | kFSEventStreamCreateFlagFileEvents
+                | kFSEventStreamCreateFlagNoDefer
+        )
+        guard let stream = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            { _, info, _, _, _, _ in
+                guard let info else { return }
+                let watcher = Unmanaged<DirectoryEventWatcher>.fromOpaque(info).takeUnretainedValue()
+                watcher.onChange()
+            },
+            &context,
+            pathsToWatch,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            0.12,
+            flags
+        ) else {
+            return
+        }
+        FSEventStreamSetDispatchQueue(stream, queue)
+        if FSEventStreamStart(stream) {
+            self.stream = stream
+        } else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
+    }
+
+    func stop() {
+        guard let stream else { return }
+        self.stream = nil
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+    }
+
+    deinit {
+        stop()
+    }
+}
 
 /// Reads and writes the layout file and the component files.
 @MainActor
 final class LayoutStore: ObservableObject {
     static let shared = LayoutStore()
+    /// Add-ons a style installs beside the ones its layout places. Chrome style
+    /// edits the address in its toolbar, so it has no floating Omnibox.
     @Published private(set) var document = LayoutDocument(root: [])
     @Published private(set) var userComponents: [ComponentDefinition] = []
     /// Each loaded component's source, by component name.
@@ -13,58 +87,18 @@ final class LayoutStore: ObservableObject {
     @Published private(set) var fileError: String?
     @Published private(set) var hasConfigReadError = false
     @Published private(set) var hasLoadedComponents = false
+    @Published private(set) var directory: URL
+    @Published private(set) var isWatchingComponents = false
 
     let bundledFiles: [String]
     private let defaults: URL?
-    let directory: URL
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
     var componentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
-    private var migrationsURL: URL { directory.appendingPathComponent(".migrations.json") }
     private var fileSources: [String: String] = [:]
     private var unreadableFiles: [String] = []
     private var componentTask: Task<Void, Never>?
-
-    private static let keybindsAndHistoryMigrationID = "keybinds-and-history-v1"
-
-    /// Normalized source of the legacy bundled `Shortcuts.js` so upgrades only retire unmodified copies.
-    private static let legacyShortcutsSignature = """
-    // @ts-check
-    /// <reference path="../aria.d.ts" />
-
-    // Aria's keyboard shortcuts. Change a key, add your own, or delete this file to
-    // use the menu commands without these bindings. Commands that another component takes over, like newTab
-    // and find, go to it. Write "+" as "plus".
-    export default defineComponent({
-      name: "Shortcuts",
-      title: "Keyboard shortcuts",
-      icon: "command",
-      summary: "Aria’s keyboard shortcuts. It draws nothing.",
-      opensAs: "none",
-      keys: {
-        "cmd+t": "newTab",
-        "cmd+shift+t": "reopenTab",
-        "cmd+w": "closeTab",
-        "cmd+,": "settings",
-        "cmd+l": "editAddress",
-        "cmd+r": "reload",
-        "cmd+[": "back",
-        "cmd+]": "forward",
-        "cmd+f": "find",
-        "cmd+g": "findNext",
-        "cmd+shift+g": "findPrevious",
-        "cmd+y": "history",
-        "cmd+shift+c": "copyLink",
-        "cmd+opt+j": "console",
-        "cmd+=": "zoomIn",
-        "cmd+shift+plus": "zoomIn",
-        "cmd+-": "zoomOut",
-        "cmd+0": "resetZoom",
-        // ⌘1 to ⌘9: bookmarks first, then tabs.
-        ...Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ["cmd+" + n, run("selectItem", n)])),
-      },
-      render: () => null,
-    });
-    """
+    private var componentsWatcher: DirectoryEventWatcher?
+    private var watcherDebounceTask: Task<Void, Never>?
 
     init(directory: URL? = nil, defaults: URL? = Bundle.main.url(forResource: "PanelDefaults", withExtension: nil)) {
         self.defaults = defaults
@@ -72,116 +106,133 @@ final class LayoutStore: ObservableObject {
             (try? FileManager.default.contentsOfDirectory(atPath: $0.appendingPathComponent("Components").path))?
                 .filter { $0.hasSuffix(".js") }.sorted() ?? []
         } ?? []
-        self.directory = directory ?? URL.applicationSupportDirectory
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.ryankuah.browser", isDirectory: true)
+        self.directory = directory ?? ProfileStore.shared.activeDirectory
+        loadCurrentDirectory()
+    }
+
+    func switchDirectory(to newDirectory: URL) {
+        guard newDirectory != directory else { return }
+        stopWatchingComponents()
+        componentTask?.cancel()
+        componentTask = nil
+        fileSources = [:]
+        unreadableFiles = []
+        userComponents = []
+        sources = [:]
+        componentErrors = [:]
+        fileError = nil
+        hasConfigReadError = false
+        hasLoadedComponents = false
+        directory = newDirectory
+        loadCurrentDirectory()
+    }
+
+    private func startWatchingComponents() {
+        stopWatchingComponents()
+        try? FileManager.default.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+        let path = componentsURL.path
+        componentsWatcher = DirectoryEventWatcher(path: path) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.scheduleWatchedReload()
+            }
+        }
+        isWatchingComponents = componentsWatcher != nil
+    }
+
+    private func stopWatchingComponents() {
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = nil
+        componentsWatcher?.stop()
+        componentsWatcher = nil
+        isWatchingComponents = false
+    }
+
+    private func scheduleWatchedReload() {
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, let self else { return }
+            self.reloadComponents()
+        }
+    }
+
+    /// Reads the profile's layout. A new profile, or one whose layout is from another version,
+    /// starts from the standard layout; saving backs up the file it replaces.
+    private func loadCurrentDirectory() {
         do {
-            let fm = FileManager.default
             guard let defaults else { throw CocoaError(.fileNoSuchFile) }
             document = try LayoutDocument.read(from: defaults.appendingPathComponent("ui-config.json"))
-            try fm.createDirectory(at: self.directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: componentsURL, withIntermediateDirectories: true)
             if let types = try? Data(contentsOf: defaults.appendingPathComponent("aria.d.ts")) {
-                try? types.write(to: self.directory.appendingPathComponent("aria.d.ts"), options: .atomic)
+                try? types.write(to: directory.appendingPathComponent("aria.d.ts"), options: .atomic)
             }
             switch Self.storedConfig(at: configURL) {
-            case .missing:
-                try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
-                try save(document, allowOverwriteAfterBackup: true)
-                markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
-            case .version(let stored) where stored < LayoutDocument.currentVersion:
-                // Preserve each migration, including a previous backup of the same version.
-                func availableBackup(_ name: String) -> URL {
-                    let original = self.directory.appendingPathComponent(name)
-                    return fm.fileExists(atPath: original.path) ? original.appendingPathExtension(UUID().uuidString) : original
-                }
-                try fm.copyItem(at: configURL, to: availableBackup("ui-config.v\(stored).json"))
-                if fm.fileExists(atPath: componentsURL.path) {
-                    try fm.moveItem(at: componentsURL, to: availableBackup("Components.v\(stored)"))
-                }
-                try installComponents()
-                try save(standardLayout(), allowOverwriteAfterBackup: true)
-                markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
+            case .version(LayoutDocument.currentVersion):
+                document = try LayoutDocument.read(from: configURL)
             case .version:
-                do {
-                    document = try LayoutDocument.read(from: configURL)
-                    hasConfigReadError = false
-                    try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
-                    runOneTimeProfileMigrationsIfNeeded()
-                } catch {
-                    fileError = error.localizedDescription
-                    hasConfigReadError = true
-                }
+                // A layout from another version of Aria: start over, keeping the old files as backups.
+                let fm = FileManager.default
+                let backup = directory.appendingPathComponent("Components.backup.\(Int(Date().timeIntervalSince1970))")
+                if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: componentsURL, to: backup) }
+                try installComponents()
+                try save(try layout(.arc), allowOverwriteAfterBackup: true)
+            case .missing:
+                try installComponents()
+                try save(try layout(.arc), allowOverwriteAfterBackup: true)
             case .unreadable(let message):
                 fileError = message
                 hasConfigReadError = true
             }
-            reloadComponents()
         } catch {
             fileError = error.localizedDescription
             hasConfigReadError = true
-            reloadComponents()
         }
+        reloadComponents()
+        startWatchingComponents()
     }
 
-    private func completedMigrations() -> Set<String> {
-        guard let data = try? Data(contentsOf: migrationsURL),
-              let list = try? JSONDecoder().decode([String].self, from: data) else {
-            return []
-        }
-        return Set(list)
+    /// The bundled Arc or Chrome layout.
+    func layout(_ preset: BrowserStylePreset) throws -> LayoutDocument {
+        guard let defaults else { throw CocoaError(.fileNoSuchFile) }
+        return try LayoutDocument.read(from: defaults.appendingPathComponent(preset.fileName))
     }
 
-    private func markMigrationCompleted(_ id: String) {
-        var set = completedMigrations()
-        guard set.insert(id).inserted else { return }
-        if let data = try? JSONEncoder().encode(Array(set).sorted()) {
-            try? data.write(to: migrationsURL, options: .atomic)
-        }
-    }
-
-    /// Non-destructive upgrade path for existing profiles: retires unmodified legacy `Shortcuts.js`
-    /// so built-in `KeybindStore` edits take effect, and installs `HistoryPage.js` so history stays available.
-    private func runOneTimeProfileMigrationsIfNeeded() {
-        guard !completedMigrations().contains(Self.keybindsAndHistoryMigrationID) else { return }
+    /// Creates a timestamped backup of `ui-config.json` if it exists on disk.
+    @discardableResult
+    func backupConfigIfPresent() -> URL? {
         let fm = FileManager.default
-        let shortcutsURL = componentsURL.appendingPathComponent("Shortcuts.js")
-        if let source = try? String(contentsOf: shortcutsURL, encoding: .utf8) {
-            let normalize: (String) -> String = {
-                $0.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if normalize(source) == normalize(Self.legacyShortcutsSignature) {
-                let archive = directory.appendingPathComponent("Shortcuts.v8.migrated.js")
-                if !fm.fileExists(atPath: archive.path) {
-                    try? fm.moveItem(at: shortcutsURL, to: archive)
-                } else {
-                    try? fm.removeItem(at: shortcutsURL)
-                }
-            }
+        guard fm.fileExists(atPath: configURL.path) else { return nil }
+        let backup = directory.appendingPathComponent("ui-config.backup.\(Int(Date().timeIntervalSince1970)).json")
+        let target = fm.fileExists(atPath: backup.path) ? backup.appendingPathExtension(UUID().uuidString) : backup
+        do {
+            try fm.copyItem(at: configURL, to: target)
+            return target
+        } catch {
+            return nil
         }
-        let historyTarget = componentsURL.appendingPathComponent("HistoryPage.js")
-        if !fm.fileExists(atPath: historyTarget.path),
-           let bundledHistory = defaults?.appendingPathComponent("Components/HistoryPage.js"),
-           fm.fileExists(atPath: bundledHistory.path) {
-            try? fm.copyItem(at: bundledHistory, to: historyTarget)
-        }
-        markMigrationCompleted(Self.keybindsAndHistoryMigrationID)
     }
 
-    func standardLayout() throws -> LayoutDocument {
-        guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-        return try LayoutDocument.read(from: defaults.appendingPathComponent("standard-layout.json"))
+    /// Applies the Arc or Chrome layout, installing the bundled components it places.
+    /// Backs up the current `ui-config.json` first.
+    func applyStylePreset(_ preset: BrowserStylePreset, allowOverwriteAfterBackup: Bool = false) throws {
+        let layout = try layout(preset)
+        if document != layout { backupConfigIfPresent() }
+        try installComponents(for: layout)
+        try save(layout, allowOverwriteAfterBackup: allowOverwriteAfterBackup)
+        reloadComponents()
     }
 
-    func chromeLayout() throws -> LayoutDocument {
-        guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-        return try LayoutDocument.read(from: defaults.appendingPathComponent("chrome-layout.json"))
+    /// Recovery path: backs up the current config and restores the Arc default layout with a WebView.
+    func resetToDefaultLayout() throws {
+        try applyStylePreset(.arc, allowOverwriteAfterBackup: true)
     }
 
-    /// Explicit installation keeps edits and lets removal survive a relaunch.
+    /// Supply missing bundled files while preserving profile-specific edits.
     func installComponents(named names: [String]? = nil) throws {
         guard let bundled = defaults?.appendingPathComponent("Components") else { throw CocoaError(.fileNoSuchFile) }
         let fm = FileManager.default
         try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
-        let files = try names ?? fm.contentsOfDirectory(atPath: bundled.path).filter { $0.hasSuffix(".js") }
+        let files = names ?? bundledFiles
         for file in files {
             let target = componentsURL.appendingPathComponent(file)
             if !fm.fileExists(atPath: target.path) {
@@ -190,20 +241,38 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    /// Installs any bundled components referenced by `document` (plus companion add-ons) that aren't installed yet.
-    func installMissingComponents(for document: LayoutDocument, extras: [String] = []) throws {
-        let available = Set(bundledFiles)
-        var needed = Set<String>()
-        for node in document.allNodes where node.type != LayoutDocument.webViewType {
-            let file = "\(node.type).js"
-            if available.contains(file) { needed.insert(file) }
+    /// Restores a bundled component file back to its default version shipped with Aria.
+    func resetBundledComponent(named fileName: String) throws {
+        guard let bundled = defaults?.appendingPathComponent("Components").appendingPathComponent(fileName) else {
+            throw CocoaError(.fileNoSuchFile)
         }
-        for file in extras where available.contains(file) {
-            needed.insert(file)
-        }
-        guard !needed.isEmpty else { return }
-        try installComponents(named: needed.sorted())
+        let fm = FileManager.default
+        let original = try Data(contentsOf: bundled)
+        try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+        let target = componentsURL.appendingPathComponent(fileName)
+        try original.write(to: target, options: .atomic)
+        reloadComponents()
     }
+
+    /// Moves a component file to the Trash and reloads the component catalog.
+    func removeComponentFile(named fileName: String) throws {
+        let target = componentsURL.appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: target.path) else { return }
+        try FileManager.default.trashItem(at: target, resultingItemURL: nil)
+        reloadComponents()
+    }
+
+    /// Installs the bundled components `document` places that aren't installed yet.
+    func installComponents(for document: LayoutDocument) throws {
+        let available = Set(bundledFiles)
+        let needed = Set(document.allNodes.map { "\($0.type).js" } + Self.alwaysInstalled).filter(available.contains)
+        if !needed.isEmpty { try installComponents(named: needed.sorted()) }
+    }
+
+    /// Component files every layout gets, since the library's presets are made from them.
+    static let alwaysInstalled = [
+        "Button.js", "Text.js", "Field.js", "Picker.js", "Divider.js", "Suggestions.js",
+    ]
 
     private enum StoredConfig {
         case missing
@@ -220,15 +289,8 @@ final class LayoutStore: ObservableObject {
             return .unreadable(error.localizedDescription)
         }
         struct VersionProbe: Decodable { var version: Int }
-        struct LegacyNodeProbe: Decodable { var id: String; var type: String }
-        struct LegacyLayoutProbe: Decodable { var version: Int; var root: [LegacyNodeProbe] }
         do {
-            let version = try JSONDecoder().decode(VersionProbe.self, from: data).version
-            if version < LayoutDocument.currentVersion {
-                // Verify the legacy file is a structurally valid layout before ever migrating it.
-                _ = try JSONDecoder().decode(LegacyLayoutProbe.self, from: data)
-            }
-            return .version(version)
+            return .version(try JSONDecoder().decode(VersionProbe.self, from: data).version)
         } catch {
             return .unreadable("Couldn’t read ui-config.json (\(error.localizedDescription)).")
         }
@@ -244,8 +306,8 @@ final class LayoutStore: ObservableObject {
         case .unreadable(let message):
             fileError = message
             hasConfigReadError = true
-        case .version(let stored) where stored < LayoutDocument.currentVersion:
-            fileError = "ui-config.json uses older format v\(stored). Relaunch Aria to migrate it."
+        case .version(let stored) where stored != LayoutDocument.currentVersion:
+            fileError = "ui-config.json is from another version of Aria (v\(stored)). Relaunch Aria to replace it."
             hasConfigReadError = true
         case .version:
             do {
@@ -261,7 +323,6 @@ final class LayoutStore: ObservableObject {
 
     func save(_ edited: LayoutDocument, allowOverwriteAfterBackup: Bool = false) throws {
         try edited.validate()
-        let fm = FileManager.default
         let diskState = Self.storedConfig(at: configURL)
         let isProtected: Bool = {
             if hasConfigReadError { return true }
@@ -281,10 +342,8 @@ final class LayoutStore: ObservableObject {
                 hasConfigReadError = true
                 throw NSError(domain: "Aria.LayoutStore", code: 10, userInfo: [NSLocalizedDescriptionKey: message])
             }
-            if fm.fileExists(atPath: configURL.path) {
-                let backup = directory.appendingPathComponent("ui-config.backup.\(Int(Date().timeIntervalSince1970)).json")
-                let target = fm.fileExists(atPath: backup.path) ? backup.appendingPathExtension(UUID().uuidString) : backup
-                try fm.copyItem(at: configURL, to: target)
+            guard backupConfigIfPresent() != nil || !FileManager.default.fileExists(atPath: configURL.path) else {
+                throw CocoaError(.fileWriteUnknown)
             }
         }
         let encoder = JSONEncoder()
@@ -295,19 +354,103 @@ final class LayoutStore: ObservableObject {
         hasConfigReadError = false
     }
 
-    /// Writes a rearranged layout into its component's file, between the layout markers.
-    func writeLayout(_ layout: PartLayout, for type: String) throws {
-        guard let url = definition(for: type)?.source else { throw CocoaError(.fileNoSuchFile) }
-        let source = try String(contentsOf: url, encoding: .utf8)
-        try ComponentFile.replacingLayout(in: source, with: layout).write(to: url, atomically: true, encoding: .utf8)
-        reloadComponents()
+    /// What a name opens: a component, something built in, or a panel ("panel:<id>") placed in the layout.
+    func definition(for name: String) -> ComponentDefinition? {
+        Self.definition(for: name, in: document, components: userComponents)
     }
 
-    func definition(for type: String) -> ComponentDefinition? {
-        type == LayoutDocument.webViewType ? ComponentCatalog.webView : userComponents.first { $0.type == type }
+    /// Looks a name up in `document`, so the editor can find the panels in its draft.
+    nonisolated static func definition(for name: String, in document: LayoutDocument,
+                           components: [ComponentDefinition]) -> ComponentDefinition? {
+        // A row's copy of a component inside a list item is that component.
+        if name.contains("@") { return definition(for: LayoutDocument.rowBase(name), in: document, components: components) }
+        switch name {
+        case LayoutDocument.webViewType: return ComponentCatalog.webView
+        case LayoutDocument.trafficLightsType: return ComponentCatalog.trafficLights
+        case LayoutDocument.panelType: return ComponentCatalog.panelTemplate
+        case LayoutDocument.listType: return ComponentCatalog.listTemplate
+        case LayoutDocument.itemType: return ComponentCatalog.item
+        case LayoutDocument.sectionType: return ComponentCatalog.section
+        default:
+            if let part = ComponentCatalog.itemParts[name] { return part }
+            if name.hasPrefix(LayoutDocument.listPrefix) {
+                return ListSource(rawValue: String(name.dropFirst(LayoutDocument.listPrefix.count))).map(ComponentCatalog.list)
+            }
+            if let id = LayoutDocument.panelID(name) {
+                guard let owner = document.node(id), owner.isPanel else { return nil }
+                return ComponentCatalog.panel(owner)
+            }
+            if let instance = LayoutDocument.instance(name) {
+                guard let node = document.node(instance.id), node.isInstance, node.type == instance.type,
+                      let base = components.first(where: { $0.type == instance.type }) else { return nil }
+                return ComponentCatalog.instance(base, node: node)
+            }
+            return components.first { $0.type == name }
+        }
     }
 
-    var definitions: [ComponentDefinition] { [ComponentCatalog.webView] + userComponents }
+    /// Each placement of an instanced component, as something with its own name.
+    nonisolated static func instances(in document: LayoutDocument, components: [ComponentDefinition]) -> [ComponentDefinition] {
+        document.allNodes.filter(\.isInstance).compactMap { definition(for: $0.name, in: document, components: components) }
+    }
+
+    /// Sources to render, by name: each component file, and each instance under its own name.
+    /// An instanced component renders only as its instances.
+    nonisolated static func renderSources(_ sources: [String: String], in document: LayoutDocument,
+                                          components: [ComponentDefinition]) -> [String: String] {
+        let instanced = Set(components.filter(\.instanced).map(\.type))
+        var result = sources.filter { !instanced.contains($0.key) }
+        let inRows = rowComponentIDs(in: document)
+        for node in document.allNodes where node.isInstance && !inRows.contains(node.id) {
+            if let source = sources[node.type] { result[node.name] = source }
+        }
+        return result
+    }
+
+    /// Components placed inside list items. They render only as each row's copy.
+    nonisolated static func rowComponentIDs(in document: LayoutDocument) -> Set<String> {
+        Set(document.allNodes.filter(\.isItem).flatMap(\.children).filter { !$0.isItemPart }.map(\.id))
+    }
+
+    /// Adds a copy of each component inside a list item for every row the list shows, named
+    /// "<name>@<row id>", with the row as `state.item`. `rows` gives what a list shows.
+    nonisolated static func addRows(to input: inout RenderInput, sources: [String: String], in document: LayoutDocument,
+                                    components: [ComponentDefinition], rows: (LayoutNode) -> [AnyJSON]) {
+        let byType = Dictionary(components.map { ($0.type, $0) }) { first, _ in first }
+        for list in document.allNodes where list.isList {
+            let items = list.children.filter(\.isItem)
+            guard items.contains(where: { $0.children.contains { !$0.isItemPart } }) else { continue }
+            for data in rows(list) {
+                guard let id = data["id"]?.string, let item = list.item(for: data) else { continue }
+                for child in item.children where !child.isItemPart {
+                    guard let source = sources[child.type], let base = byType[child.type] else { continue }
+                    let name = LayoutDocument.rowName(child.name, id)
+                    input.sources[name] = source
+                    input.props[name] = base.resolved(child.isInstance ? child.props ?? [:] : document.props(of: child.type))
+                    input.rows[name] = data
+                }
+            }
+        }
+    }
+
+    /// Prop values with defaults filled in, by name, for everything `renderSources` renders.
+    nonisolated static func renderProps(in document: LayoutDocument, components: [ComponentDefinition]) -> [String: [String: JSONValue]] {
+        var result: [String: [String: JSONValue]] = [:]
+        for definition in components where !definition.instanced {
+            result[definition.type] = definition.resolved(document.props(of: definition.type))
+        }
+        let byType = Dictionary(components.map { ($0.type, $0) }) { first, _ in first }
+        let inRows = rowComponentIDs(in: document)
+        for node in document.allNodes where node.isInstance && !inRows.contains(node.id) {
+            if let base = byType[node.type] { result[node.name] = base.resolved(node.props ?? [:]) }
+        }
+        return result
+    }
+
+    /// The size a node takes when nothing pins two opposite edges.
+    func natural(_ node: LayoutNode) -> CGSize {
+        definition(for: node.name)?.natural(node.role) ?? CGSize(width: 240, height: 200)
+    }
 
     /// Whether a component is currently active in the browser. Placed components are only active
     /// while placed as a view in the layout; overlays, pages, and headless components are active
@@ -315,14 +458,56 @@ final class LayoutStore: ObservableObject {
     func isActive(_ definition: ComponentDefinition) -> Bool {
         switch definition.opensAs {
         case .placed:
-            document.allNodes.contains { $0.type == definition.type && $0.role == .view }
+            document.allNodes.contains { $0.role == .view && $0.name == definition.type }
         case .overlay, .page, .nowhere:
             true
         }
     }
 
+    /// Installed component files that are active, and each placed instance.
     var activeComponents: [ComponentDefinition] {
-        userComponents.filter { isActive($0) }
+        userComponents.filter { !$0.instanced && isActive($0) } + instanceDefinitions
+    }
+
+    /// Each placement of an instanced component.
+    var instanceDefinitions: [ComponentDefinition] {
+        Self.instances(in: document, components: userComponents)
+    }
+
+    /// Placed panels, as things that open and close.
+    var panelDefinitions: [ComponentDefinition] {
+        document.panels.compactMap { definition(for: $0.panelKey) }
+    }
+
+    /// Everything that can open, close or take keys right now: active components and placed panels.
+    var activeDefinitions: [ComponentDefinition] {
+        activeComponents + panelDefinitions
+    }
+
+    /// Instances placed to show `content`, like the Fields showing the address.
+    func nodes(showing content: String) -> [LayoutNode] {
+        document.allNodes.filter { $0.isInstance && $0.props?["content"]?.string == content }
+    }
+
+    /// Lists placed showing `source`.
+    func lists(of source: ListSource) -> [LayoutNode] {
+        document.allNodes.filter { $0.isList && $0.listSettings.source == source }
+    }
+
+    /// Whether something in the layout answers a command that only components answer: a component
+    /// that handles it, or a field or list Aria opens for it.
+    func canAnswer(_ command: String) -> Bool {
+        if activeComponents.contains(where: { $0.handles[command] != nil }) { return true }
+        switch command {
+        case "editAddress": return !nodes(showing: "address").isEmpty
+        case "find": return !nodes(showing: "find").isEmpty
+        case "downloads": return !nodes(showing: "downloads").isEmpty || !lists(of: .downloads).isEmpty
+        default: return false
+        }
+    }
+
+    var activePageScripts: [ComponentPageScript] {
+        activeComponents.flatMap(\.pageScripts).filter(\.isRunnable)
     }
 
     /// Rereads the component files from disk.
@@ -359,8 +544,7 @@ final class LayoutStore: ObservableObject {
             for (file, result) in results.sorted(by: { $0.key < $1.key }) {
                 do {
                     let spec = try JSONDecoder().decode(ComponentCatalog.UserSpec.self, from: Data(try result.get().utf8))
-                    var definition = try ComponentCatalog.definition(from: spec, source: directory.appendingPathComponent(file))
-                    definition.layoutEditable = definition.layout != nil && ComponentFile.hasLayoutMarkers(files[file] ?? "")
+                    let definition = try ComponentCatalog.definition(from: spec, source: directory.appendingPathComponent(file))
                     if definitions.contains(where: { $0.type == definition.type }) {
                         throw NSError(domain: "Aria.Components", code: 2,
                                       userInfo: [NSLocalizedDescriptionKey: "Another file already defines \(definition.type)."])
@@ -395,7 +579,7 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    private static func readFiles(in folder: URL) throws -> (files: [String: String], unreadable: [String]) {
+    static func readFiles(in folder: URL) throws -> (files: [String: String], unreadable: [String]) {
         guard FileManager.default.fileExists(atPath: folder.path) else { return ([:], []) }
         let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                                options: [.skipsHiddenFiles])
@@ -466,7 +650,7 @@ final class ScriptSandbox {
     private static let evaluate = #"""
     const code = `
     "use strict";
-    const SECTIONS = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "scripts", "console", "notices"];
+    const SECTIONS = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords", "console", "notices", "address"];
     const prop = {
       number: (value = 0, options = {}) => ({ kind: "number", default: value, ...options }),
       choice: (options, value, extra = {}) => ({ kind: "choice", options, default: value ?? options[0], ...extra }),
@@ -475,8 +659,6 @@ final class ScriptSandbox {
     };
     const hover = (options = {}) => ({ kind: "hover", edge: "left", size: 6, ...options });
     const button = (options = {}) => ({ kind: "button", ...options });
-    const slot = (name, options = {}) => ({ kind: "slot", name: String(name), direction: "row", ...options });
-    const part = (name, options = {}) => ({ kind: "part", name: String(name), ...options });
     const shortcut = keys => ({ kind: "shortcut", keys: String(keys) });
     const when = test => ({ kind: "when", test });
     const stack = kind => (children = [], options = {}) => ({ kind, children, ...options });
@@ -487,6 +669,7 @@ final class ScriptSandbox {
       if (arg !== undefined) out.arg = arg;
       return out;
     };
+    const codeString = code => typeof code === "function" ? "(" + code.toString() + ")(typeof aria !== 'undefined' ? aria : undefined);" : String(code ?? "");
     const makeSDK = emit => Object.freeze({
       downloads: Object.freeze({
         open: id => emit("command", "openDownload", String(id)),
@@ -537,21 +720,48 @@ final class ScriptSandbox {
         findPrevious: () => emit("command", "findPrevious"),
         clearFind: () => emit("command", "clearFind"),
         editAddress: () => emit("command", "editAddress"),
+        eval: (code, tabId) => emit("command", "evalPage", tabId == null ? { code: codeString(code) } : { code: codeString(code), tabId: String(tabId) }),
+      }),
+      profiles: Object.freeze({
+        switch: id => emit("command", "switchProfile", String(id)),
+        open: () => emit("command", "openProfiles"),
+      }),
+      db: Object.freeze({
+        refresh: () => emit("command", "refreshDatabase"),
+        query: (id, sql, params, limit) => {
+          const payload = { id: String(id), sql: String(sql) };
+          if (Array.isArray(params)) payload.params = json(params);
+          if (limit != null) payload.limit = Number(limit);
+          return emit("command", "queryDatabase", payload);
+        },
+        exec: (sql, params, refreshQueryId) => {
+          const payload = { sql: String(sql) };
+          if (Array.isArray(params)) payload.params = json(params);
+          if (refreshQueryId != null) payload.refreshQueryId = String(refreshQueryId);
+          return emit("command", "executeDatabase", payload);
+        },
+        clearQuery: id => emit("command", "clearDatabaseQuery", String(id)),
+        set: (namespace, key, value) => emit("command", "setDatabaseKV", { namespace: String(namespace), key: String(key), value: json(value) }),
+        remove: (namespace, key) => emit("command", "removeDatabaseKV", { namespace: String(namespace), key: String(key) }),
+        clear: namespace => emit("command", "clearDatabaseKV", String(namespace)),
+        setSetting: (key, value) => emit("command", "setDatabaseSetting", { key: String(key), value: String(value ?? "") }),
+        openFolder: () => emit("command", "openDatabaseFolder"),
+      }),
+      passwords: Object.freeze({
+        refresh: () => emit("command", "refreshPasswords"),
+        save: payload => emit("command", "savePassword", json(payload)),
+        fill: id => emit("command", "fillPassword", String(id)),
+        copyPassword: id => emit("command", "copyPassword", String(id)),
+        copyUsername: id => emit("command", "copyPasswordUsername", String(id)),
+        remove: id => emit("command", "deletePassword", String(id)),
       }),
       settings: Object.freeze({
-        open: () => emit("command", "settings"),
+        open: section => emit("command", "settings", section == null ? undefined : String(section)),
         toggleQuick: () => emit("command", "quickSettings"),
         setBezelStyle: id => emit("command", "setBezelStyle", String(id)),
         setSearchEngine: id => emit("command", "setSearchEngine", String(id)),
-        setPasswordAutofill: enabled => emit("command", "setPasswordAutofill", enabled == null ? undefined : Boolean(enabled)),
-        setPasswordSavePrompt: enabled => emit("command", "setPasswordSavePrompt", enabled == null ? undefined : Boolean(enabled)),
+        setRemoveQuarantine: enabled => emit("command", "setRemoveQuarantine", enabled == null ? undefined : Boolean(enabled)),
         makeDefaultBrowser: () => emit("command", "makeDefaultBrowser"),
-      }),
-      scripts: Object.freeze({
-        run: id => emit("command", "runScript", String(id)),
-        setEnabled: (id, enabled) => emit("command", "setScriptEnabled", { id: String(id), enabled: Boolean(enabled) }),
-        reload: () => emit("command", "reloadScripts"),
-        openFolder: () => emit("command", "openScriptsFolder"),
       }),
       console: Object.freeze({
         toggle: () => emit("command", "console"),
@@ -559,23 +769,68 @@ final class ScriptSandbox {
         copy: () => emit("command", "copyConsole"),
       }),
       notices: Object.freeze({
+        show: options => {
+          const o = options && typeof options === "object" ? options : { title: String(options ?? "") };
+          const payload = {
+            id: o.id == null ? undefined : String(o.id),
+            title: String(o.title ?? ""),
+            message: String(o.message ?? ""),
+            icon: o.icon == null ? undefined : String(o.icon),
+            status: o.status == null ? undefined : String(o.status),
+            duration: o.duration == null ? undefined : Number(o.duration),
+            source: o.source == null ? undefined : String(o.source),
+          };
+          if (Array.isArray(o.actions)) {
+            payload.actions = o.actions.filter(Boolean).map((item, idx) => {
+              const rawAction = item.action;
+              let actions;
+              if (rawAction != null) {
+                const list = Array.isArray(rawAction) ? rawAction : [rawAction];
+                actions = list.filter(a => a != null).map(a => {
+                  if (typeof a === "function") throw Error("Notice button actions must be SDK action objects (like sdk.db.set(...) or open(...)), not functions.");
+                  return action(a, []);
+                });
+              }
+              return {
+                id: item.id == null ? String(idx) : String(item.id),
+                label: String(item.label ?? ""),
+                primary: Boolean(item.primary),
+                destructive: Boolean(item.destructive),
+                actions,
+              };
+            });
+          }
+          return emit("command", "showNotice", json(payload));
+        },
         dismiss: id => emit("command", "dismissNotice", String(id)),
+        respond: (id, actionId) => emit("command", "respondNotice", { id: String(id), actionId: String(actionId) }),
+        clear: () => emit("command", "clearNotices"),
       }),
       clipboard: Object.freeze({
         copy: text => emit("command", "copy", String(text ?? "")),
       }),
       window: Object.freeze({
         customize: () => emit("command", "customize"),
+        setAccent: (hex, tabId) => emit("command", "setAccent", tabId == null ? (hex == null ? null : String(hex)) : { color: hex == null ? null : String(hex), tabId: String(tabId) }),
       }),
       components: Object.freeze({
         open: name => emit("open", name),
         close: name => emit("close", name),
         toggle: name => emit("toggle", name),
       }),
+      address: Object.freeze({
+        edit: text => emit("command", "editAddress", text == null ? undefined : String(text)),
+        type: text => emit("command", "typeAddress", text == null ? undefined : String(text)),
+        select: index => emit("command", "selectAddressSuggestion", index == null ? undefined : Number(index)),
+        key: name => emit("command", "addressKey", String(name)),
+        submit: text => emit("command", "submitAddress", text == null ? undefined : String(text)),
+        blur: () => emit("command", "blurAddress"),
+        end: () => emit("command", "endAddress"),
+      }),
     });
     const sdk = makeSDK(makeAction);
     const api = {
-      prop, hover, button, slot, part, shortcut, when, sdk,
+      prop, hover, button, shortcut, when, sdk,
       row: stack("row"), column: stack("column"), layers: stack("layers"),
       scroll: (children = [], options = {}) => ({ kind: "scroll", children, direction: "column", ...options }),
       spacer: piece("spacer"), divider: piece("divider"),
@@ -586,7 +841,6 @@ final class ScriptSandbox {
       textField: (options = {}) => ({ kind: "textField", ...options }),
       switchControl: (options = {}) => ({ kind: "switch", ...options }),
       dragRegion: piece("dragRegion"),
-      windowControls: piece("windowControls"),
       open: target("open"), close: target("close"), toggle: target("toggle"),
       run: (command, arg) => ({ kind: "command", target: String(command), arg }),
       set: (key, value) => ({ kind: "set", target: String(key), arg: value }),
@@ -602,16 +856,7 @@ final class ScriptSandbox {
       if (!Array.isArray(activate) || activate.some(item => !item || typeof item.kind !== "string")) {
         throw Error("activate is a list made with hover(), shortcut() and when().");
       }
-      const parts = {};
-      for (const [name, value] of Object.entries(spec.parts ?? {})) {
-        const entry = typeof value === "function" ? { render: value } : value;
-        if (!entry || typeof entry.render !== "function") throw Error("The part " + name + " needs a render function.");
-        parts[name] = { title: String(entry.title ?? name), icon: entry.icon == null ? undefined : String(entry.icon),
-                        render: entry.render };
-      }
-      if (spec.layout != null && typeof spec.render === "function") throw Error("Give render, or parts and a layout, not both.");
-      const layout = spec.layout == null ? null : layoutData(spec.layout, parts);
-      return { ...spec, activate, parts, layout };
+      return { ...spec, activate };
     }
     function json(value) {
       if (value === undefined) return null;
@@ -629,61 +874,36 @@ final class ScriptSandbox {
       for (const [key, value] of Object.entries(map)) out[key] = specAction(value, prefix + "/" + key);
       return out;
     }
+    function specPageScripts(list) {
+      if (list == null) return undefined;
+      if (!Array.isArray(list)) throw Error("pageScripts is a list of { matches, runAt, frames, code }.");
+      return list.map((item, index) => {
+        if (!item || typeof item !== "object") throw Error("pageScripts[" + index + "] must be an object.");
+        const matches = item.matches == null ? undefined : (Array.isArray(item.matches) ? item.matches.map(String) : [String(item.matches)]);
+        return {
+          id: item.id == null ? undefined : String(item.id),
+          matches,
+          runAt: item.runAt == null ? undefined : String(item.runAt),
+          frames: item.frames == null ? undefined : String(item.frames),
+          code: codeString(item.code),
+        };
+      });
+    }
     function describe(spec) {
       const props = Object.entries(spec.props ?? {}).map(([name, p]) => ({ name, ...p }));
       const activate = spec.activate.map(({ test, ...rest }) => rest);
-      const parts = Object.entries(spec.parts).map(([name, p]) => ({ name, title: p.title, icon: p.icon }));
       if (spec.uses != null && !Array.isArray(spec.uses)) throw Error("uses is a list, like [\\"tabs\\", \\"page\\"].");
       if (spec.local != null && typeof spec.local !== "object") throw Error("local is an object of starting values.");
-      return { ...spec, props, activate, parts, layout: spec.layout ?? undefined,
+      if (spec.presets != null && !Array.isArray(spec.presets)) throw Error("presets is a list of { title, props }.");
+      return { ...spec, props, activate,
+               presets: spec.presets == null ? undefined : json(spec.presets),
                keys: specActions(spec.keys, "keys"), handles: specActions(spec.handles, "handles"),
+               pageScripts: specPageScripts(spec.pageScripts),
+               onPageEvent: specActions(spec.onPageEvent, "onPageEvent"),
                onOpen: specAction(spec.onOpen, "onOpen"), onClose: specAction(spec.onClose, "onClose"),
                uses: spec.uses == null ? undefined : spec.uses.map(String),
                local: spec.local == null ? undefined : json(spec.local),
                hasRender: typeof spec.render === "function" };
-    }
-    const layoutKinds = ["row", "column", "spacer", "divider", "part", "slot"];
-    function layoutData(node, parts) {
-      if (!node || typeof node !== "object" || !layoutKinds.includes(node.kind)) {
-        throw Error("layout is made of row, column, spacer, divider, part and slot.");
-      }
-      const out = { kind: node.kind };
-      if (node.kind === "part" || node.kind === "slot") out.name = String(node.name);
-      if (node.kind === "part" && !parts[out.name]) throw Error('layout uses part("' + out.name + '"), which parts doesn’t define.');
-      for (const key of ["align", "direction"]) if (node[key] != null) out[key] = String(node[key]);
-      if (out.direction === "row") delete out.direction;
-      for (const key of ["spacing", "width", "height"]) {
-        const value = Number(node[key]);
-        if (node[key] != null && Number.isFinite(value)) out[key] = value;
-      }
-      if (node.grow) out.grow = true;
-      if (node.padding != null) out.padding = padding(node.padding);
-      if (node.kind === "row" || node.kind === "column") {
-        out.children = [node.children ?? []].flat(Infinity).filter(child => child != null && child !== false)
-          .map(child => layoutData(child, parts));
-      }
-      return out;
-    }
-    function renderLayout(node, at, spec, data, fns, problems) {
-      const { children, ...rest } = node;
-      const out = { ...rest, at };
-      if (node.kind === "row" || node.kind === "column") {
-        out.children = (children ?? []).map((child, index) =>
-          renderLayout(child, at === "" ? String(index) : at + "." + index, spec, data, fns, problems));
-      } else if (node.kind === "part") {
-        // A part that fails shows a marker, so the rest of the component still works.
-        try {
-          const found = spec.parts[node.name];
-          if (!found) throw Error("parts doesn’t define it.");
-          const content = tree(found.render(Object.freeze({ ...data.props }), data.state, data.local), fns);
-          if (content && node.grow) content.grow = true;
-          out.children = content ? [content] : [];
-        } catch (error) {
-          problems.push(node.name + ": " + String(error));
-          out.children = [{ kind: "icon", icon: "exclamationmark.triangle" }];
-        }
-      }
-      return out;
     }
     function padding(value) {
       if (typeof value === "number") return [value, value];
@@ -700,13 +920,13 @@ final class ScriptSandbox {
       }
       throw Error("An action is a command name, run(), set(), open(), close(), toggle() or a function.");
     }
-    const stringKeys = ["text", "icon", "label", "help", "style", "align", "name", "direction", "color", "background",
-      "hoverBackground", "border", "drag", "weight", "truncate", "bind", "placeholder", "suggest", "src", "followEnd"];
+    const stringKeys = ["text", "icon", "label", "help", "style", "align", "direction", "color", "background",
+      "hoverBackground", "border", "drag", "weight", "truncate", "bind", "placeholder", "src", "followEnd"];
     const numberKeys = ["spacing", "size", "width", "height", "badge", "minWidth", "maxWidth", "minHeight", "maxHeight",
-      "cornerRadius", "opacity", "lineLimit", "value"];
-    const boolKeys = ["grow", "enabled", "active", "hoverGroup", "showOnHover", "monospaced", "autofocus", "selectAll",
+      "cornerRadius", "opacity", "lineLimit", "value", "focusKey"];
+    const boolKeys = ["grow", "enabled", "active", "hoverGroup", "showOnHover", "monospaced", "autofocus", "selectAll", "secure",
       "on", "indicators"];
-    const actionKeys = ["action", "onDrop", "onSubmit", "onChange"];
+    const actionKeys = ["action", "onDrop", "onSubmit", "onChange", "onFocus", "onBlur"];
     function menuItem(item, fns) {
       if (item === "divider") return { divider: true };
       if (!item || typeof item !== "object") throw Error("A menu item is { label, action } or \\"divider\\".");
@@ -737,13 +957,15 @@ final class ScriptSandbox {
       if (node.menu != null) out.menu = [node.menu].flat(Infinity).filter(item => item != null && item !== false).map(item => menuItem(item, fns));
       if (node.padding != null) out.padding = padding(node.padding);
       if (node.popover != null) out.popover = [tree(node.popover, fns)].filter(Boolean);
+      if (node.dropdown != null && node.dropdown !== false) out.dropdown = [tree(node.dropdown, fns)].filter(Boolean);
       if (node.children != null) out.children = [node.children].flat(Infinity).map(child => tree(child, fns)).filter(Boolean);
       return out;
     }
-    function render(spec, data, fns, problems = []) {
-      const layout = data.layout != null ? JSON.parse(data.layout) : spec.layout;
-      if (layout) return renderLayout(layout, "", spec, data, fns, problems);
-      if (typeof spec.render !== "function") throw Error("render must be a function.");
+    function render(spec, data, fns) {
+      if (typeof spec.render !== "function") {
+        if (spec.opensAs === "none" || typeof spec.items === "function") return null;
+        throw Error("render must be a function.");
+      }
       return tree(spec.render(Object.freeze({ ...data.props }), data.state, data.local), fns);
     }
     function freeze(value) {
@@ -784,9 +1006,14 @@ final class ScriptSandbox {
             if (typeof result !== "boolean") throw Error("A when() function must return true or false.");
             return result;
           });
-          const problems = [];
-          const rendered = render(spec, { ...data, state, local }, [], problems);
-          postMessage({ value: JSON.stringify({ tree: rendered, conditions, problems }) });
+          const rendered = render(spec, { ...data, state, local }, []);
+          let items;
+          if (typeof spec.items === "function") {
+            const listed = spec.items(Object.freeze({ ...data.props }), state, local);
+            if (!Array.isArray(listed)) throw Error("items must return a list.");
+            items = json(listed);
+          }
+          postMessage({ value: JSON.stringify({ tree: rendered, conditions, items }) });
         } else {
           let fn;
           if (data.path != null) {
@@ -820,11 +1047,12 @@ final class ScriptSandbox {
             find: (query, options = {}) => push("command", "find", { query: String(query ?? ""), backwards: Boolean(options.backwards) }),
             copy: text => push("command", "copy", String(text ?? "")),
           };
-          fn(aria, state, now, data.event === undefined ? null : data.event);
+          fn(aria, state, now, data.event === undefined ? null : data.event, Object.freeze({ ...(data.props ?? {}) }));
           postMessage({ value: JSON.stringify(commands) });
         }
       } catch (error) { postMessage({ error: String(error) }); }
-    };`;
+    };
+    postMessage({ready: true});`;
     const url = URL.createObjectURL(new Blob([code], {type: "text/javascript"}));
     try {
       return await Promise.all(jobs.map(job => new Promise(resolve => {
@@ -834,10 +1062,15 @@ final class ScriptSandbox {
           worker.terminate();
           resolve({id: job.id, ...result});
         }
-        const timer = setTimeout(() => finish({error: "Script timed out."}), 1000);
-        worker.onmessage = event => finish(event.data);
+        // Cold WebKit startup can exceed the execution budget before the add-on runs.
+        let timer = setTimeout(() => finish({error: "Component worker failed to start."}), 10000);
+        worker.onmessage = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => finish({error: "Script timed out."}), 1000);
+          worker.onmessage = event => finish(event.data);
+          worker.postMessage(job);
+        };
         worker.onerror = event => finish({error: event.message || "Script failed."});
-        worker.postMessage(job);
       })));
     } finally { URL.revokeObjectURL(url); }
     """#
@@ -851,19 +1084,31 @@ struct RuntimeState: Equatable, Sendable {
     var sections: [String: AnyJSON] = [:]
 
     /// What a component that uses `sections` sees.
-    func slice(_ uses: Set<String>) -> [String: AnyJSON] {
-        base.merging(sections.filter { uses.contains($0.key) }) { first, _ in first }
+    /// Scopes `db.kv` to the requesting component's own namespace so add-ons cannot read each other's KV data.
+    func slice(_ uses: Set<String>, componentName: String? = nil) -> [String: AnyJSON] {
+        var filtered = sections.filter { uses.contains($0.key) }
+        if let componentName,
+           case .object(var dbObj) = filtered["db"],
+           case .object(let allKV) = dbObj["kv"] {
+            let allowedLower = componentName.lowercased()
+            let scoped = allKV.filter { ns, _ in
+                ns == componentName || ns.lowercased() == allowedLower
+            }
+            dbObj["kv"] = .object(scoped)
+            filtered["db"] = .object(dbObj)
+        }
+        return base.merging(filtered) { first, _ in first }
     }
 }
 
 struct RenderInput: Equatable {
-    /// Sources by component name.
+    /// Sources by name: a component's, or an instance's ("<type>#<id>").
     var sources: [String: String]
     /// Prop values with defaults filled in, by component name.
     var props: [String: [String: JSONValue]]
     var state: RuntimeState
-    /// Layouts the editor is changing, by component name. They replace the files' own until saved.
-    var layouts: [String: PartLayout] = [:]
+    /// The row each copy of a component inside a list item shows, by the copy's name.
+    var rows: [String: AnyJSON] = [:]
 }
 
 /// Renders component files, keeps each one's own state, and tracks which are open.
@@ -873,6 +1118,8 @@ final class ComponentRuntime: ObservableObject {
     /// Whether any of a component's when() activators currently returns true.
     @Published private(set) var conditions: [String: Bool] = [:]
     @Published private(set) var errors: [String: String] = [:]
+    /// What components' `items` functions return, by name, for the lists that show them.
+    @Published private(set) var items: [String: [AnyJSON]] = [:]
     /// Components opened by a button, shortcut or action, until closed again.
     @Published private(set) var toggled: Set<String> = []
     /// The component holding the button that opened another. It stays open meanwhile.
@@ -897,15 +1144,13 @@ final class ComponentRuntime: ObservableObject {
         var source: String
         var props: [String: JSONValue]
         var local: [String: AnyJSON]
-        var layout: PartLayout?
         var state: [String: AnyJSON]
     }
 
     private struct Rendered: Decodable {
         var tree: Piece?
         var conditions: [Bool]
-        /// Parts that failed to render.
-        var problems: [String]?
+        var items: [AnyJSON]?
     }
 
     /// Renders whatever the new input changes. Updates arriving meanwhile are coalesced.
@@ -929,8 +1174,9 @@ final class ComponentRuntime: ObservableObject {
     }
 
     /// A component's own state: its file's starting values, with what it has set since.
+    /// An instance starts from its component's values.
     func localState(_ name: String) -> [String: AnyJSON] {
-        (definition(name)?.local ?? [:]).merging(local[name] ?? [:]) { _, set in set }
+        (definition(LayoutDocument.baseType(name))?.local ?? [:]).merging(local[name] ?? [:]) { _, set in set }
     }
 
     /// Sets one key of a component's own state, or removes it when `value` is nil.
@@ -951,19 +1197,17 @@ final class ComponentRuntime: ObservableObject {
 
     private func inputs(_ name: String, _ input: RenderInput) -> Inputs? {
         guard let source = input.sources[name] else { return nil }
-        return Inputs(source: source, props: input.props[name] ?? [:], local: localState(name),
-                      layout: input.layouts[name], state: input.state.slice(definition(name)?.uses ?? []))
+        var state = input.state.slice(definition(LayoutDocument.baseType(name))?.uses ?? [],
+                                      componentName: LayoutDocument.rowBase(name))
+        if let row = input.rows[name] { state["item"] = row }
+        return Inputs(source: source, props: input.props[name] ?? [:], local: localState(name), state: state)
     }
 
     private func job(_ name: String, _ inputs: Inputs, mode: String) -> [String: Any] {
-        var job: [String: Any] = ["id": name, "source": inputs.source, "mode": mode,
-                                  "state": inputs.state.mapValues(\.foundation),
-                                  "props": inputs.props.mapValues(\.foundation),
-                                  "local": inputs.local.mapValues(\.foundation)]
-        if let layout = inputs.layout, let data = try? JSONEncoder().encode(layout) {
-            job["layout"] = String(decoding: data, as: UTF8.self)
-        }
-        return job
+        ["id": name, "source": inputs.source, "mode": mode,
+         "state": inputs.state.mapValues(\.foundation),
+         "props": inputs.props.mapValues(\.foundation),
+         "local": inputs.local.mapValues(\.foundation)]
     }
 
     private func renderChanged(_ input: RenderInput) async {
@@ -973,12 +1217,12 @@ final class ComponentRuntime: ObservableObject {
         }
         let gone = Set(rendered.keys).subtracting(input.sources.keys)
         guard !changed.isEmpty || !gone.isEmpty else { settled = true; return }
-        var trees = self.trees, conditions = self.conditions, errors = self.errors
+        var trees = self.trees, conditions = self.conditions, errors = self.errors, items = self.items
         for name in gone {
             close(name)
             resetLocal(name)
             holds = holds.filter { $0.value != name }
-            trees[name] = nil; conditions[name] = nil; errors[name] = nil; rendered[name] = nil
+            trees[name] = nil; conditions[name] = nil; errors[name] = nil; rendered[name] = nil; items[name] = nil
         }
         do {
             let rows = try await ScriptSandbox.shared.run(changed.map { job($0.key, $0.value, mode: "render") })
@@ -989,12 +1233,13 @@ final class ComponentRuntime: ObservableObject {
                 trees[name] = nil
                 conditions[name] = nil
                 errors[name] = nil
+                items[name] = nil
                 if let value = row["value"] {
                     do {
                         let result = try JSONDecoder().decode(Rendered.self, from: Data(value.utf8))
                         trees[name] = result.tree ?? Piece(kind: "column")
                         conditions[name] = result.conditions.contains(true)
-                        if let problem = result.problems?.first { errors[name] = "Part \(problem)" }
+                        items[name] = result.items
                     } catch {
                         errors[name] = "render returned pieces Aria doesn’t understand."
                     }
@@ -1008,6 +1253,7 @@ final class ComponentRuntime: ObservableObject {
         if self.trees != trees { self.trees = trees }
         if self.conditions != conditions { self.conditions = conditions }
         if self.errors != errors { self.errors = errors }
+        if self.items != items { self.items = items }
         settled = true
     }
 

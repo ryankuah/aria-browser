@@ -48,6 +48,7 @@ struct BrowserApp: App {
             )
         }
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1280, height: 820)
         .commands {
             BrowserCommands()
         }
@@ -59,14 +60,17 @@ private struct BrowserCommands: Commands {
 
     @ObservedObject private var store = LayoutStore.shared
     @ObservedObject private var keybinds = KeybindStore.shared
+    @ObservedObject private var profileStore = ProfileStore.shared
 
     private func command(_ label: String, _ name: String, requiresPanel: Bool = false, requiresFindQuery: Bool = false) -> some View {
         let componentShortcut: KeyShortcut? = AriaSDK.Policy.protectedHostCommands.contains(name)
             ? nil
-            : store.activeComponents.lazy.flatMap(\.keys).first {
-                $0.action.kind == .command && $0.action.target == name && $0.action.arg == nil
+            : keybinds.componentBindings(in: store.activeComponents).first {
+                $0.action.kind == .command
+                    && $0.action.target == name
+                    && $0.action.arg == nil
             }?.shortcut
-        let panelAvailable = !requiresPanel || store.activeComponents.contains { $0.handles[name] != nil }
+        let panelAvailable = !requiresPanel || store.canAnswer(name)
         let queryAvailable = !requiresFindQuery || browserCommandActions?.hasFindQuery == true
         let available = panelAvailable && queryAvailable
         let shortcut = available ? (componentShortcut ?? keybinds.shortcut(for: name))?.menuShortcut : nil
@@ -75,9 +79,24 @@ private struct BrowserCommands: Commands {
             .disabled(browserCommandActions == nil || !available)
     }
 
+    private func switchProfileFromMenu(to id: String) {
+        guard id != profileStore.activeProfileID else { return }
+        if BrowserWindowCoordinator.shared.hasActiveDownloads(in: profileStore.activeProfileID) {
+            let alert = NSAlert()
+            alert.messageText = "Active Downloads in Progress"
+            alert.informativeText = "Switching profiles will cancel in-progress downloads in the current profile."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Switch Anyway")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        profileStore.switchProfile(to: id)
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             command("New Tab", "newTab")
+            Divider()
             command("Open Location…", "editAddress", requiresPanel: true)
             command("Reopen Closed Tab", "reopenTab")
             command("Close Tab", "closeTab")
@@ -87,21 +106,25 @@ private struct BrowserCommands: Commands {
         }
         CommandGroup(replacing: .appSettings) {
             command("Settings…", "settings")
-        }
-        CommandGroup(after: .appInfo) {
-            command("Show Console", "console", requiresPanel: true)
-        }
-        CommandGroup(after: .toolbar) {
             command("Customize Layout…", "customize")
-        }
-        CommandMenu("Page") {
-            command("Find in Page", "find", requiresPanel: true)
-            command("Find Next", "findNext", requiresPanel: true, requiresFindQuery: true)
-            command("Find Previous", "findPrevious", requiresPanel: true, requiresFindQuery: true)
+            command("Reset Layout to Default", "resetLayout")
             Divider()
-            command("Zoom In", "zoomIn")
-            command("Zoom Out", "zoomOut")
-            command("Actual Size", "resetZoom")
+            command("Keybinds…", "openKeybinds")
+        }
+        CommandMenu("Profiles") {
+            ForEach(profileStore.profiles) { profile in
+                Button {
+                    switchProfileFromMenu(to: profile.id)
+                } label: {
+                    if profile.id == profileStore.activeProfileID {
+                        Label("\(profile.name) (Active)", systemImage: "checkmark")
+                    } else {
+                        Label(profile.name, systemImage: profile.icon)
+                    }
+                }
+            }
+            Divider()
+            command("Manage Profiles…", "openProfiles")
         }
     }
 }

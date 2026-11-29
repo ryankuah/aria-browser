@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Browsing history as a page add-on at browser://history.
+// Browsing history as a page at browser://history.
 // Opens via the "history" command (⌘Y by default) or by visiting browser://history.
 
 /** @param {string} value */
@@ -102,6 +102,7 @@ const emptyState = (message) =>
 
 export default defineComponent({
   name: "HistoryPage",
+  group: "History",
   title: "History",
   icon: "clock",
   summary: "Browsing history and journeys at browser://history.",
