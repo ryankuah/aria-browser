@@ -20,6 +20,10 @@ enum BrowserNavigation {
             return nil
         }
 
+        if trimmed.lowercased().hasPrefix("\(BrowserInternalPage.scheme)://") {
+            return BrowserInternalPage.url(from: trimmed)
+        }
+
         if let internalURL = BrowserInternalPage.url(from: trimmed) {
             return internalURL
         }
@@ -45,6 +49,10 @@ enum BrowserNavigation {
 
         guard !trimmed.isEmpty else {
             return nil
+        }
+
+        if trimmed.lowercased().hasPrefix("\(BrowserInternalPage.scheme)://") {
+            return BrowserInternalPage.url(from: trimmed)
         }
 
         if let internalURL = BrowserInternalPage.url(from: trimmed) {
@@ -88,14 +96,26 @@ enum BrowserNavigation {
         return allowedURLSchemes.contains(scheme) || BrowserInternalPage.page(for: url) != nil
     }
 
+    static func isAllowedExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+
+        return allowedURLSchemes.contains(scheme)
+    }
+
     // Pages use these URLs for temporary windows, frames, and generated files.
     // Keep them separate from URLs accepted by the address bar and bookmarks.
     static func isAllowedWebContentURL(_ url: URL) -> Bool {
-        if isAllowedNavigationURL(url) {
+        guard let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+
+        if allowedURLSchemes.contains(scheme) {
             return true
         }
 
-        switch url.scheme?.lowercased() {
+        switch scheme {
         case "blob", "data":
             return true
         case "about":

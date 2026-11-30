@@ -44,74 +44,54 @@ enum BrowserSearchEngine: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-enum BrowserUserScriptInjectionTime: String, CaseIterable, Equatable, Sendable {
-    case documentStart
-    case documentEnd
+enum ComponentPageScriptRunAt: String, CaseIterable, Equatable, Sendable {
+    case documentStart = "document_start"
+    case documentEnd = "document_end"
 
-    var label: String {
-        switch self {
-        case .documentStart:
-            return "Document Start"
-        case .documentEnd:
-            return "Document End"
-        }
-    }
-}
-
-struct BrowserUserScript: Identifiable, Equatable, Sendable {
-    let id: String
-    let fileURL: URL
-    var name: String
-    var matchPatterns: String
-    var source: String
-    var isEnabled: Bool
-    var injectionTime: BrowserUserScriptInjectionTime
-    var forMainFrameOnly: Bool
-    var sidebarIconSystemName: String?
-    var sidebarLabel: String?
-
-    static let defaultMatchPatterns = "<all_urls>"
-    static let sidebarActionEventName = "browser-userscript-sidebar-action"
-
-    static func sidebarActionEventName(bridgeToken: String) -> String {
-        "\(sidebarActionEventName)-\(bridgeToken)"
-    }
-
-    var displayName: String {
-        browserDisplayTitle(name, fallback: "User Script")
-    }
-
-    var normalizedMatchPatternLines: [String] {
-        matchPatterns
-            .components(separatedBy: CharacterSet(charactersIn: "\n,"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    var isRunnable: Bool {
-        isEnabled &&
-        !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !normalizedMatchPatternLines.isEmpty
-    }
-
-    var sidebarItem: BrowserUserScriptSidebarItem? {
-        guard isEnabled,
-              let systemName = sidebarIconSystemName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty else {
+    init?(raw: String) {
+        // aria.d.ts documents "document-start" / "document-end"; underscores are accepted too.
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "_") {
+        case "document_start", "documentstart", "start":
+            self = .documentStart
+        case "document_end", "documentend", "end":
+            self = .documentEnd
+        default:
             return nil
         }
-
-        return BrowserUserScriptSidebarItem(
-            id: id,
-            label: sidebarLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? displayName,
-            systemName: systemName
-        )
     }
 }
 
-struct BrowserUserScriptSidebarItem: Identifiable, Equatable, Sendable {
-    let id: BrowserUserScript.ID
-    let label: String
-    let systemName: String
+struct ComponentPageScript: Identifiable, Equatable, Sendable {
+    let id: String
+    let component: String
+    let matches: [String]
+    let runAt: ComponentPageScriptRunAt
+    let allFrames: Bool
+    let code: String
+
+    static let defaultMatches = ["<all_urls>"]
+
+    var isRunnable: Bool {
+        !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !matches.isEmpty
+    }
+
+    func matches(url: URL?) -> Bool {
+        guard let url else { return false }
+        return matches.contains { Self.url(url, matchesPattern: $0) }
+    }
+
+    static func url(_ url: URL, matchesPattern rawPattern: String) -> Bool {
+        let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty else { return false }
+        if pattern == "<all_urls>" || pattern == "*" {
+            return true
+        }
+        let target = url.absoluteString
+        let escaped = NSRegularExpression.escapedPattern(for: pattern)
+            .replacingOccurrences(of: "\\*", with: ".*")
+        let regex = "^\(escaped)$"
+        return target.range(of: regex, options: [.regularExpression, .caseInsensitive]) != nil
+    }
 }
 
 enum BrowserDownloadStatus: Equatable, Sendable {
@@ -303,48 +283,6 @@ struct BrowserZoomHUD: Identifiable, Equatable {
     let percentText: String
 }
 
-struct BrowserAutocompleteSite: Identifiable, Equatable {
-    var id: String { host }
-
-    var host: String
-    var registrableDomain: String
-    var subdomain: String?
-    var title: String
-    var url: URL
-    var visitCount: Int
-    var lastVisitedAt: Date
-    var favicon: NSImage?
-
-    var displayTitle: String {
-        browserDisplayTitle(title, fallback: host)
-    }
-
-    var displayURL: String {
-        host
-    }
-}
-
-struct BrowserAutocompletePage: Identifiable, Equatable {
-    var id: String { url.absoluteString }
-
-    var url: URL
-    var title: String
-    var host: String
-    var registrableDomain: String
-    var subdomain: String?
-    var visitCount: Int
-    var lastVisitedAt: Date
-    var favicon: NSImage?
-
-    var displayTitle: String {
-        browserDisplayTitle(title, url: url)
-    }
-
-    var displayURL: String {
-        BrowserNavigation.displayAddressText(for: url)
-    }
-}
-
 struct BrowserConsoleMessage: Identifiable, Equatable {
     let id = UUID()
     let date: Date
@@ -435,17 +373,37 @@ struct BrowserMediaPermissionSnapshot: Equatable {
     }
 }
 
-enum BrowserToastKind: Equatable {
-    case mediaPermission
-    case download
-    case credentialPrompt
-    case credentialStatus
+enum BrowserToastKind: String, Equatable {
+    case mediaPermission = "permission"
+    case download = "download"
+    /// A page's alert, confirm or prompt, or a question from Aria, answered with its buttons.
+    case dialog = "dialog"
+    /// A site asking for a username and password.
+    case login = "login"
+    case custom = "custom"
 }
 
-enum BrowserToastStatus: Equatable {
+/// Something a dialog notice asks for, typed into the card.
+struct BrowserNoticeField: Identifiable, Equatable {
+    let id: String
+    var placeholder: String
+    var value: String = ""
+    var secure = false
+}
+
+enum BrowserToastStatus: String, Equatable {
+    case info
     case pending
     case success
     case failure
+}
+
+struct BrowserNoticeAction: Identifiable, Equatable {
+    let id: String
+    let label: String
+    var primary: Bool = false
+    var destructive: Bool = false
+    var actions: [PieceAction] = []
 }
 
 struct BrowserToast: Identifiable, Equatable {
@@ -455,9 +413,12 @@ struct BrowserToast: Identifiable, Equatable {
     var message: String
     var iconSystemName: String
     var status: BrowserToastStatus
-    var progressFraction: Double?
-    var downloadID: BrowserDownload.ID?
-    var primaryActionTitle: String? = nil
+    var progressFraction: Double? = nil
+    var downloadID: BrowserDownload.ID? = nil
+    var actions: [BrowserNoticeAction] = []
+    var source: String? = nil
+    var sourceComponent: String = ""
+    var fields: [BrowserNoticeField] = []
 }
 
 extension NSColor {

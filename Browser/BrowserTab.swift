@@ -21,11 +21,15 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     var onStateDidChange: ((BrowserTab) -> Void)?
     var onNavigationDidFinish: ((BrowserTab) -> Void)?
+    /// The main frame moved to a new document.
+    var onNavigationDidCommit: ((BrowserTab) -> Void)?
     var onURLDidChange: ((BrowserTab, URL) -> Void)?
     var onFaviconDidLoad: ((BrowserTab, NSImage) -> Void)?
     var onFullscreenStateDidChange: ((BrowserTab) -> Void)?
     var onDownloadDidBegin: ((BrowserTab, WKDownload, URLRequest?) -> Void)?
     var onExternalApplicationNavigationRequest: ((BrowserTab, URL, URL?) -> Void)?
+    /// A site asks for a username and password. Answer with the credential, or nil to cancel.
+    var onLoginRequest: ((BrowserTab, URLAuthenticationChallenge, @escaping @MainActor (URLCredential?) -> Void) -> Bool)?
 
     private var fullscreenObservation: NSKeyValueObservation?
     private var urlObservation: NSKeyValueObservation?
@@ -40,6 +44,10 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     private var nativeMediaIsPlaying = false
 
     static let zoomLevels: [CGFloat] = [0.50, 0.67, 0.75, 0.90, 1.0, 1.10, 1.25, 1.50, 1.75, 2.0]
+
+    var isElementFullscreenActive: Bool {
+        webView.isElementFullscreenActiveForChrome
+    }
 
     var displayTitle: String {
         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "New Tab" : title
@@ -89,19 +97,17 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         fullscreenObservation = webView.observe(\.fullscreenState, options: [.new]) { [weak self] webView, change in
             Task { @MainActor in
                 webView.updateElementFullscreenPresentation(for: change.newValue ?? webView.fullscreenState)
-
-                guard let self else {
-                    return
-                }
-
+                guard let self else { return }
                 self.onFullscreenStateDidChange?(self)
             }
         }
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self] webView, change in
             Task { @MainActor in
-                await self?.handleObservedURLChange(change.newValue ?? webView.url)
+                guard let self else { return }
+                await self.handleObservedURLChange(change.newValue ?? webView.url)
             }
         }
+
         refreshFromWebView(notify: false)
     }
 
@@ -112,6 +118,19 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     func attachUIDelegate(_ delegate: WKUIDelegate) {
         webView.uiDelegate = delegate
+    }
+
+    func evaluatePageJavaScript(_ code: String, sourceURL: String? = nil) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        webView.evaluateJavaScript(trimmed, in: nil, in: .defaultClient) { _ in }
+    }
+
+    func takeSnapshot() async -> NSImage? {
+        if BrowserInternalPage.page(for: url) != nil {
+            return nil
+        }
+        return try? await webView.takeSnapshot(configuration: nil)
     }
 
     func prepareDeferredLoad(_ url: URL) {
@@ -128,6 +147,13 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         originSecurityState = BrowserNavigation.originSecurityState(for: url)
         pageFailure = nil
         onStateDidChange?(self)
+    }
+
+    var currentURL: URL? {
+        if BrowserNavigation.isInternalPageURL(url) {
+            return url
+        }
+        return webView.url ?? url
     }
 
     func load(_ url: URL) {
@@ -170,11 +196,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func goBack() {
-        guard !BrowserNavigation.isInternalPageURL(url) else {
-            return
-        }
-
-        guard webView.canGoBack else {
+        guard !BrowserNavigation.isInternalPageURL(url), webView.canGoBack else {
             return
         }
 
@@ -184,11 +206,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func goForward() {
-        guard !BrowserNavigation.isInternalPageURL(url) else {
-            return
-        }
-
-        guard webView.canGoForward else {
+        guard !BrowserNavigation.isInternalPageURL(url), webView.canGoForward else {
             return
         }
 
@@ -219,7 +237,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             return
         }
 
-        guard let retryURL = pageFailure?.url ?? webView.url ?? url else {
+        guard let retryURL = pageFailure?.url ?? currentURL else {
             return
         }
 
@@ -360,6 +378,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         pageFailure = nil
         refreshFromWebView()
         pendingNavigationURL = nil
+        onNavigationDidCommit?(self)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -524,7 +543,20 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+        let method = challenge.protectionSpace.authenticationMethod
+        if [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodDefault,
+            NSURLAuthenticationMethodNTLM].contains(method) {
+            let asked = onLoginRequest?(self, challenge) { credential in
+                if let credential {
+                    completionHandler(.useCredential, credential)
+                } else {
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
+            } ?? false
+            if !asked { completionHandler(.performDefaultHandling, nil) }
+            return
+        }
+        guard method == NSURLAuthenticationMethodServerTrust else {
             completionHandler(.performDefaultHandling, nil)
             return
         }
@@ -649,7 +681,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     private func refreshFavicon() {
-        guard let pageURL = webView.url ?? url,
+        guard let pageURL = currentURL,
               BrowserNavigation.isAllowedNavigationURL(pageURL) else {
             clearFavicon()
             return
@@ -674,6 +706,17 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         onFaviconDidLoad?(self, image)
     }
 
+    private static let faviconURLSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        return URLSession(configuration: config)
+    }()
+
     static func fetchFavicon(for pageURL: URL, webView: WKWebView?) async -> NSImage? {
         let candidates = await faviconCandidateURLs(for: pageURL, webView: webView)
 
@@ -686,8 +729,9 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
                 var request = URLRequest(url: candidate)
                 request.cachePolicy = .returnCacheDataElseLoad
                 request.timeoutInterval = 8
+                request.httpShouldHandleCookies = false
 
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await faviconURLSession.data(for: request)
                 guard !Task.isCancelled else {
                     return nil
                 }

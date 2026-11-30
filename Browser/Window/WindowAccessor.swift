@@ -38,7 +38,12 @@ struct WindowAccessor: NSViewRepresentable {
         }
     }
 
-    static func configureBrowserWindow(_ window: NSWindow, bezelStyle: BrowserBezelStyle, accentColor: NSColor) {
+    static func configureBrowserWindow(
+        _ window: NSWindow,
+        bezelStyle: BrowserBezelStyle,
+        accentColor: NSColor,
+        hidesStandardWindowButtons: Bool = false
+    ) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
@@ -56,9 +61,9 @@ struct WindowAccessor: NSViewRepresentable {
             window.contentView?.layer?.backgroundColor = accentColor.cgColor
         }
 
-        window.standardWindowButton(.closeButton)?.isHidden = true
-        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        window.standardWindowButton(.zoomButton)?.isHidden = true
+        window.standardWindowButton(.closeButton)?.isHidden = hidesStandardWindowButtons
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = hidesStandardWindowButtons
+        window.standardWindowButton(.zoomButton)?.isHidden = hidesStandardWindowButtons
     }
 }
 
