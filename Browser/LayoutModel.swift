@@ -296,6 +296,14 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
     case history
     /// Browser profiles.
     case profiles
+    /// Saved logins and passkeys under the sign-in field being typed in, a strong password on sign-up forms,
+    /// and a link to the saved passwords. Only in Settings › Page Content's layout.
+    case autofill
+    /// The video under the pointer, as one row whose parts change its speed. Only in Settings › Page Content's layout.
+    case video
+
+    /// Lists that show over web pages, laid out in Settings › Page Content rather than the window layout.
+    var isPageContent: Bool { self == .autofill || self == .video }
 
     var title: String {
         switch self {
@@ -306,6 +314,8 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         case .bookmarks: "Bookmark list"
         case .history: "History list"
         case .profiles: "Profile list"
+        case .autofill: "Autofill list"
+        case .video: "Video control"
         }
     }
 
@@ -318,6 +328,8 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         case .bookmarks: "bookmark"
         case .history: "clock.arrow.circlepath"
         case .profiles: "person.2"
+        case .autofill: "key"
+        case .video: "play.rectangle"
         }
     }
 
@@ -330,6 +342,8 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         case .bookmarks: "Bookmarks. Drop a tab on it to bookmark the tab."
         case .history: "Recently visited pages, newest first."
         case .profiles: "Browser profiles. Click one to switch to it."
+        case .autofill: "Saved logins and passkeys for the field you click, or a strong password on a sign-up form. The arrow keys move through it."
+        case .video: "The video under the pointer. Its parts slow it down, speed it up, skip and pop it out."
         }
     }
 
@@ -346,6 +360,8 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         case .bookmarks: ["bookmark"]
         case .history: ["visit"]
         case .profiles: ["profile"]
+        case .autofill: ["login", "passkey", "generate", "manage"]
+        case .video: ["video"]
         }
     }
 
@@ -354,6 +370,7 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .notices: "custom"
         case .suggestions: "page"
+        case .autofill: "login"
         default: kinds[0]
         }
     }
@@ -374,6 +391,11 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
         case (.bookmarks, _): "Bookmark"
         case (.history, _): "Visit"
         case (.profiles, _): "Profile"
+        case (.autofill, "passkey"): "Passkey"
+        case (.autofill, "generate"): "Strong password"
+        case (.autofill, "manage"): "Passwords link"
+        case (.autofill, _): "Saved login"
+        case (.video, _): "Video"
         }
     }
 
@@ -398,6 +420,10 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
             ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemBadge"]
         case .profiles:
             ["ItemIcon", "ItemTitle"]
+        case .autofill:
+            kind == "manage" ? ["ItemIcon", "ItemTitle"] : ["ItemIcon", "ItemTitle", "ItemMessage"]
+        case .video:
+            LayoutDocument.videoPartTypes
         }
     }
 
@@ -728,10 +754,12 @@ struct LayoutDocument: Codable, Equatable, Sendable {
     static let sectionType = "Section"
     /// What an item is made of. Each shows one thing about what the item is for; `ListSource.parts`
     /// says which go in which kind of item.
-    static let itemPartTypes: Set<String> = [
+    static let itemPartTypes: Set<String> = Set([
         "ItemIcon", "ItemFavicon", "ItemSource", "ItemTitle", "ItemMessage", "ItemBadge", "ItemProgress", "ItemActions",
         "ItemDismiss", "ItemField",
-    ]
+    ]).union(videoPartTypes)
+    /// A video control's parts, in the order the library lists them.
+    static let videoPartTypes = ["ItemSlower", "ItemSpeed", "ItemFaster", "ItemPictureInPicture", "ItemSkipBack", "ItemSkipForward"]
     private static let panelPrefix = "panel:"
     static let listPrefix = "list:"
 
@@ -904,8 +932,24 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         }
     }
 
-    func validate() throws {
+    /// Checks a window layout, or with `pageContent`, the layout of what shows over web pages: an autofill
+    /// panel and a video panel, each holding its own kind of list and what else is placed around it.
+    func validate(pageContent: Bool = false) throws {
         let nodes = allNodes
+        let pageLists = nodes.filter { $0.isList && $0.listSettings.source.isPageContent }
+        if pageContent {
+            let panels = Set(PageContentLayout.panelIDs)
+            guard root.count == panels.count, root.allSatisfy({ $0.isPanel && panels.contains($0.id) }),
+                  !nodes.contains(where: { $0.role != .view || $0.type == Self.webViewType || $0.type == Self.trafficLightsType }),
+                  !nodes.contains(where: { $0.isList && !$0.listSettings.source.isPageContent }),
+                  !nodes.contains(where: { $0.isPanel && !panels.contains($0.id) }),
+                  Set(pageLists.map(\.listSettings.source)).count == pageLists.count,
+                  pageLists.allSatisfy({ list in parent(of: list.id)?.id == PageContentLayout.panelID(for: list.listSettings.source) }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        } else if !pageLists.isEmpty {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         let numbers = nodes.flatMap { node in
             [node.layout.left, node.layout.top, node.layout.right, node.layout.bottom,
              node.layout.width, node.layout.height, node.panel?.cornerRadius, node.panel?.closeDelay,
@@ -1031,7 +1075,8 @@ struct LayoutClipboardItem: Codable {
 
     /// Assemble and validate a new document before changing the draft. Every copied owner gets
     /// a new ID, so its copied triggers operate on the new panel independently of the original.
-    func paste(into document: inout LayoutDocument, parent: String?, placement: Placement, profileID: String) -> String? {
+    func paste(into document: inout LayoutDocument, parent: String?, placement: Placement, profileID: String,
+               pageContent: Bool = false) -> String? {
         var result = document
         let nodes = layer.flattened + triggers.map(\.node)
         var ids: [String: String] = [:]
@@ -1064,7 +1109,7 @@ struct LayoutClipboardItem: Codable {
         for (type, settings) in props where result.props[type] == nil && document.nodes(of: type).isEmpty {
             result.props[type] = settings
         }
-        guard (try? result.validate()) != nil else { return nil }
+        guard (try? result.validate(pageContent: pageContent)) != nil else { return nil }
         document = result
         return copy.id
     }
@@ -1308,6 +1353,14 @@ extension LayoutNode {
         case .profiles:
             settings.limit = 20
             settings.spacing = 2
+        case .autofill:
+            settings.limit = 12
+            settings.spacing = 1
+            settings.animation = .none
+        case .video:
+            settings.limit = 1
+            settings.spacing = 0
+            settings.animation = .none
         }
         settings.newestFirst = true
         return LayoutNode(id: id, type: LayoutDocument.listType, layout: layout, list: settings,
@@ -1406,6 +1459,28 @@ extension LayoutNode {
             ])
         case .profiles:
             (settings, parts) = row(32, icon: "ItemIcon", right: 8, extra: [])
+        case .autofill:
+            settings = ItemSettings(kind: kind, height: kind == "manage" ? 30 : 40, background: "none", cornerRadius: 7, border: "none")
+            if kind == "manage" {
+                parts = [
+                    part("ItemIcon", Placement(left: 9, width: 18, height: 18)),
+                    part("ItemTitle", Placement(left: 36, right: 8, height: 15)),
+                ]
+            } else {
+                parts = [
+                    part("ItemIcon", Placement(left: 6, width: 26, height: 26)),
+                    part("ItemTitle", Placement(left: 40, top: 5, right: 8, height: 16)),
+                    part("ItemMessage", Placement(left: 40, top: 22, right: 8, height: 13)),
+                ]
+            }
+        case .video:
+            settings = ItemSettings(kind: kind, height: 30, background: "none", cornerRadius: 0, border: "none")
+            parts = [
+                part("ItemSlower", Placement(left: 2, width: 26, height: 26)),
+                part("ItemSpeed", Placement(left: 30, width: 54, height: 26)),
+                part("ItemFaster", Placement(left: 86, width: 26, height: 26)),
+                part("ItemPictureInPicture", Placement(left: 114, width: 26, height: 26)),
+            ]
         }
         return LayoutNode(id: "\(idPrefix)-\(kind)", type: LayoutDocument.itemType, item: settings, children: parts)
     }

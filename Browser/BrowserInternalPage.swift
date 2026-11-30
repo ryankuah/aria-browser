@@ -4,6 +4,7 @@ import os
 enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
     case layout
+    case content
     case pages
     case keybinds
     case profiles
@@ -18,6 +19,7 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         switch self {
         case .general: "General"
         case .layout: "Layout"
+        case .content: "Page Content"
         case .pages: "Pages"
         case .keybinds: "Keybinds"
         case .profiles: "Profiles"
@@ -28,6 +30,7 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         switch self {
         case .general: "gearshape"
         case .layout: "rectangle.3.group"
+        case .content: "doc.richtext"
         case .pages: "doc.on.doc"
         case .keybinds: "command"
         case .profiles: "person.2"

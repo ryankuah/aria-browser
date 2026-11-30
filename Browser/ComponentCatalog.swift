@@ -101,6 +101,11 @@ struct ComponentPreset: Equatable, Hashable, Identifiable, Sendable {
     var width: CGFloat?
     var height: CGFloat?
     var id: String { "\(type)/\(title)" }
+    /// What a list preset shows.
+    var source: ListSource? {
+        guard type == LayoutDocument.listType, case .string(let raw)? = props["source"] else { return nil }
+        return ListSource(rawValue: raw)
+    }
 }
 
 struct ComponentDefinition: Identifiable, Sendable {
@@ -462,6 +467,8 @@ enum ComponentCatalog {
         case .bookmarks: CGSize(width: 216, height: 200)
         case .history: CGSize(width: 280, height: 240)
         case .profiles: CGSize(width: 200, height: 120)
+        case .autofill: CGSize(width: 280, height: 180)
+        case .video: CGSize(width: 142, height: 30)
         }
         let group = switch source {
         case .notices: "Notifications"
@@ -471,6 +478,7 @@ enum ComponentCatalog {
         case .bookmarks: "Bookmarks"
         case .history: "History"
         case .profiles: "Settings"
+        case .autofill, .video: "Page content"
         }
         var definition = ComponentDefinition(type: source.name, title: source.title, icon: source.icon, summary: source.summary,
                                              group: group, props: [], width: size.width, height: size.height)
@@ -508,6 +516,12 @@ enum ComponentCatalog {
         ("ItemActions", "Buttons", "rectangle.and.hand.point.up.left", "Its buttons, like Allow, or Open once a download finishes.", 200, 24),
         ("ItemDismiss", "Close button", "xmark", "Dismisses a card, or closes a tab. A tab’s shows on hover and on the active tab.", 18, 18),
         ("ItemField", "Fields", "character.cursor.ibeam", "What a dialog asks for: a prompt’s text, or a site’s username and password.", 200, 24),
+        ("ItemSlower", "Slower", "minus", "Slows the video down by a quarter. S does the same.", 26, 26),
+        ("ItemSpeed", "Speed", "gauge.with.dots.needle.50percent", "The video’s speed. Clicking it switches between 1× and your last speed, like R.", 54, 26),
+        ("ItemFaster", "Faster", "plus", "Speeds the video up by a quarter. D does the same.", 26, 26),
+        ("ItemPictureInPicture", "Picture in Picture", "pip.enter", "Pops the video out into its own window, when the video allows it.", 26, 26),
+        ("ItemSkipBack", "Back 10 seconds", "gobackward.10", "Skips back 10 seconds. Z does the same.", 26, 26),
+        ("ItemSkipForward", "Forward 10 seconds", "goforward.10", "Skips forward 10 seconds. X does the same.", 26, 26),
     ].map { type, title, icon, summary, width, height in
         (type, ComponentDefinition(type: type, title: title, icon: icon, summary: summary, group: ComponentCatalogGroups.parts,
                                    props: [], width: CGFloat(width), height: CGFloat(height)))

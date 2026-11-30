@@ -252,13 +252,20 @@ struct BrowserWindowView: View {
     }
 
     private var componentProps: [String: [String: JSONValue]] {
-        LayoutStore.renderProps(in: layoutStore.document, components: layoutStore.userComponents)
+        LayoutStore.renderProps(in: renderDocument, components: layoutStore.userComponents)
+    }
+
+    /// The window's layout with what Aria draws over pages, so components placed in either render.
+    private var renderDocument: LayoutDocument {
+        var merged = layoutStore.document
+        merged.root += layoutStore.renderedPageContent.root
+        return merged
     }
 
     /// What the lists in the layout show, by source, as many as the longest list of each takes.
     private var listRows: [ListSource: [AnyJSON]] {
         var limits: [ListSource: Int] = [:]
-        for list in layoutStore.document.allNodes where list.isList {
+        for list in layoutStore.document.allNodes + layoutStore.pageContent.allNodes where list.isList {
             limits[list.listSettings.source] = max(limits[list.listSettings.source] ?? 0, list.listSettings.limit)
         }
         let suggestions = runtime.items["Suggestions"] ?? []
@@ -268,10 +275,11 @@ struct BrowserWindowView: View {
     }
 
     private func renderInput(rows: [ListSource: [AnyJSON]]) -> RenderInput {
-        var input = RenderInput(sources: LayoutStore.renderSources(layoutStore.sources, in: layoutStore.document,
+        let document = renderDocument
+        var input = RenderInput(sources: LayoutStore.renderSources(layoutStore.sources, in: document,
                                                                    components: layoutStore.userComponents),
                                 props: componentProps, state: runtimeState)
-        LayoutStore.addRows(to: &input, sources: layoutStore.sources, in: layoutStore.document,
+        LayoutStore.addRows(to: &input, sources: layoutStore.sources, in: document,
                             components: layoutStore.userComponents) { list in
             Array((rows[list.listSettings.source] ?? []).prefix(max(0, list.listSettings.limit)))
         }
@@ -487,6 +495,23 @@ struct BrowserWindowView: View {
                     occludesWebView: true
                 )
                 .zIndex(1)
+
+                if !isShowingInternalPage && webSize.width > 0 && webSize.height > 0
+                    && (browser.autofillOverlay != nil || browser.videoOverlay != nil) {
+                    PageContentOverlayLayer(
+                        document: layoutStore.renderedPageContent,
+                        autofill: browser.autofillOverlay,
+                        video: browser.videoOverlay,
+                        tabID: browser.activeTab?.id,
+                        webRect: webRect,
+                        zoom: browser.activeTab?.pageZoom ?? 1,
+                        size: size,
+                        environment: liveEnvironment,
+                        natural: { natural($0) },
+                        onHover: { browser.pageContentOverlayHovered($0, $1) }
+                    )
+                    .zIndex(2)
+                }
 
                 let windowOverlays = overlayComponents.filter { $0.overlayScope != "webview" }
                 if !windowOverlays.isEmpty {
@@ -1003,6 +1028,10 @@ struct BrowserWindowView: View {
             return
         }
         switch command {
+        case "autofillChoose" where component.isEmpty:
+            if let index = arg?.number.map({ Int($0) }) { browser.chooseAutofill(index) }
+        case "videoControl" where component.isEmpty:
+            if let action = arg?.string { browser.videoControl(action) }
         case "settings":
             let sectionName = arg?.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let section = BrowserSettingsSection.resolve(sectionName)

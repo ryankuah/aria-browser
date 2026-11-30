@@ -99,8 +99,12 @@ struct BrowserSettingsPage: View {
 
     private func sidebarRow(for section: BrowserSettingsSection) -> some View {
         let isSelected = self.section == section
-        let hasUnsavedLayout = section == .layout
-            && layoutDraftStore.hasUnsavedChanges(for: profileStore.activeProfileID)
+        let profileID = profileStore.activeProfileID
+        let hasUnsavedLayout = switch section {
+        case .layout: layoutDraftStore.hasUnsavedChanges(for: profileID)
+        case .content: layoutDraftStore.hasUnsavedChanges(for: LayoutEditor.pageContentDraftKey(profileID))
+        default: false
+        }
         return Button {
             selectSection(section)
         } label: {
@@ -177,6 +181,15 @@ struct BrowserSettingsPage: View {
                 environment: previewEnvironment,
                 windowBackground: windowBackground,
                 onBackToSettings: showsPageListInLayout ? nil : { showsPageListInLayout = true }
+            )
+        case .content:
+            SettingsPageContentSection(
+                browser: browser,
+                layoutStore: layoutStore,
+                profile: profileStore.activeProfile,
+                draftStore: layoutDraftStore,
+                runtimeState: runtimeState,
+                previewEnvironment: previewEnvironment
             )
         case .pages:
             pagesSection
@@ -326,26 +339,9 @@ private struct SettingsGeneralSection: View {
             }
 
             SettingsCard(title: "Downloads", icon: "arrow.down.circle") {
-                VStack(spacing: 12) {
-                    SettingsRow(title: "Downloads Folder", detail: browser.downloadsDirectoryDisplayPath, monospaced: true) {
-                        Button("Copy Path") { browser.copyDownloadsDirectoryPath() }
-                        Button("Reveal") { browser.openDownloadsFolder() }
-                    }
-                    Divider().opacity(0.4)
-                    SettingsRow(
-                        title: "Remove macOS Quarantine Attribute",
-                        detail: "Clears com.apple.quarantine on completed downloads, so macOS won't check them when opened. Leave off unless you need it."
-                    ) {
-                        Toggle(
-                            "Remove macOS Quarantine Attribute",
-                            isOn: Binding(
-                                get: { browser.isDownloadQuarantineRemovalEnabled },
-                                set: { browser.setDownloadQuarantineRemovalEnabled($0) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                    }
+                SettingsRow(title: "Downloads Folder", detail: browser.downloadsDirectoryDisplayPath, monospaced: true) {
+                    Button("Copy Path") { browser.copyDownloadsDirectoryPath() }
+                    Button("Reveal") { browser.openDownloadsFolder() }
                 }
             }
 
@@ -826,7 +822,7 @@ private struct ProfileEditorSheet: View {
 // MARK: - Shared UI Helpers
 
 /// A title and detail on the left, controls on the right.
-private struct SettingsRow<Controls: View>: View {
+struct SettingsRow<Controls: View>: View {
     let title: String
     let detail: String
     var monospaced = false
@@ -851,7 +847,7 @@ private struct SettingsRow<Controls: View>: View {
 }
 
 /// A scrolling settings section with a title, a subtitle and optional buttons beside them.
-private struct SettingsScrollPage<Accessory: View, Content: View>: View {
+struct SettingsScrollPage<Accessory: View, Content: View>: View {
     let title: String
     let subtitle: String
     @ViewBuilder let accessory: Accessory
@@ -888,7 +884,7 @@ private struct SettingsScrollPage<Accessory: View, Content: View>: View {
     }
 }
 
-private struct SettingsCard<Content: View>: View {
+struct SettingsCard<Content: View>: View {
     let title: String
     let icon: String
     @ViewBuilder var content: () -> Content
@@ -907,7 +903,7 @@ private struct SettingsCard<Content: View>: View {
     }
 }
 
-private extension View {
+extension View {
     func settingsCardBackground() -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return background(shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.7)))
@@ -915,7 +911,7 @@ private extension View {
     }
 }
 
-private struct SettingsPill: View {
+struct SettingsPill: View {
     let label: String
     let tint: Color
 

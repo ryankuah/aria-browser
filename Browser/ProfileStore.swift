@@ -127,6 +127,11 @@ final class BrowserWindowCoordinator {
         return successor.browser
     }
 
+    /// Every open window's browser.
+    var browsers: [BrowserState] {
+        entries.compactMap(\.browser)
+    }
+
     var liveSessionIDs: Set<String> {
         pruneDeadEntries()
         return Set(entries.map(\.sessionID))
@@ -526,6 +531,7 @@ final class ProfileStore: ObservableObject {
     private func executeDeletion(_ record: PendingDeletion) async -> [String] {
         var errors: [String] = []
         BrowserCredentialKeychain.deleteAllPasswords(for: record.profileID)
+        BrowserSecretBox.deleteKey(for: record.profileID)
 
         let fm = FileManager.default
         if fm.fileExists(atPath: record.directoryPath) {

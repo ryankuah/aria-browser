@@ -1,12 +1,19 @@
 # README media
 
-Captured from the installed Aria 1.5.4 app on 7 November 2026.
+## Aria 1.6.0
 
-- `aria-icon.png`: existing Aria app icon, copied from Browser/Assets.xcassets/AppIcon.appiconset/AppIcon-256.png.
-- `aria-browser.png`: real Aria window displaying https://science.nasa.gov/mission/webb/.
-- `new-tab.gif`: a looping sequence of real screenshots showing the new-tab prompt, entering swift.org, and opening https://www.swift.org/. Timing is edited for readability; this is not a load-time benchmark.
-- `find-in-page.gif`: a looping sequence of real screenshots showing Find and stepping through matches on the NASA page.
+The window layout and Page Content demos were captured on macOS from Aria’s SwiftUI layout editors using a disposable profile and the bundled layout presets. Each uses the editor’s own sample data. Native mouse events drive the selections, and the captures pause on each result for readability. Each recording is available as a looping GIF and an H.264 MP4.
 
-Page artwork and content belong to NASA and Swift.org. Their appearance illustrates normal browsing and does not imply endorsement. No personal tabs or account details are included in the deliverable media.
+- **Window layout** opens the notification list in Layers, switches between card templates, and expands the permission card to inspect its parts.
+- **Page Content** selects the video control on the sample page, then opens **Edit Contents** to show its controls and component palette.
 
-The demos show a development build; behaviour may differ slightly between releases. Feature descriptions were checked against the local Browser source.
+## Earlier browsing demos
+
+The browser window, new-tab and find-in-page captures came from the installed Aria 1.5.4 app on 7 November 2026.
+
+- `aria-icon.png` is the bundled Aria app icon.
+- `aria-browser.png` shows a browser window displaying NASA’s Webb mission page.
+- `new-tab.gif` shows the new-tab prompt, entering swift.org, and opening the Swift website.
+- `find-in-page.gif` shows Find stepping through matches on the NASA page.
+
+NASA and Swift.org own the website artwork and content shown in the browsing demos.

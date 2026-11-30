@@ -1,106 +1,51 @@
-<p align="center">
-  <img src="docs/media/aria-icon.png" width="100" alt="Aria app icon">
-</p>
+<p align="center"><img src="docs/media/aria-icon.png" width="88" alt="Aria app icon"></p>
 
-<h1 align="center">Aria</h1>
+# Aria
 
-<p align="center">A minimal, native browser for macOS.</p>
+Aria is a native macOS browser you can give your own personality. Start with an edge-hover sidebar, a familiar tab strip, or a blank window. You decide where the page sits, which controls surround it, what opens them, and how much stays on screen while you browse. Each profile can have a different answer.
 
-<p align="center">
-  <strong><a href="https://github.com/ryankuah/aria-browser/releases">Download for Mac</a></strong>
-  &nbsp; · &nbsp;
-  <a href="https://github.com/ryankuah/aria-browser/issues">Report an issue</a>
-  &nbsp; · &nbsp;
-  <a href="docs/development.md">Build from source</a>
-</p>
+[Download Aria for Mac](https://github.com/ryankuah/aria-browser/releases/latest) · [Build from source](docs/development.md) · [Report an issue](https://github.com/ryankuah/aria-browser/issues)
 
-<p align="center"><sub>macOS 15+ &nbsp; · &nbsp; Apple Silicon & Intel &nbsp; · &nbsp; SwiftUI + WebKit</sub></p>
+**macOS 15 or later · Apple Silicon and Intel · SwiftUI and WebKit**
 
-> [!WARNING]
-> **Under active development.** Aria is experimental and not yet polished. Features may be incomplete, and bugs may affect browsing, downloads, or saved data. Use it as a secondary browser, keep backups of important data, and avoid relying on it for sensitive or critical tasks.
+## Build your window
 
-![Aria displaying NASA’s Webb website with its sidebar hidden and a thin frame around the page.](docs/media/aria-browser.png)
+Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc or Chrome preset. Select a layer to see where it appears, drag it on the canvas, then press **⌘S** to use the change in your browser.
 
-<p align="center"><sub>Captured in Aria 1.5.4, the current development build. Public releases may differ.</sub></p>
+![Expanding the notification list in Layers, selecting the permission and dialog cards, and inspecting the parts of the permission card.](docs/media/window-layout.gif)
 
-## More room for the web
+[Watch the window layout demo as an MP4](docs/media/window-layout.mp4)
 
-Aria gives almost the entire window to the page. A thin bezel frames what you’re reading, watching, or working on.
+- **Give controls a home.** Dock a sidebar beside the page, float the address field over it, or place Downloads and Quick Settings in the same spot. Give each panel its own button, hover zone or shortcut so it appears when you need it. Layers start collapsed, and the eye lets you hold a panel open while you edit.
+- **Design the contents.** Open a panel to arrange its controls. Lists have editable item templates and sections. Choose which parts belong in a tab, a download, a suggestion or a notification. A list can grow up from its bottom edge or down from its top edge. Select a notification item in Layers to work on that card in isolation.
+- **Make room for the page.** Move and resize the WebView and the window controls. Docked panels can give their space back to the page when they close. Use **⇧** while dragging to snap, **⌘Z** to undo, or **Revert** to discard the draft.
 
-New profiles start with the Arc layout and its edge-hover sidebar. In **Settings → Layout**, you can switch to Chrome style, with tabs, an editable address bar and a bookmarks bar along the top, or start with an empty layout.
+## Customize what appears on websites
 
-## A new tab, without losing your place
+Open **Settings → Page Content → Layout**. The smaller editor uses a sample sign-in field and video. Select the autofill list or video controls, edit their contents and placement, and save. The next time you focus a login field or hover over a supported video, Aria draws the controls from that profile’s layout.
 
-In Arc style, press **⌘ T** and a floating search field appears over your current page. Type a website or search query, then press **Return** to open it. Your page stays in view until you’re ready to go.
+![Selecting the video control and opening Edit Contents to see its layout and component palette.](docs/media/page-content.gif)
 
-Suggestions help you return to visited pages and switch to tabs you already have open.
+[Watch the Page Content demo as an MP4](docs/media/page-content.mp4)
 
-![Aria’s floating new-tab prompt with swift.org entered, followed by the Swift website opening.](docs/media/new-tab.gif)
+## Give each profile a different setup
 
-## Familiar controls. A lighter interface.
-
-Swipe with two fingers to move back and forward through your browsing history. Adjust page zoom from the keyboard. In the standard layout, use **⌘ F** to find text and **⌘ G** to step through matches.
-
-Built with **SwiftUI and WebKit**, Aria uses the web engine supplied with macOS.
-
-![Aria’s compact find panel searching for Webb and stepping through matches on the page.](docs/media/find-in-page.gif)
-
-## The everyday details
-
-| Feature | What you can do |
+| In Settings | What you can change |
 | --- | --- |
-| **Tabs & bookmarks** | Drag to reorder tabs, keep favourite sites in the bookmark shelf, and mute tabs playing audio. |
-| **Session restore** | Return to your open tabs after relaunching, or reopen a tab you just closed. |
-| **Downloads** | See progress and transfer speed, open completed files, and reveal them in Finder. |
-| **Your choice of search** | Choose Google, DuckDuckGo, or Brave. |
-| **Saved passwords** | Save website passwords in the macOS Keychain. They're offered and filled only on the exact site they were saved for. |
-| **Profiles** | Keep separate profiles, each with its own layout, components, keybinds, history, passwords and cookies. Switch from the **Profiles** menu. |
-| **Components** | Every control around the page is a JavaScript component you can edit, replace or remove. |
-| **Site permissions** | Control camera and microphone access for the current website. |
-| **Appearance** | Choose a simple bezel, or Liquid Glass on macOS 26 and later. |
+| **General** | Search engine, window material and browser defaults. Open or reveal your downloads folder. |
+| **Layout** | Window panels, triggers, buttons, fields, lists, row contents and placement. |
+| **Page Content** | Password filling and saving, strong password suggestions, profile-local passkeys, and video controls. Import saved logins from CSV. |
+| **Pages** | Open built-in pages and pages supplied by your components, including history. |
+| **Keybinds** | Reassign browser actions and commands provided by components. |
+| **Profiles** | Keep separate layouts, components, shortcuts, browsing data, and website sessions. Copy a setup into another profile as a starting point. |
 
-## Settings
+For example, a reading profile can keep tabs behind a hover zone and show Find only on **⌘F**. A work profile can have an always-visible tab bar, bookmarks, and a Downloads panel anchored at the bottom. Switch between them from the **Profiles** menu.
 
-Open **Aria → Settings…** to manage the active profile.
+## Write a component
 
-- **General** includes the default browser, search, window material, downloads and storage.
-- **Layout** includes the visual editor and the Arc and Chrome style presets. Drag a component from the component strip onto the canvas.
-- **Pages** lists Settings, History and the pages your components add. Select a row to open it, or use **Source File** to edit it.
-- **Keybinds** groups browser and component shortcuts by function, using the same groups as the layout editor's component tabs. Browser defaults cover navigation and tabs.
-- **Profiles** lets you create, rename, switch and delete profiles, or copy a profile’s layout, components and keybinds.
+Every profile has a watched `Components/` folder. Save a JavaScript file there and its controls become available in the editor. Components can render native controls, add keyboard commands, respond to browser state, and attach scripts to matching pages.
 
-To switch between Arc and Chrome, open **Settings → Layout → Layout Style…**, choose a preset and press **Save** to apply the draft. To recover a missing page area, choose **Aria → Reset Layout to Default**.
-
-## Customize the layout
-
-Aria ships the browser controls, Find in Page, Page Zoom, Developer Console, Password Manager and Page Accent as editable files. Each profile receives its own copies in `Components/`.
-
-### The layout editor
-
-Open **Settings → Layout**. Everything is placed freely: there are no rows, columns or spacers. It has four parts:
-- **Layers** takes over the left sidebar when you open Layout. Choose **Back to Settings** at the top to see the settings pages while keeping the editor open. Choose **Layout** again to return to Layers. Layers start collapsed. Each panel groups its trigger (Button or Hover zone) and Panel body. Select either to edit its position and size.
-- **The component tabs** above the preview group available items by function, including Sidebar, Navigation, Downloads and Notifications. You can place the **WebView**, the **Traffic lights** (the window's close, minimize and zoom buttons), a **Panel**, and the individual placeable components. Panel triggers are configured on their panel.
-- **The preview**, in the middle, is drawn with the real controls.
-- **Notification area** is the outlined region where notifications slide in and stack. Move or resize it on the canvas, and choose which edge new cards arrive at, the spacing, how many show at once, and the slide. It holds a **Download**, **Permission** and **Notice** card, each with its own example. Select a card in Layers to preview it at the arrival edge. Double-click the selected card to drag its parts: icon, source, title, message, progress bar, buttons and close button. Each kind of card keeps its own arrangement, height and look. Add parts from the Notifications tab while a card is open.
-- **Find in Page** and **Page Zoom** are ordinary panels with keybind triggers, listed in Layers like the sidebar.
-- **The inspector**, on the right, shows trigger controls when you select a panel’s main layer. Other components show their settings or content, such as the links saved in Bookmarks.
-
-How placing works:
-- **Placing.** Drag anything from the strip onto the window. Click an item to select it, then drag to move it or use its handles to resize it. Clicking outside clears the selection. ⌘C copies the selected item, ⌘V pastes into the current editing level, and ⌘Z undoes one edit or drag. Hold ⇧ to snap to edges and neighbours.
-- **Panels.** A panel is a box that holds components, like the Arc-style sidebar or the Chrome-style toolbar. Enable **Always showing** to keep it visible. Otherwise choose **Button** or **Hover zone** under **Triggered by**. The trigger and panel body have independent positions. A Downloads or Quick settings button can sit inside the sidebar while its panel opens anywhere in the window. Double-click a panel to zoom in on it, then drag things into it and place them inside it. Click outside it, press Esc or choose **Done** to zoom back out.
-- **Traffic lights.** Place them anywhere, in the window or inside a panel. When they aren't placed, macOS shows its own in the top-left corner.
-- **Docking.** Drag the WebView's edges to make room. Drop a component or panel beside it and it fills the gap; dragging its inner edge resizes both. Hold ⌥ to place it freely instead. When a docked item closes, the WebView grows back into the space, unless you turn off **Fill gaps of closed components**.
-- **What shows.** Components and panels that something opens are hidden until you select them, so the window looks as it does when they're closed. Use the eye beside a hidden panel to keep it visible while selecting another. Hover areas are drawn in orange. Double-click a hover area to show what it opens. Double-clicking a component opens its file.
-
-Press **Save** (⌘S) to apply the layout, or **Revert** to discard your changes. Unsaved changes are kept if you switch to another Settings section and come back.
-
-### Component files
-
-Aria watches your profile's `Components/` folder, so adding, editing or deleting a `.js` file reloads it straight away.
-
-Each profile keeps its components in `Components/`, their type declarations in `aria.d.ts`, the window layout in `ui-config.json`, shortcuts in `keybinds.json` and its data in `browser.sqlite`. The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`; others live under its `Profiles/` folder. When a profile's `ui-config.json` is from another layout version, Aria starts that profile over with the Arc layout and fresh components. It keeps the old files as `ui-config.backup.<time>.json` and `Components.backup.<time>/`.
-
-For example, save this as `Components/DownloadCount.js` and Aria detects it immediately — then drag **DownloadCount** from the editor strip into the window (or use `opensAs: "overlay"` to activate it right away).
+Save this as `Components/DownloadCount.js`, then open the Downloads group in the layout editor and drag the component into a panel.
 
 ```js
 // @ts-check
@@ -121,62 +66,21 @@ export default defineComponent({
 });
 ```
 
-`group` names the layout editor tab and Keybinds section the component is listed under. Any name other than the built-in ones gets its own tab.
+Declare the data a component uses, such as `uses: ["tabs", "downloads"]`. A component can also provide an internal page, a shortcut, or a site script with `pageScripts`. Password commands expose login metadata and keep secret handling inside Aria. [Typed component API](Browser/Resources/PanelDefaults/aria.d.ts) · [Bundled examples](Browser/Resources/PanelDefaults/Components)
 
-A component can draw where it is placed, open as an overlay, or provide only key bindings and command handlers with `opensAs: "none"`. Use `hover({ edge, size, closeDelay })`, `shortcut(keys)` or `when(test)` to control visibility. A component with `alwaysOpen: false` can be opened by another component. A panel opens the same way, by its name: `open("panel:sidebar")`.
+## Browsing and credentials
 
-`render(props, state, local)` returns a tree of native controls. Choose from rows, columns, layers, scrolling areas, text, icons, favicons, buttons, switches, progress bars, text fields and drag regions. Pieces can have tap actions, context menus, drag payloads, drop handlers and hover styles.
+- **Navigate.** Use **⌘T** for a new tab, **⌘L** to edit the address, **⌘F** to find text, and **⇧⌘T** to reopen a closed tab. Aria restores tabs and keeps bookmarks and history in the active profile. [New tab demo](docs/media/new-tab.gif) · [Find in page demo](docs/media/find-in-page.gif)
+- **Download.** Follow progress, retry supported transfers, and reveal completed files in Finder. Aria leaves macOS quarantine metadata in place so downloaded apps go through the usual first-open checks.
+- **Passwords.** Aria offers saved logins on the matching scheme, hostname and port. Revealing or copying a password asks macOS to verify you. Passwords and passkey private keys are encrypted in the profile database with a key held in the Mac’s Keychain.
+- **Passkeys.** On a site that supports ES256, register a passkey from Aria and use Touch ID or your Mac login password when prompted. These credentials stay in that Aria profile on this Mac. An existing passkey in Apple Passwords remains available through Apple’s providers. On sites that support multiple passkeys, you can add a separate Aria passkey to the same account.
 
-Keep each component to one thing, like a button, the address bar or the tab list, and arrange them with panels in the layout editor. `width` and `height` give a component's size when it's first placed. A component that leaves out `height` fits its content, up to the space it's placed in, so a popup like quick settings grows from the edge it's pinned to.
+## Install or upgrade
 
-Any piece takes `grow`, `width`, `height` and `padding`. A `false` or `null` child is skipped, so `state.isLoading && text("Loading")` works.
+Download the universal DMG, quit Aria if it’s running, and drag **Aria** into **Applications**. Releases are signed with Developer ID and notarized by Apple. [Latest release](https://github.com/ryankuah/aria-browser/releases/latest)
 
-Use a command name for simple actions or supply an argument, such as `run("selectTab", tab.id)`. A function action receives `(aria, state, local, event)`. It can update local state, open or close components, navigate, open tabs and run commands. Use `keys` to bind an action and `handles` to supply its behavior when invoked from a menu, shortcut or another component. Local state resets when the component closes.
+**Upgrading from 1.5.4.** The default profile continues to use the existing database and WebKit data store. An older window layout is backed up as `ui-config.backup.<time>.json`, and its components as `Components.backup.<time>/`, before Aria installs the current Arc layout. Choose Chrome again or rebuild a custom arrangement in Settings. Legacy `Userscripts/` files need to be ported to a component’s `pageScripts`. Readable saved logins are copied from the Keychain into encrypted profile storage. The original Keychain entries are retained during migration.
 
-Every component receives the active page address, navigation availability, appearance, tab count and active download count. Declare additional data in `uses`, for example `uses: ["tabs", "downloads"]`. The sections are `tabs`, `bookmarks`, `downloads`, `history`, `page`, `settings`, `profiles`, `db`, `passwords`, `console` and `notices`. Database and password commands only work for a component that declares the matching section.
+The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`. Other profiles live under `Profiles/`. Each profile keeps its window layout in `ui-config.json`, its page controls in `page-content.json`, shortcuts in `keybinds.json`, and browsing data in `browser.sqlite`.
 
-- **Page code.** `pageScripts` injects code into matching pages. Page code calls `aria.emit(name, data)` and the component's `onPageEvent` handler receives it, along with the page's real origin.
-- **Notifications.** Any component can show a notice with `sdk.notices.show(...)`. Camera and microphone requests also appear as notices. They appear as cards in the layout's notification area. Answering one needs a real click. If the layout has no notification area and no active component uses `notices`, WebKit shows its own prompt instead.
-- **Database.** `sdk.db` runs SQL on the profile's `browser.sqlite`. Queries are read-only, writes can't touch the core browser tables, and other database files can't be attached. Each component also gets its own key-value namespace.
-- **Passwords.** Passwords stay in the macOS Keychain. Components see only the site and username. Filling or copying a password needs a direct user action, and filling is refused on any other site.
-
-See the [typed component API](Browser/Resources/PanelDefaults/aria.d.ts) for all controls, state fields and commands. The [bundled components](Browser/Resources/PanelDefaults/Components) include working examples of suggestions, drag-and-drop, keyboard bindings and conditional panels. Files run in disposable WebKit workers with a one-second time limit. The editor reports load and render errors.
-
-## Get Aria
-
-1. Download the DMG from [GitHub Releases](https://github.com/ryankuah/aria-browser/releases).
-2. Open it and drag **Aria** into **Applications**.
-3. Launch Aria and press **⌘ T** to start browsing.
-
-Requires **macOS 15 or later**. Install updates from the releases page.
-
-<details>
-<summary><strong>Keyboard shortcuts</strong></summary>
-
-| Action | Shortcut |
-| --- | --- |
-| Open a new tab | ⌘ T |
-| Edit the address | ⌘ L |
-| Close the current tab | ⌘ W |
-| Reopen a closed tab | ⇧ ⌘ T |
-| Find in page | ⌘ F |
-| Next / previous match | ⌘ G / ⇧ ⌘ G |
-| Show history | ⌘ Y |
-| Zoom in / out / reset | ⌘ + / ⌘ − / ⌘ 0 |
-
-Rebind any of these in **Settings → Keybinds**. Components can add their own, such as ⇧ ⌘ P for the password manager.
-
-</details>
-
-<details>
-<summary><strong>Build and release</strong></summary>
-
-Open `Browser.xcodeproj` in **Xcode 26 or newer**, select the `Browser` scheme and your development signing team, then run.
-
-See the [development guide](docs/development.md) for DMG packaging, signing, and notarisation.
-
-</details>
-
----
-
-Made by [Ryan Kuah](https://ryankuah.com). Website content shown in the demos belongs to [NASA](https://science.nasa.gov/mission/webb/) and [Swift.org](https://www.swift.org/).
+[Build and release guide](docs/development.md) · [Demo capture details](docs/media/SOURCES.md)

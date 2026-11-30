@@ -1,5 +1,4 @@
 import AppKit
-import Darwin
 import Foundation
 import Security
 import SwiftUI
@@ -9,8 +8,6 @@ import WebKit
 final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDelegate {
     private static let consoleMessageLimit = 500
     private static let recentlyClosedTabLimit = 20
-    private static let downloadQuarantineRemovalSettingKey = "downloadQuarantineRemovalEnabled"
-    private static let quarantineAttributeName = "com.apple.quarantine"
 
     @Published private(set) var tabs: [BrowserTab] = []
     @Published private(set) var bookmarks: [BrowserBookmark] = []
@@ -28,7 +25,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var hasLoadedStartupData = false
     @Published private(set) var bezelStyle: BrowserBezelStyle = .defaultStyle
     @Published private(set) var searchEngine: BrowserSearchEngine = .google
-    @Published private(set) var isDownloadQuarantineRemovalEnabled = false
     @Published private(set) var customAccentColorHex: String?
     @Published private(set) var tabAccentColorHexByTabID: [BrowserTab.ID: String] = [:]
     @Published private(set) var componentPageScripts: [ComponentPageScript] = []
@@ -39,8 +35,18 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var databaseSettings: [String: String] = [:]
     @Published private(set) var databaseLastError: String?
     @Published private(set) var databaseLastChanges = 0
-    @Published private(set) var loginCredentials: [StoredLoginCredential] = []
+    @Published var loginCredentials: [StoredLoginCredential] = []
     @Published private(set) var passwordLastError: String?
+    /// Settings › Page Content: password filling, passkeys and the video control.
+    @Published var pageContentSettings = PageContentSettings()
+    @Published var passkeys: [StoredPasskey] = []
+    /// Sites where Aria doesn't offer to save passwords.
+    @Published var neverSaveOrigins: [String] = []
+    let pageContentRuntime = PageContentRuntime()
+    /// The autofill list Aria draws under the field being typed in, and the control over the video
+    /// under the pointer. Their layout is `LayoutStore.pageContent`.
+    @Published var autofillOverlay: AutofillOverlay?
+    @Published var videoOverlay: VideoOverlay?
     @Published private(set) var lastWebSnapshot: NSImage?
     @Published private var mountRequestedTabIDs: Set<BrowserTab.ID> = []
     @Published private var tabStateRevision = 0
@@ -61,14 +67,14 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     var onPageEvent: ((String, String, AnyJSON) -> Void)?
     private(set) var historyRevision: UInt64 = 0
     private(set) var databaseRevision: UInt64 = 0
-    private(set) var passwordsRevision: UInt64 = 0
+    var passwordsRevision: UInt64 = 0
     private(set) var historyVisitFaviconsByID: [Int64: NSImage] = [:]
     private(set) var historyNodeFaviconsByID: [Int64: NSImage] = [:]
 
-    private var persistence: BrowserPersistenceStore
+    private(set) var persistence: BrowserPersistenceStore
     private var websiteDataStore: WKWebsiteDataStore
     private let downloadDirectory: URL
-    private var profileGeneration: UInt64 = 0
+    private(set) var profileGeneration: UInt64 = 0
     private var windowRegistrationID: UUID?
     private var windowSessionID: String = BrowserDatabase.defaultSessionID
     private var windowCloseObserver: NSObjectProtocol?
@@ -193,6 +199,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         websiteDataStore = ProfileStore.shared.websiteDataStore(for: initialProfile)
         persistence = BrowserPersistenceStoreRegistry.shared.store(for: initialProfile)
         super.init()
+        pageContentRuntime.browser = self
         let registration = BrowserWindowCoordinator.shared.register(self)
         windowRegistrationID = registration.registrationID
         windowSessionID = registration.sessionID
@@ -369,10 +376,15 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         loginCredentials = []
         passwordLastError = nil
         passwordsRevision &+= 1
+        pageContentRuntime.cancelAll()
+        autofillOverlay = nil
+        videoOverlay = nil
+        pageContentSettings = PageContentSettings()
+        passkeys = []
+        neverSaveOrigins = []
         mediaPermissionDecisionsByOrigin = [:]
         bezelStyle = .defaultStyle
         searchEngine = .google
-        isDownloadQuarantineRemovalEnabled = false
         customAccentColorHex = nil
         tabAccentColorHexByTabID = [:]
         findQuery = ""
@@ -541,6 +553,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         let closingTab = tabs[index]
         cancelDialogs(forTab: id)
+        pageContentRuntime.cancel(tabID: id)
+        hidePageContentOverlays(tabID: id)
         rememberClosedTab(closingTab, position: index)
         closingTab.prepareForClose()
 
@@ -998,6 +1012,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
               !name.isEmpty else {
             return
         }
+        // Older copies of the PasswordManager component asked to save logins themselves; Aria does now.
+        if component == "PasswordManager" && name == "loginSubmitted" { return }
 
         let verifiedOrigin: String
         let verifiedHref: String
@@ -1354,17 +1370,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    func setDownloadQuarantineRemovalEnabled(_ isEnabled: Bool) {
-        guard isDownloadQuarantineRemovalEnabled != isEnabled else {
-            return
-        }
-
-        isDownloadQuarantineRemovalEnabled = isEnabled
-        Task { [persistence] in
-            await persistence.saveSetting(key: Self.downloadQuarantineRemovalSettingKey, value: isEnabled ? "true" : "false")
-        }
-    }
-
     // MARK: - Component Page Scripts & Evaluation
 
     func updateComponentPageScripts(_ scripts: [ComponentPageScript]) {
@@ -1522,7 +1527,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    // MARK: - Password Manager (Keychain-backed SDK)
+    // MARK: - Password Manager (passwords sealed in the profile database)
 
     func refreshLoginCredentials() {
         passwordRefreshTask?.cancel()
@@ -1540,7 +1545,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         username rawUsername: String,
         password: String,
         usernameFieldName: String? = nil,
-        passwordFieldName: String? = nil
+        passwordFieldName: String? = nil,
+        replacing replacedID: UUID? = nil
     ) {
         guard let parsed = StoredLoginCredential.parseOrigin(from: rawOrigin) else {
             passwordLastError = "Enter a valid HTTP or HTTPS site address."
@@ -1555,9 +1561,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         let username = rawUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         let now = Date()
+        let replaced = replacedID.flatMap { id in loginCredentials.first { $0.id == id } }
         let existing = loginCredentials.first {
             $0.normalizedOrigin == parsed.origin && $0.username == username
-        }
+        } ?? replaced
         let id = existing?.id ?? UUID()
         let record = StoredLoginCredential(
             id: id,
@@ -1573,38 +1580,50 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             lastUsedAt: existing?.lastUsedAt
         )
 
-        let profileID = activeProfileID
-        do {
-            // The Keychain item is keyed by host + account, so a renamed username needs the old item removed.
-            if let existing, existing.username != username || existing.host != record.host || existing.port != record.port {
-                try? BrowserCredentialKeychain.deletePassword(for: existing, profileID: profileID)
-            }
-            try BrowserCredentialKeychain.savePassword(password, for: record, profileID: profileID)
-        } catch {
-            passwordLastError = "Could not store password in macOS Keychain: \(error.localizedDescription)"
-            passwordsRevision &+= 1
-            return
-        }
-
         passwordLastError = nil
-        var updated = loginCredentials.filter { $0.id != id }
+        var updated = loginCredentials.filter { $0.id != id && $0.id != replacedID }
         updated.insert(record, at: 0)
         loginCredentials = updated
         passwordsRevision &+= 1
 
+        // An edit that changes the site or username is a new row; the old one goes.
+        let staleIDs = Set([existing, replaced].compactMap { $0 }.filter {
+            $0.id != id || $0.normalizedOrigin != record.normalizedOrigin || $0.username != record.username
+        }.map(\.id))
         let generation = profileGeneration
         Task { @MainActor [weak self, persistence] in
-            let ok = await persistence.saveLoginCredential(record)
+            let failure = await persistence.saveLoginCredential(record, password: password, replacing: staleIDs)
             guard let self, self.profileGeneration == generation else { return }
-            if !ok {
-                self.passwordLastError = "Could not save login metadata to database."
+            if let failure {
+                self.passwordLastError = "Couldn't save the password: \(failure)"
                 self.passwordsRevision &+= 1
-                return
             }
             let refreshed = await persistence.loadLoginCredentials()
             guard self.profileGeneration == generation else { return }
             self.loginCredentials = refreshed
             self.passwordsRevision &+= 1
+        }
+    }
+
+    /// The saved password for a login, read from the database.
+    func loginPassword(id: UUID) async -> String? {
+        let generation = profileGeneration
+        let password = await persistence.loginPassword(id: id)
+        guard profileGeneration == generation else { return nil }
+        if password == nil {
+            passwordLastError = "This login's password couldn't be read."
+            passwordsRevision &+= 1
+        }
+        return password
+    }
+
+    func markLoginCredentialUsed(id: UUID) {
+        if let index = loginCredentials.firstIndex(where: { $0.id == id }) {
+            loginCredentials[index].lastUsedAt = Date()
+            passwordsRevision &+= 1
+        }
+        Task { [persistence] in
+            await persistence.markLoginCredentialUsed(id: id)
         }
     }
 
@@ -1620,44 +1639,36 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             passwordsRevision &+= 1
             return
         }
-        guard let password = try? BrowserCredentialKeychain.password(for: credential, profileID: activeProfileID) else {
-            passwordLastError = "Password could not be read from macOS Keychain."
-            passwordsRevision &+= 1
-            return
-        }
-
-        passwordLastError = nil
-        let script = Self.makeCredentialFillScript(
-            username: credential.username,
-            password: password,
-            usernameFieldName: credential.usernameFieldName,
-            passwordFieldName: credential.passwordFieldName
-        )
-        tab.evaluatePageJavaScript(script)
-
-        let now = Date()
-        if let index = loginCredentials.firstIndex(where: { $0.id == id }) {
-            loginCredentials[index].lastUsedAt = now
-            passwordsRevision &+= 1
-        }
-        Task { [persistence] in
-            await persistence.markLoginCredentialUsed(id: id)
+        Task { @MainActor [weak self, weak tab] in
+            guard let self, let password = await self.loginPassword(id: id), let tab,
+                  StoredLoginCredential.normalizedOrigin(for: tab.url) == credential.normalizedOrigin else { return }
+            self.passwordLastError = nil
+            tab.evaluatePageJavaScript(Self.makeCredentialFillScript(
+                username: credential.username,
+                password: password,
+                usernameFieldName: credential.usernameFieldName,
+                passwordFieldName: credential.passwordFieldName
+            ))
+            self.markLoginCredentialUsed(id: id)
         }
     }
 
+    func authenticatedPassword(id: UUID, reason: String) async -> String? {
+        let generation = profileGeneration
+        guard await Self.authenticateOwner(reason: reason), generation == profileGeneration else { return nil }
+        return await loginPassword(id: id)
+    }
+
     func copyLoginCredentialPassword(id: UUID) {
-        guard let credential = loginCredentials.first(where: { $0.id == id }) else { return }
-        guard let password = try? BrowserCredentialKeychain.password(for: credential, profileID: activeProfileID) else {
-            passwordLastError = "Password could not be read from macOS Keychain."
-            passwordsRevision &+= 1
-            return
+        Task { @MainActor [weak self] in
+            guard let self, let password = await self.authenticatedPassword(id: id, reason: "copy your saved password") else { return }
+            self.passwordLastError = nil
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(password, forType: .string)
+            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         }
-        passwordLastError = nil
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(password, forType: .string)
-        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
     }
 
     func copyLoginCredentialUsername(id: UUID) {
@@ -1666,14 +1677,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     func deleteLoginCredential(id: UUID) {
-        guard let credential = loginCredentials.first(where: { $0.id == id }) else { return }
-        do {
-            try BrowserCredentialKeychain.deletePassword(for: credential, profileID: activeProfileID)
-        } catch {
-            passwordLastError = "Could not delete password from macOS Keychain: \(error.localizedDescription)"
-            passwordsRevision &+= 1
-            return
-        }
+        guard loginCredentials.contains(where: { $0.id == id }) else { return }
         loginCredentials.removeAll { $0.id == id }
         passwordLastError = nil
         passwordsRevision &+= 1
@@ -1802,6 +1806,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// Asks with a card in the notification list, or with `fallback` when the layout has no notification list.
     /// `answer` gets the id of the button picked, or nil when the card is dismissed or its tab closes, and
     /// what was typed into each of `fields`.
+    @discardableResult
     func ask(
         kind: BrowserToastKind = .dialog,
         title: String,
@@ -1813,10 +1818,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tabID: BrowserTab.ID?,
         fallback: () -> Void,
         answer: @escaping (String?, [String: String]) -> Void
-    ) {
+    ) -> BrowserToast.ID? {
         guard hasNoticesAddon else {
             fallback()
-            return
+            return nil
         }
         let id = UUID()
         pendingDialogs[id] = PendingDialog(tabID: tabID, answer: answer)
@@ -1824,6 +1829,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             id: id, kind: kind, title: title, message: message, iconSystemName: icon, status: .pending,
             actions: actions, source: source, fields: fields
         ))
+        return id
     }
 
     /// Keeps what's typed into a card's field, so its buttons can send it.
@@ -2108,6 +2114,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         downloads = startupData.downloads
         loginCredentials = startupData.loginCredentials
         passwordsRevision &+= 1
+        passkeys = startupData.passkeys
+        neverSaveOrigins = startupData.neverSaveOrigins
         applyStoredBrowserState(bookmarks: startupData.bookmarks, session: startupData.session)
 
         isApplyingStoredState = false
@@ -2142,8 +2150,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             searchEngine = storedSearchEngine
         }
 
-        if let rawDownloadQuarantineRemovalEnabled = settings[Self.downloadQuarantineRemovalSettingKey] {
-            isDownloadQuarantineRemovalEnabled = Self.settingBool(rawDownloadQuarantineRemovalEnabled, defaultValue: false)
+        let storedPageContent = PageContentSettings.decode(settings[PageContentSettings.settingKey])
+        if storedPageContent != pageContentSettings {
+            pageContentSettings = storedPageContent
+            applyPageScriptsToOpenTabs()
         }
     }
 
@@ -2329,9 +2339,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             resolvedWebView = webView
             BrowserWebView.replaceConfiguredScripts(
                 on: webView.configuration.userContentController,
-                includeConsoleBridge: false,
+                includeConsoleBridge: true,
                 includeMediaBridge: true,
-                pageScripts: componentPageScripts
+                pageScripts: componentPageScripts,
+                builtInScripts: PageContentScripts.userScripts(for: pageContentSettings)
             )
         } else {
             let configuration = WKWebViewConfiguration()
@@ -2372,6 +2383,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tab.onLoginRequest = { [weak self] tab, challenge, answer in
             self?.askForLogin(challenge, in: tab, answer: answer) ?? false
         }
+        tab.onNavigationDidCommit = { [weak self] tab in
+            self?.pageContentRuntime.cancelPasskeys(tabID: tab.id)
+            self?.hidePageContentOverlays(tabID: tab.id)
+            self?.pageContentRuntime.forgetFrames(tabID: tab.id)
+        }
 
         return tab
     }
@@ -2383,28 +2399,21 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             consoleMessageHandler: BrowserConsoleScriptMessageHandler(browser: self),
             pageEventMessageHandler: BrowserPageEventScriptMessageHandler(browser: self),
             mediaMessageHandler: BrowserMediaScriptMessageHandler(browser: self),
-            pageScripts: componentPageScripts
+            pageContentMessageHandler: PageContentMessageHandler(browser: self),
+            pageScripts: componentPageScripts,
+            builtInScripts: PageContentScripts.userScripts(for: pageContentSettings)
         )
     }
 
-    private static func settingBool(_ rawValue: String, defaultValue: Bool) -> Bool {
-        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "true", "1", "yes", "on":
-            return true
-        case "false", "0", "no", "off":
-            return false
-        default:
-            return defaultValue
-        }
-    }
-
-    private func applyPageScriptsToOpenTabs() {
+    func applyPageScriptsToOpenTabs() {
+        let builtIn = PageContentScripts.userScripts(for: pageContentSettings)
         for tab in tabs {
             BrowserWebView.replaceConfiguredScripts(
                 on: tab.webView.configuration.userContentController,
                 includeConsoleBridge: true,
                 includeMediaBridge: true,
-                pageScripts: componentPageScripts
+                pageScripts: componentPageScripts,
+                builtInScripts: builtIn
             )
         }
     }
@@ -2529,7 +2538,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                          userInfo: [NSLocalizedDescriptionKey: "The downloaded file could not be found."]), resumeData: nil)
             return
         }
-        clearDownloadQuarantineIfNeeded(for: destinationURL)
         update(download) { item in
             item.status = .finished
             item.finishedAt = Date()
@@ -2573,54 +2581,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         refreshDownloadToast(download)
         persistDownload(download)
         removeActiveDownload(download)
-    }
-
-    private func clearDownloadQuarantineIfNeeded(for destinationURL: URL?) {
-        guard isDownloadQuarantineRemovalEnabled, let destinationURL else {
-            return
-        }
-
-        do {
-            try Self.removeQuarantineAttributeIfPresent(from: destinationURL)
-        } catch {
-            NSLog("Browser download quarantine removal failed for \(destinationURL.path): \(error.localizedDescription)")
-        }
-    }
-
-    private static func removeQuarantineAttributeIfPresent(from url: URL) throws {
-        try removeSingleQuarantineAttributeIfPresent(from: url)
-
-        guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-              let enumerator = FileManager.default.enumerator(
-                at: url,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: []
-              ) else {
-            return
-        }
-
-        for case let childURL as URL in enumerator {
-            try removeSingleQuarantineAttributeIfPresent(from: childURL)
-        }
-    }
-
-    private static func removeSingleQuarantineAttributeIfPresent(from url: URL) throws {
-        try url.withUnsafeFileSystemRepresentation { path in
-            guard let path else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-
-            guard removexattr(path, quarantineAttributeName, 0) == -1 else {
-                return
-            }
-
-            let code = errno
-            guard code != ENOATTR else {
-                return
-            }
-
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
-        }
     }
 
     private func update(_ download: WKDownload, mutate: (inout BrowserDownload) -> Void) {
@@ -3436,7 +3396,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    private func tab(for webView: WKWebView) -> BrowserTab? {
+    func tab(for webView: WKWebView) -> BrowserTab? {
         tabs.first { $0.webView === webView }
     }
 

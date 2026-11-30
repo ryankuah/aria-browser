@@ -33,7 +33,7 @@ final class AriaSDK {
         }
 
         /// Commands that require an explicit pointer click (never keyboard, input change, or lifecycle).
-        static let pointerOnlyCommands: Set<String> = ["openDownload", "respondNotice"]
+        static let pointerOnlyCommands: Set<String> = ["openDownload", "respondNotice", "autofillChoose", "videoControl"]
 
         /// Commands that interact with Finder / OS settings / modal prompts, credentials, or arbitrary page JS,
         /// rejecting automatic lifecycle, input-change, or page-event triggers.
@@ -797,7 +797,6 @@ final class AriaSDK {
                 "searchEngines": .array(BrowserSearchEngine.allCases.map {
                     ["id": AnyJSON($0.rawValue), "label": AnyJSON($0.label)]
                 }),
-                "removeQuarantine": AnyJSON(browser.isDownloadQuarantineRemovalEnabled),
                 "isDefaultBrowser": AnyJSON(isDefaultBrowser),
                 "downloadsFolder": AnyJSON(browser.downloadsDirectoryDisplayPath),
             ]
@@ -815,8 +814,6 @@ final class AriaSDK {
                 if let style = BrowserBezelStyle(rawValue: text) { browser.setBezelStyle(style) }
             case "setSearchEngine":
                 if let engine = BrowserSearchEngine(rawValue: text) { browser.setSearchEngine(engine) }
-            case "setRemoveQuarantine":
-                browser.setDownloadQuarantineRemovalEnabled(arg?.bool ?? !browser.isDownloadQuarantineRemovalEnabled)
             case "makeDefaultBrowser":
                 defaultBrowser.setAsDefaultBrowser()
             default:
@@ -1038,7 +1035,43 @@ enum ListRows {
         case .bookmarks: return bookmarks(browser, limit: limit)
         case .history: return history(browser, limit: limit)
         case .profiles: return Array(profiles().prefix(limit))
+        case .autofill: return Array(autofill(browser).prefix(limit))
+        case .video: return Array(video(browser).prefix(limit))
         }
+    }
+
+    /// The autofill list under the field being typed in: passkeys, saved logins or a strong password, and
+    /// a link to the saved passwords.
+    static func autofill(_ browser: BrowserState) -> [AnyJSON] {
+        guard let overlay = browser.autofillOverlay else { return [] }
+        return overlay.rows.enumerated().map { index, row in
+            let icon = switch row.kind {
+            case "passkey": "person.badge.key.fill"
+            case "manage": "ellipsis.circle"
+            default: "key.fill"
+            }
+            var item: [String: AnyJSON] = [
+                "id": AnyJSON("\(row.kind)-\(index)"), "kind": AnyJSON(row.kind), "icon": AnyJSON(icon),
+                "title": AnyJSON(row.title), "tap": command("autofillChoose", AnyJSON(index)),
+            ]
+            if !row.message.isEmpty { item["message"] = AnyJSON(row.message) }
+            if index == overlay.selected { item["selected"] = true }
+            return .object(item)
+        }
+    }
+
+    /// The control over the video under the pointer, as one row.
+    static func video(_ browser: BrowserState) -> [AnyJSON] {
+        guard let overlay = browser.videoOverlay else { return [] }
+        var item: [String: AnyJSON] = [
+            "id": AnyJSON("video-\(overlay.videoID)"), "kind": "video",
+            "speed": AnyJSON(String(format: "%.2f×", overlay.speed)),
+            "canPictureInPicture": AnyJSON(overlay.canPictureInPicture),
+        ]
+        for action in ["slower", "faster", "toggle", "pip", "back", "forward"] {
+            item[action] = command("videoControl", AnyJSON(action))
+        }
+        return [.object(item)]
     }
 
     /// What can be done with a download right now: open or reveal it once finished, cancel it while it

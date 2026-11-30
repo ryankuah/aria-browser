@@ -21,6 +21,8 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     var onStateDidChange: ((BrowserTab) -> Void)?
     var onNavigationDidFinish: ((BrowserTab) -> Void)?
+    /// The main frame moved to a new document.
+    var onNavigationDidCommit: ((BrowserTab) -> Void)?
     var onURLDidChange: ((BrowserTab, URL) -> Void)?
     var onFaviconDidLoad: ((BrowserTab, NSImage) -> Void)?
     var onFullscreenStateDidChange: ((BrowserTab) -> Void)?
@@ -376,6 +378,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         pageFailure = nil
         refreshFromWebView()
         pendingNavigationURL = nil
+        onNavigationDidCommit?(self)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

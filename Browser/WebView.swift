@@ -346,7 +346,9 @@ final class BrowserWebView: WKWebView {
         consoleMessageHandler: WKScriptMessageHandler? = nil,
         pageEventMessageHandler: WKScriptMessageHandler? = nil,
         mediaMessageHandler: WKScriptMessageHandler? = nil,
-        pageScripts: [ComponentPageScript] = []
+        pageContentMessageHandler: (WKScriptMessageHandlerWithReply & AnyObject)? = nil,
+        pageScripts: [ComponentPageScript] = [],
+        builtInScripts: [WKUserScript] = []
     ) {
         configuration.applicationNameForUserAgent = Self.safariUserAgentSuffix
         configuration.preferences.isElementFullscreenEnabled = true
@@ -365,11 +367,20 @@ final class BrowserWebView: WKWebView {
         if let mediaMessageHandler {
             userContentController.add(mediaMessageHandler, name: "browserMedia")
         }
+        if let pageContentMessageHandler {
+            userContentController.addScriptMessageHandler(
+                pageContentMessageHandler, contentWorld: PageContentScripts.world, name: PageContentScripts.handlerName
+            )
+            userContentController.addScriptMessageHandler(
+                pageContentMessageHandler, contentWorld: .page, name: PageContentScripts.passkeyHandlerName
+            )
+        }
         installConfiguredScripts(
             on: userContentController,
             includeConsoleBridge: consoleMessageHandler != nil,
             includeMediaBridge: mediaMessageHandler != nil,
-            pageScripts: pageScripts
+            pageScripts: pageScripts,
+            builtInScripts: builtInScripts
         )
     }
 
@@ -377,14 +388,16 @@ final class BrowserWebView: WKWebView {
         on userContentController: WKUserContentController,
         includeConsoleBridge: Bool,
         includeMediaBridge: Bool,
-        pageScripts: [ComponentPageScript]
+        pageScripts: [ComponentPageScript],
+        builtInScripts: [WKUserScript]
     ) {
         userContentController.removeAllUserScripts()
         installConfiguredScripts(
             on: userContentController,
             includeConsoleBridge: includeConsoleBridge,
             includeMediaBridge: includeMediaBridge,
-            pageScripts: pageScripts
+            pageScripts: pageScripts,
+            builtInScripts: builtInScripts
         )
     }
 
@@ -543,8 +556,11 @@ final class BrowserWebView: WKWebView {
         on userContentController: WKUserContentController,
         includeConsoleBridge: Bool,
         includeMediaBridge: Bool,
-        pageScripts: [ComponentPageScript]
+        pageScripts: [ComponentPageScript],
+        builtInScripts: [WKUserScript]
     ) {
+        builtInScripts.forEach(userContentController.addUserScript)
+
         if includeConsoleBridge {
             userContentController.addUserScript(WKUserScript(
                 source: consoleBridgeScript,

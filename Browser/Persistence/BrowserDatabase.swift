@@ -438,7 +438,7 @@ final class BrowserDatabase {
             FROM sqlite_master
             WHERE type = 'table'
               AND name NOT LIKE 'sqlite_%'
-              AND name != 'login_credentials'
+              AND name NOT IN ('login_credentials', 'passkeys', 'password_never_save')
             ORDER BY name ASC
             """
         ) { statement in
@@ -482,8 +482,13 @@ final class BrowserDatabase {
         "downloads",
         "media_permissions",
         "login_credentials",
+        "passkeys",
+        "password_never_save",
         "user_scripts",
     ]
+
+    /// Tables holding secrets, which components can't read even through the SDK's database access.
+    static let sdkHiddenTables: Set<String> = ["login_credentials", "passkeys", "password_never_save"]
 
     private func sdkReadConnection() throws -> OpaquePointer {
         if let sdkReadDB {
@@ -515,7 +520,7 @@ final class BrowserDatabase {
             case SQLITE_READ:
                 if let arg1 {
                     let table = String(cString: arg1).lowercased()
-                    if table == "login_credentials" {
+                    if BrowserDatabase.sdkHiddenTables.contains(table) {
                         return SQLITE_DENY
                     }
                 }
@@ -558,7 +563,7 @@ final class BrowserDatabase {
                  SQLITE_CREATE_VTABLE, SQLITE_DROP_VTABLE, SQLITE_REINDEX, SQLITE_ANALYZE:
                 return SQLITE_DENY
             case SQLITE_READ:
-                if targetTable == "login_credentials" {
+                if let targetTable, BrowserDatabase.sdkHiddenTables.contains(targetTable) {
                     return SQLITE_DENY
                 }
                 return SQLITE_OK
@@ -690,16 +695,18 @@ final class BrowserDatabase {
         }
     }
 
-    func saveLoginCredential(_ credential: StoredLoginCredential) throws {
+    /// Keep the original ID when a profile already has a login for this site and username.
+    private func upsertLogin(_ credential: StoredLoginCredential, sealed: Data) throws {
         try withStatement(
             """
             INSERT INTO login_credentials (
                 id, origin, scheme, host, port, username,
                 username_field_name, password_field_name,
-                created_at, updated_at, last_used_at
+                created_at, updated_at, last_used_at, password_secret
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(origin, username) DO UPDATE SET
+                password_secret = excluded.password_secret,
                 scheme = excluded.scheme,
                 host = excluded.host,
                 port = excluded.port,
@@ -720,7 +727,23 @@ final class BrowserDatabase {
             try statement.bind(credential.createdAt.timeIntervalSince1970, at: 9)
             try statement.bind(credential.updatedAt.timeIntervalSince1970, at: 10)
             try statement.bind(credential.lastUsedAt?.timeIntervalSince1970, at: 11)
+            try statement.bind(sealed, at: 12)
             try statement.stepDone()
+            guard sqlite3_changes(db) == 1 else { throw BrowserDatabaseError.sqliteFailure("The login was not saved.") }
+        }
+    }
+
+    func saveLoginCredential(_ credential: StoredLoginCredential, sealed: Data, replacing staleIDs: Set<UUID> = []) throws {
+        try transaction {
+            for id in staleIDs { try deleteLoginCredential(id: id) }
+            try upsertLogin(credential, sealed: sealed)
+        }
+    }
+
+    func migrateLegacyLogin(_ credential: StoredLoginCredential, sealed: Data, sourceKey: String) throws {
+        try transaction {
+            try upsertLogin(credential, sealed: sealed)
+            try deleteAddonKV(namespace: "passwords", key: sourceKey)
         }
     }
 
@@ -741,6 +764,139 @@ final class BrowserDatabase {
     func deleteLoginCredential(id: UUID) throws {
         try withStatement("DELETE FROM login_credentials WHERE id = ?") { statement in
             try statement.bind(id.uuidString, at: 1)
+            try statement.stepDone()
+        }
+    }
+
+    // MARK: Sealed secrets
+
+    func savePasswordSecret(_ sealed: Data, credentialID: UUID) throws {
+        try withStatement("UPDATE login_credentials SET password_secret = ? WHERE id = ?") { statement in
+            try statement.bind(sealed, at: 1)
+            try statement.bind(credentialID.uuidString, at: 2)
+            try statement.stepDone()
+            guard sqlite3_changes(db) == 1 else { throw BrowserDatabaseError.sqliteFailure("The login no longer exists.") }
+        }
+    }
+
+    func passwordSecret(credentialID: UUID) throws -> Data? {
+        try withStatement("SELECT password_secret FROM login_credentials WHERE id = ?") { statement in
+            try statement.bind(credentialID.uuidString, at: 1)
+            guard try statement.step() == SQLite.row else { return nil }
+            return statement.data(at: 0)
+        }
+    }
+
+    /// Logins saved before passwords moved into the database, whose password is still in the Keychain.
+    func credentialIDsWithoutSecret() throws -> Set<UUID> {
+        try withStatement("SELECT id FROM login_credentials WHERE password_secret IS NULL") { statement in
+            var ids: Set<UUID> = []
+            while try statement.step() == SQLite.row {
+                if let id = statement.text(at: 0).flatMap(UUID.init(uuidString:)) { ids.insert(id) }
+            }
+            return ids
+        }
+    }
+
+    func loadNeverSaveOrigins() throws -> [String] {
+        try withStatement("SELECT origin FROM password_never_save ORDER BY origin ASC") { statement in
+            var origins: [String] = []
+            while try statement.step() == SQLite.row {
+                if let origin = statement.text(at: 0) { origins.append(origin) }
+            }
+            return origins
+        }
+    }
+
+    func setNeverSave(origin: String, _ isNeverSaved: Bool) throws {
+        let sql = isNeverSaved
+            ? "INSERT OR IGNORE INTO password_never_save (origin, created_at) VALUES (?, ?)"
+            : "DELETE FROM password_never_save WHERE origin = ?"
+        try withStatement(sql) { statement in
+            try statement.bind(origin, at: 1)
+            if isNeverSaved { try statement.bind(Date().timeIntervalSince1970, at: 2) }
+            try statement.stepDone()
+        }
+    }
+
+    // MARK: Passkeys
+
+    func loadPasskeys() throws -> [StoredPasskey] {
+        try withStatement(
+            """
+            SELECT id, rp_id, user_handle, user_name, display_name, sign_count, created_at, last_used_at
+            FROM passkeys
+            ORDER BY LOWER(rp_id) ASC, LOWER(user_name) ASC
+            """
+        ) { statement in
+            var passkeys: [StoredPasskey] = []
+            while try statement.step() == SQLite.row {
+                guard let id = statement.text(at: 0), let rpID = statement.text(at: 1) else { continue }
+                passkeys.append(StoredPasskey(
+                    id: id,
+                    rpID: rpID,
+                    userHandle: statement.data(at: 2) ?? Data(),
+                    userName: statement.text(at: 3) ?? "",
+                    displayName: statement.text(at: 4) ?? "",
+                    signCount: UInt32(clamping: statement.int64(at: 5)),
+                    createdAt: Date(timeIntervalSince1970: statement.double(at: 6)),
+                    lastUsedAt: statement.optionalDouble(at: 7).map(Date.init(timeIntervalSince1970:))
+                ))
+            }
+            return passkeys
+        }
+    }
+
+    /// Saves a passkey, replacing any this site made before for the same account, as WebAuthn asks.
+    func savePasskey(_ passkey: StoredPasskey, sealedPrivateKey: Data) throws {
+        try transaction {
+            try withStatement("DELETE FROM passkeys WHERE rp_id = ? AND user_handle = ?") { statement in
+                try statement.bind(passkey.rpID, at: 1)
+                try statement.bind(passkey.userHandle, at: 2)
+                try statement.stepDone()
+            }
+            try withStatement(
+                """
+                INSERT OR REPLACE INTO passkeys (
+                    id, rp_id, user_handle, user_name, display_name, private_key, sign_count, created_at, last_used_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+            ) { statement in
+                try statement.bind(passkey.id, at: 1)
+                try statement.bind(passkey.rpID, at: 2)
+                try statement.bind(passkey.userHandle, at: 3)
+                try statement.bind(passkey.userName, at: 4)
+                try statement.bind(passkey.displayName, at: 5)
+                try statement.bind(sealedPrivateKey, at: 6)
+                try statement.bind(Int64(passkey.signCount), at: 7)
+                try statement.bind(passkey.createdAt.timeIntervalSince1970, at: 8)
+                try statement.bind(passkey.lastUsedAt?.timeIntervalSince1970, at: 9)
+                try statement.stepDone()
+            }
+        }
+    }
+
+    func passkeyPrivateKey(id: String) throws -> Data? {
+        try withStatement("SELECT private_key FROM passkeys WHERE id = ?") { statement in
+            try statement.bind(id, at: 1)
+            guard try statement.step() == SQLite.row else { return nil }
+            return statement.data(at: 0)
+        }
+    }
+
+    func markPasskeyUsed(id: String, signCount: UInt32, at date: Date = Date()) throws {
+        try withStatement("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?") { statement in
+            try statement.bind(Int64(signCount), at: 1)
+            try statement.bind(date.timeIntervalSince1970, at: 2)
+            try statement.bind(id, at: 3)
+            try statement.stepDone()
+        }
+    }
+
+    func deletePasskey(id: String) throws {
+        try withStatement("DELETE FROM passkeys WHERE id = ?") { statement in
+            try statement.bind(id, at: 1)
             try statement.stepDone()
         }
     }
@@ -1208,6 +1364,40 @@ final class BrowserDatabase {
                 )
                 try execute("CREATE INDEX IF NOT EXISTS addon_kv_namespace_idx ON addon_kv(namespace)")
                 try execute("PRAGMA user_version = 12")
+            }
+        }
+
+        if version < 13 {
+            try transaction {
+                // Passwords move out of the macOS Keychain into this database, sealed with the profile's key.
+                if !(try columns(in: "login_credentials")).contains("password_secret") {
+                    try execute("ALTER TABLE login_credentials ADD COLUMN password_secret BLOB")
+                }
+                try execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS passkeys (
+                        id TEXT PRIMARY KEY,
+                        rp_id TEXT NOT NULL,
+                        user_handle BLOB NOT NULL,
+                        user_name TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        private_key BLOB NOT NULL,
+                        sign_count INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        last_used_at REAL
+                    )
+                    """
+                )
+                try execute("CREATE INDEX IF NOT EXISTS passkeys_rp_idx ON passkeys(rp_id)")
+                try execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS password_never_save (
+                        origin TEXT PRIMARY KEY,
+                        created_at REAL NOT NULL
+                    )
+                    """
+                )
+                try execute("PRAGMA user_version = 13")
             }
         }
     }

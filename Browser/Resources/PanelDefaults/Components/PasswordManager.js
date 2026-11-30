@@ -1,9 +1,9 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Password manager backed by macOS Keychain via Aria's `sdk.passwords` capability.
-// - Secrets stay in the profile's Keychain; only non-secret login metadata is exposed in `state.passwords`.
-// - Detects login submissions via `pageScripts` + `onPageEvent` (with WKFrameInfo-verified origin) and prompts to save.
+// Quick password panel using Aria's `sdk.passwords` capability.
+// - Passwords stay encrypted in the profile's database; only login metadata is exposed in `state.passwords`.
+// - Aria itself fills sign-in fields and offers to save logins (Settings › Page Content).
 // - Press ⌘⇧P to fill (exact origin match only), copy, add, or delete saved logins.
 
 /** @param {string} rawInput */
@@ -93,7 +93,7 @@ export default defineComponent({
   group: "Passwords",
   title: "Password manager",
   icon: "key.fill",
-  summary: "Saves and fills website logins securely using macOS Keychain and exact-origin matching.",
+  summary: "A quick panel to fill, copy, add or delete saved logins. Aria fills sign-in fields and offers to save logins on its own.",
   opensAs: "overlay",
   alwaysOpen: false,
   uses: ["passwords"],
@@ -114,146 +114,6 @@ export default defineComponent({
     newPassword: "",
   },
   onOpen: sdk.passwords.refresh(),
-  pageScripts: [
-    {
-      id: "capture-login-submit",
-      matches: ["http://*/*", "https://*/*"],
-      runAt: "document-end",
-      frames: "main",
-      code: (aria) => {
-        const win = /** @type {any} */ (globalThis);
-        const doc = win.document;
-        if (!doc || !win.location) return;
-
-        /** @param {any} el */
-        const isVisible = (el) => {
-          if (!el || el.disabled) return false;
-          const style = win.getComputedStyle(el);
-          if (style.display === "none" || style.visibility === "hidden") return false;
-          const rect = el.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
-        };
-
-        let lastSentSignature = "";
-        let lastSentAt = 0;
-
-        /** @param {any} scope */
-        const captureFromScope = (scope) => {
-          const root = scope || doc;
-          const pwInputs = Array.from(root.querySelectorAll('input[type="password"]')).filter(
-            (/** @type {any} */ el) => el && typeof el.value === "string" && el.value.length > 0
-          );
-          const pwInput = /** @type {any} */ (pwInputs.find(isVisible) || pwInputs[0]);
-          if (!pwInput) return;
-
-          const password = pwInput.value;
-          const allInputs = Array.from(root.querySelectorAll("input"));
-          const pwIndex = allInputs.indexOf(pwInput);
-          const isUserInput = (/** @type {any} */ el) => {
-            if (!el || el === pwInput) return false;
-            const type = String(el.type || "text").toLowerCase();
-            if (!["text", "email", "tel", ""].includes(type)) return false;
-            if (!el.value || !String(el.value).trim()) return false;
-            return isVisible(el);
-          };
-
-          let userInput = null;
-          for (let i = pwIndex - 1; i >= 0; i--) {
-            if (isUserInput(allInputs[i])) {
-              userInput = allInputs[i];
-              break;
-            }
-          }
-          if (!userInput) {
-            userInput = allInputs.find(isUserInput) || null;
-          }
-
-          const username = userInput ? String(userInput.value).trim() : "";
-          const usernameFieldName = userInput ? String(userInput.name || userInput.id || "").trim() : "";
-          const passwordFieldName = String(pwInput.name || pwInput.id || "").trim();
-          if (!password) return;
-
-          const signature = username + "\n" + password;
-          const now = Date.now();
-          if (signature === lastSentSignature && now - lastSentAt < 5000) return;
-          lastSentSignature = signature;
-          lastSentAt = now;
-
-          aria.emit("loginSubmitted", {
-            username,
-            password,
-            usernameFieldName,
-            passwordFieldName,
-          });
-        };
-
-        doc.addEventListener("submit", (/** @type {any} */ ev) => {
-          captureFromScope(ev.target);
-        }, true);
-
-        doc.addEventListener("keydown", (/** @type {any} */ ev) => {
-          if (ev.key === "Enter" && ev.target && ev.target.tagName === "INPUT" && ev.target.type === "password") {
-            captureFromScope(ev.target.form || doc);
-          }
-        }, true);
-
-        doc.addEventListener("click", (/** @type {any} */ ev) => {
-          const btn = ev.target && ev.target.closest ? ev.target.closest('button, input[type="submit"]') : null;
-          if (!btn) return;
-          captureFromScope(btn.form || doc);
-        }, true);
-      },
-    },
-  ],
-  onPageEvent: {
-    loginSubmitted: (aria, state, _local, event) => {
-      // Only trust the WKFrameInfo-verified origin from top-level main frames.
-      if (!event?.isMainFrame) return;
-      const origin = String(event.origin || "").trim();
-      if (!/^https?:\/\//i.test(origin)) return;
-
-      const data = /** @type {{ username?: string; password?: string; usernameFieldName?: string; passwordFieldName?: string } | null} */ (event.data);
-      const password = String(data?.password ?? "");
-      if (!password) return;
-
-      const username = String(data?.username ?? "").trim();
-      const usernameFieldName = String(data?.usernameFieldName ?? "").trim() || undefined;
-      const passwordFieldName = String(data?.passwordFieldName ?? "").trim() || undefined;
-      const displayHost = origin.replace(/^https?:\/\//i, "");
-
-      const items = state.passwords?.items ?? [];
-      const existing = items.find(
-        (item) => item.origin === origin && item.username.toLowerCase() === username.toLowerCase()
-      );
-      const isUpdate = Boolean(existing);
-      const noticeKey = origin + "\n" + username.toLowerCase();
-
-      aria.notices.show({
-        id: "save-login:" + noticeKey,
-        source: "Password Manager",
-        title: (isUpdate ? "Update" : "Save") + " password for " + displayHost + "?",
-        message: username || origin,
-        icon: "key.fill",
-        status: "info",
-        duration: 0,
-        actions: [
-          { id: "dismiss", label: "Not Now" },
-          {
-            id: "save",
-            label: isUpdate ? "Update" : "Save",
-            primary: true,
-            action: sdk.passwords.save({
-              origin,
-              username,
-              password,
-              usernameFieldName,
-              passwordFieldName,
-            }),
-          },
-        ],
-      });
-    },
-  },
   render: (_props, state, local) => {
     const pwState = state.passwords;
     const all = pwState?.items ?? [];

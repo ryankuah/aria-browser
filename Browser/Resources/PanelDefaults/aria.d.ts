@@ -143,7 +143,6 @@ interface SettingsState {
   readonly bezelStyles: readonly Option[];
   readonly searchEngine: string;
   readonly searchEngines: readonly Option[];
-  readonly removeQuarantine: boolean;
   readonly isDefaultBrowser: boolean;
   readonly downloadsFolder: string;
 }
@@ -282,7 +281,7 @@ interface PasswordsState {
   readonly currentOrigin: string | null;
   /** IDs of saved logins whose origin matches `currentOrigin` exactly. */
   readonly matchingIds: readonly string[];
-  /** Metadata for all saved logins in the active profile (secrets stay in macOS Keychain). */
+  /** Metadata for all saved logins in the active profile (passwords stay encrypted in the profile's database). */
   readonly items: readonly PasswordItem[];
   readonly lastError: string | null;
 }
@@ -328,7 +327,7 @@ interface BrowserState {
   readonly profiles: ProfilesState;
   /** Browser SQLite database tables, query results, addon KV store, and raw settings. Needs uses: ["db"]. */
   readonly db: DatabaseState;
-  /** Saved login metadata backed by macOS Keychain. Needs uses: ["passwords"]. */
+  /** Saved login metadata; passwords stay encrypted in the profile's database. Needs uses: ["passwords"]. */
   readonly passwords: PasswordsState;
   /** The latest 500 messages. Needs uses: ["console"]. */
   readonly console: readonly ConsoleMessage[];
@@ -367,7 +366,7 @@ type Local = { readonly [key: string]: JSONData };
  * Notices: showNotice (options), dismissNotice (id), respondNotice ({ id, actionId }; direct click only),
  *   setNoticeField ({ id, field, value }: what's typed into a dialog's field), clearNotices.
  * History: refreshHistory (reloads history visits and journeys from disk).
- * Settings: setBezelStyle (id), setSearchEngine (id), setRemoveQuarantine (true or false), makeDefaultBrowser.
+ * Settings: setBezelStyle (id), setSearchEngine (id), makeDefaultBrowser.
  * Console: clearConsole, copyConsole.
  * Windows: settings (optional SettingsSection),
  *   customize (opens Settings -> Layout), openKeybinds, setAccent (hex | null | { color, tabId }).
@@ -390,7 +389,7 @@ type Command =
   | "openBookmark" | "editBookmark" | "copyBookmark" | "removeBookmark"
   | "openDownload" | "revealDownload" | "cancelDownload" | "retryDownload" | "copyDownloadPath" | "copyDownloadSource"
   | "openDownloadsFolder" | "showNotice" | "dismissNotice" | "respondNotice" | "setNoticeField" | "clearNotices" | "refreshHistory"
-  | "setBezelStyle" | "setSearchEngine" | "setRemoveQuarantine" | "makeDefaultBrowser"
+  | "setBezelStyle" | "setSearchEngine" | "makeDefaultBrowser"
   | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "setAccent" | "console" | "editAddress"
   | "typeAddress" | "selectAddressSuggestion" | "addressKey" | "openSuggestion" | "submitAddress" | "blurAddress"
   | "endAddress" | "downloads" | "quickSettings";
@@ -533,7 +532,7 @@ interface SavePasswordPayload {
 interface PasswordsAPI<R> {
   /** Reloads saved login metadata for the active profile. Requires uses: ["passwords"]. */
   refresh(): R;
-  /** Saves or updates a login in macOS Keychain for the exact origin. Requires uses: ["passwords"]. */
+  /** Saves or updates a login for the exact origin. Requires uses: ["passwords"]. */
   save(payload: SavePasswordPayload): R;
   /** Fills a saved login into the active page if its origin matches exactly. Interactive actions only. */
   fill(id: string): R;
@@ -541,7 +540,7 @@ interface PasswordsAPI<R> {
   copyPassword(id: string): R;
   /** Copies a saved username to the clipboard. Interactive actions only. */
   copyUsername(id: string): R;
-  /** Deletes a saved login from Keychain and metadata storage. Interactive actions only. */
+  /** Deletes a saved login. Interactive actions only. */
   remove(id: string): R;
 }
 
@@ -552,7 +551,6 @@ interface SettingsAPI<R> {
   toggleQuick(): R;
   setBezelStyle(id: string): R;
   setSearchEngine(id: string): R;
-  setRemoveQuarantine(enabled?: boolean): R;
   makeDefaultBrowser(): R;
 }
 

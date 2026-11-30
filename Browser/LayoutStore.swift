@@ -90,9 +90,16 @@ final class LayoutStore: ObservableObject {
     @Published private(set) var directory: URL
     @Published private(set) var isWatchingComponents = false
 
+    /// What shows over web pages: the autofill list and the video control. See `PageContentLayout`.
+    @Published private(set) var pageContent = PageContentLayout.defaultDocument {
+        didSet { renderedPageContent = PageContentLayout.forRendering(pageContent) }
+    }
+    private(set) var renderedPageContent = PageContentLayout.forRendering(PageContentLayout.defaultDocument)
+
     let bundledFiles: [String]
     private let defaults: URL?
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
+    var pageContentURL: URL { directory.appendingPathComponent(PageContentLayout.fileName) }
     var componentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
     private var fileSources: [String: String] = [:]
     private var unreadableFiles: [String] = []
@@ -187,8 +194,25 @@ final class LayoutStore: ObservableObject {
             fileError = error.localizedDescription
             hasConfigReadError = true
         }
+        pageContent = Self.readPageContent(at: pageContentURL)
         reloadComponents()
         startWatchingComponents()
+    }
+
+    /// The saved page content layout, or the default one when there's none, or it's from another version.
+    private static func readPageContent(at url: URL) -> LayoutDocument {
+        guard let data = try? Data(contentsOf: url),
+              let document = try? JSONDecoder().decode(LayoutDocument.self, from: data),
+              (try? document.validate(pageContent: true)) != nil else { return PageContentLayout.defaultDocument }
+        return document
+    }
+
+    func savePageContent(_ edited: LayoutDocument) throws {
+        try edited.validate(pageContent: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(edited).write(to: pageContentURL, options: .atomic)
+        pageContent = edited
     }
 
     /// The bundled Arc or Chrome layout.
@@ -357,6 +381,7 @@ final class LayoutStore: ObservableObject {
     /// What a name opens: a component, something built in, or a panel ("panel:<id>") placed in the layout.
     func definition(for name: String) -> ComponentDefinition? {
         Self.definition(for: name, in: document, components: userComponents)
+            ?? Self.definition(for: name, in: renderedPageContent, components: userComponents)
     }
 
     /// Looks a name up in `document`, so the editor can find the panels in its draft.
@@ -760,7 +785,6 @@ final class ScriptSandbox {
         toggleQuick: () => emit("command", "quickSettings"),
         setBezelStyle: id => emit("command", "setBezelStyle", String(id)),
         setSearchEngine: id => emit("command", "setSearchEngine", String(id)),
-        setRemoveQuarantine: enabled => emit("command", "setRemoveQuarantine", enabled == null ? undefined : Boolean(enabled)),
         makeDefaultBrowser: () => emit("command", "makeDefaultBrowser"),
       }),
       console: Object.freeze({

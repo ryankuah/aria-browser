@@ -11,8 +11,8 @@ final class LayoutEditorDraftStore: ObservableObject {
 
     @Published private var entries: [String: Entry] = [:]
 
-    func entry(for profileID: String, store: LayoutStore) -> Entry {
-        entries[profileID] ?? Entry(draft: store.document, original: store.document)
+    func entry(for key: String, document: LayoutDocument) -> Entry {
+        entries[key] ?? Entry(draft: document, original: document)
     }
 
     func update(for profileID: String, draft: LayoutDocument, original: LayoutDocument, undoStack: [LayoutDocument]) {
@@ -36,7 +36,13 @@ final class LayoutEditorDraftStore: ObservableObject {
 /// components and panels in the window, and components inside panels. Double-clicking
 /// a panel zooms in on it, so things can be placed inside it.
 struct LayoutEditor: View {
+    /// What's being laid out: the window, or what Aria draws over pages (the autofill list and the video control).
+    enum Scope {
+        case window, pageContent
+    }
+
     @ObservedObject var store: LayoutStore
+    var scope: Scope = .window
     let windowSize: CGSize
     /// The part of the window the layout can use.
     let contentBounds: CGRect
@@ -44,6 +50,11 @@ struct LayoutEditor: View {
     let initialSnapshot: NSImage?
     let profile: BrowserProfile
     private var profileID: String { profile.id }
+    /// Where the draft is kept while Settings switches sections.
+    private var draftKey: String { scope == .pageContent ? Self.pageContentDraftKey(profileID) : profileID }
+    static func pageContentDraftKey(_ profileID: String) -> String { profileID + "|" + PageContentLayout.fileName }
+    /// The saved document being edited.
+    private var storedDocument: LayoutDocument { scope == .pageContent ? store.pageContent : store.document }
     let draftStore: LayoutEditorDraftStore
     /// The browser state component files render with.
     let state: RuntimeState
@@ -60,6 +71,7 @@ struct LayoutEditor: View {
     @State private var lastPaste: (id: String, changeCount: Int)?
     @State private var original: LayoutDocument
     @State private var showsStyles = false
+    @State private var showsCompactLayers = true
     @State private var libraryTab = ComponentGroup.generic
     /// The editor's download items show a finished download, with its buttons, instead of one in progress.
     @State private var showsFinishedDownload = false
@@ -93,9 +105,10 @@ struct LayoutEditor: View {
 
     init(store: LayoutStore, windowSize: CGSize, contentBounds: CGRect, tab: BrowserTab?, initialSnapshot: NSImage?,
          profile: BrowserProfile, draftStore: LayoutEditorDraftStore, state: RuntimeState, bookmarks: [BrowserBookmark],
-         environment: LayoutEnvironment, windowBackground: AnyView,
+         environment: LayoutEnvironment, windowBackground: AnyView, scope: Scope = .window,
          onBackToSettings: (() -> Void)?) {
         self.store = store
+        self.scope = scope
         self.windowSize = windowSize
         self.contentBounds = contentBounds
         self.tab = tab
@@ -107,7 +120,8 @@ struct LayoutEditor: View {
         self.environment = environment
         self.windowBackground = windowBackground
         self.onBackToSettings = onBackToSettings
-        let initial = draftStore.entry(for: profile.id, store: store)
+        let key = scope == .pageContent ? Self.pageContentDraftKey(profile.id) : profile.id
+        let initial = draftStore.entry(for: key, document: scope == .pageContent ? store.pageContent : store.document)
         _draft = State(initialValue: initial.draft)
         _original = State(initialValue: initial.original)
         _historyBase = State(initialValue: initial.draft)
@@ -120,7 +134,7 @@ struct LayoutEditor: View {
     private var editorContent: some View {
         VStack(spacing: 0) {
             topBar
-            if store.hasConfigReadError {
+            if scope == .window && store.hasConfigReadError {
                 Divider()
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -149,22 +163,32 @@ struct LayoutEditor: View {
                 canvasArea
                 Divider()
                 VStack(spacing: 0) {
-                    if selection != nil || component != nil {
+                    if scope == .pageContent {
+                        Picker("Editor sidebar", selection: $showsCompactLayers) {
+                            Text("Layers").tag(true)
+                            Text("Inspector").tag(false)
+                        }
+                        .labelsHidden().pickerStyle(.segmented).padding(8)
+                        Divider()
+                    }
+                    if scope == .pageContent && showsCompactLayers {
+                        layersColumn
+                    } else if selection != nil || component != nil {
                         inspector
                     } else {
-                        Text("Select something in the window or in Layers to change it.")
+                        Text(scope == .pageContent ? "Select a layer to inspect it." : "Select something in the window or in Layers to change it.")
                             .font(.callout).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(16)
                         Spacer(minLength: 0)
                     }
-                    if let message = saveError ?? store.fileError ?? runtime.errors["engine"] {
+                    if let message = saveError ?? (scope == .window ? store.fileError : nil) ?? runtime.errors["engine"] {
                         Divider()
                         Label(message, systemImage: "exclamationmark.triangle")
                             .font(.caption).foregroundStyle(.orange).padding(8)
                     }
                 }
-                .frame(width: 280)
+                .frame(width: scope == .pageContent ? 220 : 280)
             }
         }
     }
@@ -225,17 +249,17 @@ struct LayoutEditor: View {
             if let selection, draft.node(selection) == nil { select(nil) }
         }
         .onChange(of: store.directory) { _, _ in
-            load(draftStore.entry(for: profileID, store: store))
+            load(draftStore.entry(for: draftKey, document: storedDocument))
             resetLayerState()
             focus = nil
             select(nil)
             saveError = nil
             saveConfirmation = nil
         }
-        .onChange(of: store.document) { _, updated in
+        .onChange(of: storedDocument) { _, updated in
             if !hasUnsavedChanges && draft != updated {
                 load(.init(draft: updated, original: updated))
-                draftStore.clear(for: profileID)
+                draftStore.clear(for: draftKey)
             }
         }
     }
@@ -298,13 +322,15 @@ struct LayoutEditor: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Layout Editor").font(.headline)
-                Text("Place the WebView, panels and components anywhere in the window.")
+                Text(scope == .pageContent ? "Autofill and Video Control" : "Layout Editor").font(.headline)
+                Text(scope == .pageContent
+                     ? "Double-click the autofill list or the video control to change what's in it."
+                     : "Place the WebView, panels and components anywhere in the window.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if draft.webView == nil {
+            if scope == .window && draft.webView == nil {
                 Label("Add a WebView to save", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
             } else if let saveConfirmation {
@@ -312,12 +338,21 @@ struct LayoutEditor: View {
                     .font(.caption)
                     .foregroundStyle(.green)
             }
-            Button("Layout Style…") { showsStyles = true }
+            if scope == .window { Button("Layout Style…") { showsStyles = true } }
             Menu {
-                Button("Start From Empty") {
-                    draft.root = []
-                    focus = nil
-                    select(nil)
+                if scope == .pageContent {
+                    Button("Restore Default Layout") {
+                        draft = PageContentLayout.defaultDocument
+                        resetLayerState()
+                        focus = nil
+                        select(nil)
+                    }
+                } else {
+                    Button("Start From Empty") {
+                        draft.root = []
+                        focus = nil
+                        select(nil)
+                    }
                 }
                 Divider()
                 Button("Open Components Folder") { NSWorkspace.shared.open(store.componentsURL) }
@@ -352,9 +387,9 @@ struct LayoutEditor: View {
             .accessibilityLabel("Layout options")
             .fixedSize()
             Button("Revert") {
-                draft = store.document
-                original = store.document
-                draftStore.clear(for: profileID)
+                draft = storedDocument
+                original = storedDocument
+                draftStore.clear(for: draftKey)
                 focus = nil
                 select(nil)
                 saveError = nil
@@ -364,7 +399,8 @@ struct LayoutEditor: View {
             Button("Save") { save() }
                 .keyboardShortcut("s")
                 .buttonStyle(.borderedProminent)
-                .disabled(draft.webView == nil || (!hasUnsavedChanges && !store.hasConfigReadError))
+                .disabled(scope == .pageContent ? !hasUnsavedChanges
+                          : draft.webView == nil || (!hasUnsavedChanges && !store.hasConfigReadError))
             // Esc clears the selection first, then zooms out of a panel.
             Button("") {
                 if let selection, selection != focus { select(nil) }
@@ -409,9 +445,20 @@ struct LayoutEditor: View {
                     + componentItems(hoverAreas: false)
             }
             if focused.isSection { return componentItems(hoverAreas: false) }
+            // A page content panel holds its list, and components.
+            if scope == .pageContent {
+                let source: ListSource? = focused.id == PageContentLayout.autofillPanelID ? .autofill
+                    : focused.id == PageContentLayout.videoPanelID ? .video : nil
+                let hasList = focused.flattened.contains { $0.isList }
+                let presets = hasList ? [] : ComponentCatalog.listPresets.filter { $0.source == source }
+                return presets.map { PlaceItem(type: LayoutDocument.listType, role: .view, preset: $0) }
+                    + componentItems(hoverAreas: false).filter { $0.role == .view }
+            }
         }
+        if scope == .pageContent { return [] }
         var items = [PlaceItem(type: LayoutDocument.panelType, role: .view)]
-            + ComponentCatalog.listPresets.map { PlaceItem(type: LayoutDocument.listType, role: .view, preset: $0) }
+            + ComponentCatalog.listPresets.filter { $0.source?.isPageContent != true }
+                .map { PlaceItem(type: LayoutDocument.listType, role: .view, preset: $0) }
         if focus == nil && draft.webView == nil { items.append(.init(type: LayoutDocument.webViewType, role: .view)) }
         if draft.trafficLights == nil { items.append(.init(type: LayoutDocument.trafficLightsType, role: .view)) }
         return items + componentItems(hoverAreas: focus == nil)
@@ -484,7 +531,7 @@ struct LayoutEditor: View {
         let hidden = hiddenViews
         return ScrollView {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Layers").font(.headline).padding(.bottom, 6)
+                if scope == .window { Text("Layers").font(.headline).padding(.bottom, 6) }
                 if draft.root.isEmpty {
                     Text("Nothing placed yet.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -532,7 +579,7 @@ struct LayoutEditor: View {
                             if let rect = frame(of: node.id) { draft.update(node.id) { $0.layout.place(rect, in: contentBounds) } }
                         }
                     }
-                    if !node.isItem {
+                    if !node.isItem && (scope == .window || isNested) {
                         Divider()
                         Button("Delete", role: .destructive) { delete(node.id) }
                     }
@@ -721,7 +768,7 @@ struct LayoutEditor: View {
 
     private var canvasArea: some View {
         VStack(spacing: 12) {
-            componentStrip
+            if scope == .window || focus != nil { componentStrip }
             windowCanvas
         }
         .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 12)
@@ -738,8 +785,12 @@ struct LayoutEditor: View {
         .contentShape(Rectangle())
         .editorRegion(.stage)
         HStack(spacing: 8) {
-            breadcrumb
-            Text(canvasHint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if scope == .pageContent && focus != nil {
+                ScrollView(.horizontal) { breadcrumb }.scrollIndicators(.hidden)
+            } else if scope == .window {
+                breadcrumb
+                Text(canvasHint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
             Spacer(minLength: 0)
         }
     }
@@ -748,7 +799,7 @@ struct LayoutEditor: View {
     @ViewBuilder private var breadcrumb: some View {
         if let focus {
             HStack(spacing: 4) {
-                Button("Window") { zoom(to: nil); select(draft.host(of: focus)?.id) }
+                Button(scope == .pageContent ? "Page" : "Window") { zoom(to: nil); select(draft.host(of: focus)?.id) }
                     .buttonStyle(.link)
                 ForEach(draft.ancestors(of: focus) + [draft.node(focus)].compactMap { $0 }) { panel in
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
@@ -1021,7 +1072,18 @@ struct LayoutEditor: View {
                         Label(inspectorTitle(node), systemImage: icon(of: node))
                             .font(.headline)
                     }
-                    if node.isPanel { panelControls(node) }
+                    if node.isPanel && scope == .window { panelControls(node) }
+                    if scope == .pageContent && node.holdsChildren {
+                        Button(node.isList ? "Edit Items" : node.isItem ? "Edit Parts" : "Edit Contents") {
+                            zoom(to: node.id)
+                            select(nil)
+                        }
+                        .controlSize(.small)
+                    }
+                    if scope == .pageContent && !node.isItem && !PageContentLayout.panelIDs.contains(node.id) {
+                        Button("Delete", role: .destructive) { delete(node.id) }
+                            .controlSize(.small)
+                    }
                     if isPreviewingZoom { zoomPreviewPicker }
                     if node.triggerOwnerID != nil { triggerInspector(node) }
                     if node.isList { listInspector(node) }
@@ -1479,7 +1541,7 @@ struct LayoutEditor: View {
 
     /// Whether a node can go into a panel or back out to the window.
     private func canMove(_ node: LayoutNode) -> Bool {
-        node.role != .hover && !(node.isPanel && !node.settings.alwaysShowing) && node.type != LayoutDocument.webViewType
+        scope == .window && node.role != .hover && !(node.isPanel && !node.settings.alwaysShowing) && node.type != LayoutDocument.webViewType
             && !node.isStacked && !node.isItemPart
             && (draft.parent(of: node.id) != nil || !panels(accepting: node).isEmpty)
     }
@@ -1987,7 +2049,7 @@ struct LayoutEditor: View {
         guard draft != historyBase else { return }
         undoStack.append(historyBase)
         historyBase = draft
-        draftStore.update(for: profileID, draft: draft, original: original, undoStack: undoStack)
+        draftStore.update(for: draftKey, draft: draft, original: original, undoStack: undoStack)
     }
 
     private func handleShortcut(_ key: String) -> Bool {
@@ -2007,6 +2069,10 @@ struct LayoutEditor: View {
             let needsWindow = layer.type == LayoutDocument.webViewType || layer.role == .hover
                 || (layer.isPanel && !layer.settings.alwaysShowing)
             let parent = needsWindow ? nil : focus
+            if scope == .pageContent && (parent == nil || layer.isPanel) {
+                NSSound.beep()
+                return true
+            }
             let bounds = area(of: parent)
             var placement = layer.layout
             if layer.type != LayoutDocument.webViewType {
@@ -2016,7 +2082,8 @@ struct LayoutEditor: View {
                 let rect = previous ?? placement.rect(in: bounds, natural: item.size)
                 placement.place(centred(rect.size, at: CGPoint(x: rect.midX + 12, y: rect.midY + 12), in: bounds), in: bounds)
             }
-            guard let id = item.paste(into: &draft, parent: parent, placement: placement, profileID: profileID) else {
+            guard let id = item.paste(into: &draft, parent: parent, placement: placement,
+                                      profileID: profileID, pageContent: scope == .pageContent) else {
                 NSSound.beep()
                 return true
             }
@@ -2029,7 +2096,7 @@ struct LayoutEditor: View {
             guard let previous = undoStack.popLast() else { return false }
             historyBase = previous
             draft = previous
-            draftStore.update(for: profileID, draft: draft, original: original, undoStack: undoStack)
+            draftStore.update(for: draftKey, draft: draft, original: original, undoStack: undoStack)
             saveConfirmation = nil
             return true
         default:
@@ -2038,6 +2105,7 @@ struct LayoutEditor: View {
     }
 
     private func select(_ id: String?, component: String? = nil, panelGroup: Bool = false) {
+        if scope == .pageContent { showsCompactLayers = id == nil && component == nil }
         if let id { showInExample(id) }
         selection = id
         // Unfold the rows around it in Layers, so the selection shows there.
@@ -2095,6 +2163,8 @@ struct LayoutEditor: View {
         guard let node = draft.node(id) else { return }
         // A list has one item for each kind it shows; they can be changed, but not taken out.
         guard node.triggerOwnerID == nil, !node.isItem else { return }
+        // What Aria draws over pages is always these panels.
+        if scope == .pageContent && draft.parent(of: id) == nil { return }
         let owners = Set(node.flattened.filter(\.isPanel).map(\.id))
         // Keep buttons owned by other panels reachable if their physical host is removed.
         for trigger in node.flattened where trigger.triggerOwnerID.map({ !owners.contains($0) }) == true {
@@ -2123,6 +2193,26 @@ struct LayoutEditor: View {
     }
 
     private func save(allowOverwriteAfterBackup: Bool = false) {
+        if scope == .pageContent {
+            guard store.pageContent == original else {
+                saveError = "The layout changed in another window. Revert to load the latest layout."
+                return
+            }
+            do {
+                try store.savePageContent(draft)
+                original = draft
+                draftStore.clear(for: draftKey)
+                saveError = nil
+                saveConfirmation = "Saved"
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2))
+                    if saveConfirmation == "Saved" { saveConfirmation = nil }
+                }
+            } catch {
+                saveError = error.localizedDescription
+            }
+            return
+        }
         if draft.webView == nil {
             saveError = "Add a WebView before saving so pages and Settings remain visible."
             return

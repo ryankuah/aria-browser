@@ -24,6 +24,7 @@ struct LayoutEnvironment {
     var trees: [String: Piece]
     var errors: [String: String]
     var isPreview = false
+    var panelsDragWindow = true
     /// Draws something only Aria can draw, by type: the traffic lights.
     var builtIn: (String) -> AnyView
     /// Draws a component background: "glass" or "solid", with a corner radius and which corners are rounded.
@@ -273,7 +274,7 @@ struct PanelView: View {
                                    corners: settings.corners)
         ZStack(alignment: .topLeading) {
             // Its empty space moves the window, like a title bar. A clear panel lets clicks through instead.
-            if style != "none" && !environment.isPreview {
+            if style != "none" && !environment.isPreview && environment.panelsDragWindow {
                 WindowDragHandle()
             } else {
                 Color.clear.allowsHitTesting(false)
@@ -662,7 +663,9 @@ struct ItemPartView: View {
     private var trusted: Bool { source != .suggestions }
     private var isActive: Bool { item["active"]?.bool == true }
     /// Cards, downloads and suggestions use bolder titles than tabs and bookmarks.
-    private var isCard: Bool { source == .notices || source == .downloads || source == .suggestions }
+    private var isCard: Bool { source == .notices || source == .downloads || source == .suggestions || source == .autofill }
+    /// Suggestions and autofill rows show their symbol on a soft square.
+    private var badgesIcon: Bool { source == .suggestions || source == .autofill }
     private var isDownloading: Bool { item["kind"]?.string == "download" && status == "pending" }
     /// A download in a notification card shows its progress, then its buttons, in one spot.
     private var swapsProgressAndButtons: Bool { item["kind"]?.string == "download" && source == .notices }
@@ -702,6 +705,7 @@ struct ItemPartView: View {
         case "ItemActions": !choices.isEmpty
         case "ItemDismiss": close != nil
         case "ItemField": !(item["fields"]?.array ?? []).isEmpty
+        case "ItemPictureInPicture": item["canPictureInPicture"]?.bool == true
         default: true
         }
     }
@@ -751,7 +755,7 @@ struct ItemPartView: View {
         switch type {
         case "ItemIcon":
             let symbol = Image(systemName: item["icon"]?.string ?? "bell")
-            if source == .suggestions {
+            if badgesIcon {
                 badge(size) {
                     symbol.font(.system(size: max(8, side * 0.46), weight: .medium)).foregroundStyle(.secondary)
                 }
@@ -835,6 +839,8 @@ struct ItemPartView: View {
             NoticeFieldsView(item: item, size: size, environment: environment) {
                 if let primary = choices.first(where: \.primary) { perform(primary.action) }
             }
+        case _ where LayoutDocument.videoPartTypes.contains(type):
+            VideoPartButton(type: type, item: item, size: size, perform: perform)
         default:
             EmptyView()
         }
@@ -849,6 +855,54 @@ struct ItemPartView: View {
         } else {
             Image(systemName: "globe").font(.system(size: max(8, side * 0.82), weight: .medium)).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// One of a video control's buttons, or its speed, which switches between 1× and the last speed.
+private struct VideoPartButton: View {
+    let type: String
+    let item: AnyJSON
+    let size: CGSize
+    let perform: (PieceAction) -> Void
+
+    @State private var isHovered = false
+
+    /// The row's command each part runs.
+    private var key: String {
+        switch type {
+        case "ItemSlower": "slower"
+        case "ItemFaster": "faster"
+        case "ItemSpeed": "toggle"
+        case "ItemPictureInPicture": "pip"
+        case "ItemSkipBack": "back"
+        default: "forward"
+        }
+    }
+
+    var body: some View {
+        let side = min(size.width, size.height)
+        let action = ListRowAction.decode(item[key])
+        Button { if let action { perform(action) } } label: {
+            Group {
+                if type == "ItemSpeed" {
+                    Text(item["speed"]?.string ?? "1.00×")
+                        .font(.system(size: max(9, min(16, size.height * 0.5)), weight: .semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                } else {
+                    Image(systemName: ComponentCatalog.itemParts[type]?.icon ?? "circle")
+                        .font(.system(size: max(8, side * 0.5), weight: .semibold))
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .background(Color.primary.opacity(isHovered && action != nil ? 0.14 : 0),
+                        in: RoundedRectangle(cornerRadius: max(3, min(7, side / 3)), style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(ComponentCatalog.itemParts[type]?.title ?? "")
+        .accessibilityLabel(type == "ItemSpeed" ? "Speed \(item["speed"]?.string ?? "")" : ComponentCatalog.itemParts[type]?.title ?? "")
     }
 }
 
@@ -918,6 +972,22 @@ enum ListSamples {
              "favicon": "", "badge": "2 hr ago"]
         case .profiles:
             ["id": "preview-profile", "kind": "profile", "title": "Personal", "icon": "person.crop.circle", "active": true]
+        case .autofill:
+            switch kind {
+            case "passkey":
+                ["id": "preview-passkey", "kind": "passkey", "icon": "person.badge.key.fill", "title": "alice@example.com",
+                 "message": "Passkey for example.com"]
+            case "generate":
+                ["id": "preview-generate", "kind": "generate", "icon": "key.fill", "title": "Use Strong Password",
+                 "message": "Kd4fRw-bX9mQp-2vNcLh"]
+            case "manage":
+                ["id": "preview-manage", "kind": "manage", "icon": "ellipsis.circle", "title": "Passwords…"]
+            default:
+                ["id": "preview-login", "kind": "login", "icon": "key.fill", "title": "alice@example.com",
+                 "message": "example.com", "selected": true]
+            }
+        case .video:
+            ["id": "preview-video", "kind": "video", "speed": "1.50×", "canPictureInPicture": true]
         }
     }
 
@@ -1036,7 +1106,7 @@ private struct DropdownAnchor: ViewModifier {
 }
 
 /// Draws each open dropdown just under the piece that owns it, as wide as that piece.
-private struct PieceDropdownLayer: View {
+struct PieceDropdownLayer: View {
     let dropdowns: [PieceDropdown]
     let environment: LayoutEnvironment
 

@@ -131,6 +131,19 @@ struct StoredLoginCredential: Sendable, Identifiable, Equatable {
     }
 }
 
+/// A passkey Aria made for a site. Its private key stays sealed in the database and is only read to sign in.
+struct StoredPasskey: Sendable, Identifiable, Equatable {
+    /// The credential id, base64url-encoded.
+    let id: String
+    let rpID: String
+    let userHandle: Data
+    let userName: String
+    let displayName: String
+    var signCount: UInt32
+    let createdAt: Date
+    var lastUsedAt: Date?
+}
+
 struct StoredDatabaseTable: Sendable, Equatable {
     let name: String
     let columns: [String]
