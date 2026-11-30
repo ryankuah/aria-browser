@@ -7,8 +7,6 @@ struct SettingsPageContentSection: View {
     @ObservedObject var browser: BrowserState
     @ObservedObject var layoutStore: LayoutStore
     let profile: BrowserProfile
-    let draftStore: LayoutEditorDraftStore
-    let runtimeState: RuntimeState
     let previewEnvironment: LayoutEnvironment
 
     @State private var search = ""
@@ -24,10 +22,15 @@ struct SettingsPageContentSection: View {
             subtitle: "What Aria adds to websites: password filling, passkeys and video controls. Passwords and passkeys are encrypted and kept in this profile's database on this Mac."
         ) {
             passwordsCard
+            SettingsCard(title: "Autofill layout", icon: "text.badge.checkmark") {
+                PageControlEditor(store: layoutStore, source: .autofill, environment: previewEnvironment)
+            }
             savedPasswordsCard
             passkeysCard
             videoCard
-            layoutCard
+            SettingsCard(title: "Video control layout", icon: "slider.horizontal.3") {
+                PageControlEditor(store: layoutStore, source: .video, environment: previewEnvironment)
+            }
         }
         .onAppear { browser.refreshPageContentData() }
         .onChange(of: profile.id) { _, _ in revealed.removeAll(); editor = nil }
@@ -324,32 +327,6 @@ struct SettingsPageContentSection: View {
                 }
                 Divider().opacity(0.4)
                 toggleRow("Remember the last speed", "The speed you pick on a video becomes the starting speed.", \.remembersVideoSpeed)
-            }
-        }
-    }
-
-    /// The autofill list and video control, in a smaller layout editor of their own.
-    private var layoutCard: some View {
-        SettingsCard(title: "Layout", icon: "rectangle.3.group") {
-            LayoutEditor(
-                store: layoutStore,
-                windowSize: PageContentLayout.canvasSize,
-                contentBounds: CGRect(origin: .zero, size: PageContentLayout.canvasSize),
-                tab: nil,
-                initialSnapshot: nil,
-                profile: profile,
-                draftStore: draftStore,
-                state: runtimeState,
-                bookmarks: browser.bookmarks,
-                environment: previewEnvironment,
-                windowBackground: AnyView(PageContentCanvas()),
-                scope: .pageContent,
-                onBackToSettings: nil
-            )
-            .frame(height: 520)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08))
             }
         }
     }

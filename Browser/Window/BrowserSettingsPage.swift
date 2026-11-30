@@ -100,11 +100,7 @@ struct BrowserSettingsPage: View {
     private func sidebarRow(for section: BrowserSettingsSection) -> some View {
         let isSelected = self.section == section
         let profileID = profileStore.activeProfileID
-        let hasUnsavedLayout = switch section {
-        case .layout: layoutDraftStore.hasUnsavedChanges(for: profileID)
-        case .content: layoutDraftStore.hasUnsavedChanges(for: LayoutEditor.pageContentDraftKey(profileID))
-        default: false
-        }
+        let hasUnsavedLayout = section == .layout && layoutDraftStore.hasUnsavedChanges(for: profileID)
         return Button {
             selectSection(section)
         } label: {
@@ -187,8 +183,6 @@ struct BrowserSettingsPage: View {
                 browser: browser,
                 layoutStore: layoutStore,
                 profile: profileStore.activeProfile,
-                draftStore: layoutDraftStore,
-                runtimeState: runtimeState,
                 previewEnvironment: previewEnvironment
             )
         case .pages:

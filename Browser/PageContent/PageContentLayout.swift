@@ -2,11 +2,11 @@ import SwiftUI
 
 /// The layout of what Aria shows over web pages: the autofill list under a sign-in field, and the speed
 /// control over a video. It's a layout document of its own, kept beside the window layout as
-/// `page-content.json` and edited in Settings › Page Content with the layout editor.
+/// `page-content.json` and edited one control at a time in Settings › Page Content.
 ///
-/// Its root holds exactly two panels. Each is laid out on a made-up page in the editor; on a real page,
+/// Its root holds exactly two panels. Their saved placements use a common reference coordinate space. On a page,
 /// the autofill panel hangs under the field being typed in, growing to fit its list, and the video panel
-/// keeps the distance from the video's nearest corner it has in the editor.
+/// keeps the distance from the video's nearest corner in that reference space.
 enum PageContentLayout {
     static let fileName = "page-content.json"
     static let autofillPanelID = "autofill"
@@ -37,9 +37,9 @@ enum PageContentLayout {
         }
     }
 
-    // MARK: The editor's page
+    // MARK: Reference geometry for saved layouts
 
-    /// The made-up page the editor lays the panels out on, in points.
+    /// The reference page size used by existing saved layouts, in points.
     static let canvasSize = CGSize(width: 760, height: 440)
     /// Its sign-in field, which the autofill panel hangs under.
     static let field = CGRect(x: 48, y: 128, width: 272, height: 30)
@@ -142,77 +142,5 @@ enum PageContentLayout {
         let items = shown.compactMap { list.item(for: $0).map(WindowFrames.rowLength) }
         return ListGeometry(above: above, items: items, below: below, settings: settings,
                             in: CGSize(width: width, height: 4000)).size.height
-    }
-}
-
-/// The made-up page the editor lays out the autofill and video panels on: a sign-in form and a video.
-struct PageContentCanvas: View {
-    var body: some View {
-        let field = PageContentLayout.field
-        let video = PageContentLayout.video
-        ZStack(alignment: .topLeading) {
-            Color(nsColor: .textBackgroundColor)
-            // The site's header.
-            Rectangle().fill(Color.primary.opacity(0.05))
-                .frame(width: PageContentLayout.canvasSize.width, height: 36)
-            HStack(spacing: 8) {
-                Circle().fill(Color.accentColor.opacity(0.7)).frame(width: 14, height: 14)
-                RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.25)).frame(width: 70, height: 8)
-            }
-            .offset(x: 18, y: 11)
-            Text("Sign in")
-                .font(.system(size: 20, weight: .bold))
-                .offset(x: field.minX, y: field.minY - 66)
-            Text("Email")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .offset(x: field.minX, y: field.minY - 18)
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.accentColor, lineWidth: 1.5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(nsColor: .textBackgroundColor)))
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(Color.primary).frame(width: 1, height: 15).padding(.leading, 9)
-                }
-                .frame(width: field.width, height: field.height)
-                .offset(x: field.minX, y: field.minY)
-            Text("Password")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .offset(x: field.minX, y: field.maxY + 16)
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
-                .frame(width: field.width, height: field.height)
-                .offset(x: field.minX, y: field.maxY + 34)
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.accentColor.opacity(0.85))
-                .frame(width: field.width, height: field.height)
-                .overlay { Text("Sign In").font(.system(size: 12, weight: .semibold)).foregroundStyle(.white) }
-                .offset(x: field.minX, y: field.maxY + 78)
-            ZStack {
-                LinearGradient(colors: [Color(red: 0.14, green: 0.2, blue: 0.3), Color(red: 0.36, green: 0.28, blue: 0.46),
-                                        Color(red: 0.72, green: 0.45, blue: 0.35)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "play.fill")
-                    .font(.system(size: 22))
-                    .foregroundStyle(.white.opacity(0.9))
-                    .frame(width: 52, height: 52)
-                    .background(.white.opacity(0.2), in: Circle())
-                VStack {
-                    Spacer()
-                    Capsule().fill(.white.opacity(0.3)).frame(height: 3)
-                        .overlay(alignment: .leading) { Capsule().fill(.white.opacity(0.9)).frame(width: video.width * 0.35, height: 3) }
-                        .padding(14)
-                }
-            }
-            .frame(width: video.width, height: video.height)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .offset(x: video.minX, y: video.minY)
-            ForEach(0..<3) { line in
-                RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.12))
-                    .frame(width: line == 2 ? video.width * 0.6 : video.width, height: 8)
-                    .offset(x: video.minX, y: video.maxY + 22 + CGFloat(line) * 18)
-            }
-        }
-        .frame(width: PageContentLayout.canvasSize.width, height: PageContentLayout.canvasSize.height, alignment: .topLeading)
     }
 }
