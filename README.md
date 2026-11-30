@@ -24,15 +24,15 @@ Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc
 
 Open **Settings → Page Content**. Autofill and Video Controls each have their own compact editor. Changes are saved to the active profile as you make them.
 
-**Autofill layout.** Pick the kind of suggestion you want to edit, such as a saved login or a generated password. Use **Parts** to choose what appears in that row, drag a part in the preview, and choose whether the list opens above or below the field.
+**Autofill layout.** Pick the kind of suggestion you want to edit, such as a saved login or a generated password. A sample input shows where the suggestion will open. Use **Parts** to choose what appears in that row, drag a part to move it, or switch the list above or below the field.
 
-![Editing a saved-login suggestion in the Autofill layout card.](docs/media/autofill-layout.gif)
+![Moving a saved-login suggestion above and below a sample email field.](docs/media/autofill-layout.gif)
 
 [Watch the Autofill demo as an MP4](docs/media/autofill-layout.mp4)
 
-**Video control layout.** Arrange the speed, skip and Picture in Picture controls, change their row height, and choose the corner of the video where they appear.
+**Video control layout.** Click or drag on the sample video to place the control where you want it. The live control keeps its distance from the nearest video corner as the player resizes. Use **Parts** to arrange speed, skip and Picture in Picture actions.
 
-![Editing the video control row in its own settings card.](docs/media/video-control-layout.gif)
+![Placing the playback control on a sample video and seeing its position change.](docs/media/video-control-layout.gif)
 
 [Watch the Video Controls demo as an MP4](docs/media/video-control-layout.mp4)
 

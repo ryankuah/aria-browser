@@ -110,18 +110,21 @@ enum PageContentLayout {
         let design = WindowFrames(document, in: CGRect(origin: .zero, size: canvasSize), natural: natural)
         guard let panel = document.node(videoPanelID), let rect = design.frames[panel.id],
               rect.width + 8 <= video.width, rect.height + 8 <= video.height else { return nil }
-        let mock = Self.video
-        let left = rect.midX < mock.midX, top = rect.midY < mock.midY
-        let dx = left ? rect.minX - mock.minX : mock.maxX - rect.maxX
-        let dy = top ? rect.minY - mock.minY : mock.maxY - rect.maxY
-        var x = left ? video.minX + dx : video.maxX - dx - rect.width
-        var y = top ? video.minY + dy : video.maxY - dy - rect.height
-        x = min(max(x, video.minX), video.maxX - rect.width)
-        y = min(max(y, video.minY), video.maxY - rect.height)
-        let placed = CGRect(x: x, y: y, width: rect.width, height: rect.height)
+        let placed = videoFrame(rect, from: Self.video, in: video)
         // Keep it on the page while the video is partly scrolled away.
         guard page.insetBy(dx: -1, dy: -1).contains(placed) else { return nil }
         return place(panel, in: document, at: placed, window: window, natural: natural)
+    }
+
+    /// Map a control between a sample and a live video, preserving its inset from the nearest corner.
+    static func videoFrame(_ rect: CGRect, from source: CGRect, in target: CGRect) -> CGRect {
+        let x = rect.midX < source.midX ? target.minX + rect.minX - source.minX
+            : target.maxX - (source.maxX - rect.maxX) - rect.width
+        let y = rect.midY < source.midY ? target.minY + rect.minY - source.minY
+            : target.maxY - (source.maxY - rect.maxY) - rect.height
+        return CGRect(x: max(target.minX, min(x, target.maxX - rect.width)),
+                      y: max(target.minY, min(y, target.maxY - rect.height)),
+                      width: rect.width, height: rect.height)
     }
 
     private static func place(_ panel: LayoutNode, in document: LayoutDocument, at rect: CGRect, window: CGSize,
