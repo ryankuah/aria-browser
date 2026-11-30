@@ -87,6 +87,8 @@ Declare the data a component uses, such as `uses: ["tabs", "downloads"]`. A comp
 
 Download the universal DMG, quit Aria if it’s running, and drag **Aria** into **Applications**. Releases are signed with Developer ID and notarized by Apple. [Latest release](https://github.com/ryankuah/aria-browser/releases/latest)
 
+Starting with 1.6.1, choose **Aria → Check for Updates…** or **Settings → General → Software Updates** to install a new release and relaunch. You can also enable automatic update checks in Settings. If you’re using 1.6.0 or earlier, install the latest DMG once to get the updater.
+
 **Upgrading from 1.5.4.** The default profile continues to use the existing database and WebKit data store. An older window layout is backed up as `ui-config.backup.<time>.json`, and its components as `Components.backup.<time>/`, before Aria installs the current Arc layout. Choose Chrome again or rebuild a custom arrangement in Settings. Legacy `Userscripts/` files need to be ported to a component’s `pageScripts`. Readable saved logins are copied from the Keychain into encrypted profile storage. The original Keychain entries are retained during migration.
 
 The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`. Other profiles live under `Profiles/`. Each profile keeps its window layout in `ui-config.json`, its page controls in `page-content.json`, shortcuts in `keybinds.json`, and browsing data in `browser.sqlite`.

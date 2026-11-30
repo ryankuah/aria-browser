@@ -246,6 +246,7 @@ struct BrowserSettingsPage: View {
 // MARK: - General
 
 private struct SettingsGeneralSection: View {
+    @EnvironmentObject private var updater: AppUpdater
     @ObservedObject var browser: BrowserState
     @ObservedObject var layoutStore: LayoutStore
     @ObservedObject var profileStore: ProfileStore
@@ -307,6 +308,20 @@ private struct SettingsGeneralSection: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(defaultBrowser.isUpdating)
                     }
+                }
+            }
+
+            SettingsCard(title: "Software Updates", icon: "arrow.triangle.2.circlepath") {
+                VStack(alignment: .leading, spacing: 12) {
+                    SettingsRow(title: "Aria", detail: "Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")") {
+                        Button("Check for Updates…", action: updater.checkForUpdates)
+                            .disabled(!updater.canCheck)
+                    }
+                    Divider().opacity(0.4)
+                    Toggle("Automatically check for updates", isOn: Binding(
+                        get: { updater.automaticallyChecks },
+                        set: updater.setAutomaticallyChecks
+                    ))
                 }
             }
 

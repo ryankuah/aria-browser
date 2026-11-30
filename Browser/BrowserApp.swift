@@ -1,5 +1,28 @@
 import SwiftUI
 import Carbon
+import Sparkle
+
+@MainActor
+final class AppUpdater: ObservableObject {
+    private let controller = SPUStandardUpdaterController(
+        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil
+    )
+    @Published private(set) var canCheck = false
+    @Published private(set) var automaticallyChecks = false
+
+    init() {
+        controller.updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
+        controller.updater.publisher(for: \.automaticallyChecksForUpdates).assign(to: &$automaticallyChecks)
+    }
+
+    func checkForUpdates() {
+        controller.checkForUpdates(nil)
+    }
+
+    func setAutomaticallyChecks(_ enabled: Bool) {
+        controller.updater.automaticallyChecksForUpdates = enabled
+    }
+}
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -35,12 +58,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct BrowserApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ObservedObject private var externalURLRouter = BrowserExternalURLRouter.shared
+    @StateObject private var updater = AppUpdater()
 
     var body: some Scene {
         WindowGroup {
             BrowserWindowView(
                 externalURLRouter: externalURLRouter
             )
+            .environmentObject(updater)
             .background(
                 WindowAccessor { window in
                     externalURLRouter.registerApplicationWindow(window)
@@ -50,12 +75,13 @@ struct BrowserApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
         .commands {
-            BrowserCommands()
+            BrowserCommands(updater: updater)
         }
     }
 }
 
 private struct BrowserCommands: Commands {
+    @ObservedObject var updater: AppUpdater
     @FocusedValue(\.browserCommandActions) private var browserCommandActions
 
     @ObservedObject private var store = LayoutStore.shared
@@ -94,6 +120,10 @@ private struct BrowserCommands: Commands {
     }
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…", action: updater.checkForUpdates)
+                .disabled(!updater.canCheck)
+        }
         CommandGroup(replacing: .newItem) {
             command("New Tab", "newTab")
             Divider()

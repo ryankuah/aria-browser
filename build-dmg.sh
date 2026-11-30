@@ -37,7 +37,24 @@ xcodebuild archive \
   OTHER_CODE_SIGN_FLAGS=--timestamp \
   "${build_options[@]}"
 
-app_path="$archive_path/Products/Applications/Aria.app"
+# Export also signs Sparkle's nested updater and installer helpers for notarization.
+python3 - "$archive_path/Info.plist" "$work_dir/export-options.plist" "$signing_identity" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as archive:
+    team = plistlib.load(archive)["ApplicationProperties"]["Team"]
+with open(sys.argv[2], "wb") as options:
+    plistlib.dump({"method": "developer-id", "teamID": team, "signingStyle": "manual",
+                   "signingCertificate": sys.argv[3]}, options)
+PY
+xcodebuild -exportArchive -archivePath "$archive_path" \
+  -exportPath "$work_dir/export" -exportOptionsPlist "$work_dir/export-options.plist"
+app_path="$work_dir/export/Aria.app"
+sparkle_tools="$work_dir/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
+public_key="$("$sparkle_tools/generate_keys" --account aria-browser -p)"
+if [[ "$public_key" != "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app_path/Contents/Info.plist")" ]]; then
+  echo "The aria-browser Sparkle key in Keychain must match the public key in Aria." >&2
+  exit 1
+fi
 codesign --verify --deep --strict --verbose=2 "$app_path"
 codesign -d --entitlements - --xml "$app_path" > "$work_dir/entitlements.plist"
 codesign -dv --verbose=4 "$app_path" 2> "$work_dir/signature.txt"
@@ -200,5 +217,8 @@ codesign --verify --strict --verbose=2 "$dmg_path"
 hdiutil verify "$dmg_path"
 notarize "$dmg_path" "$work_dir/dmg-notarization.json"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg_path"
+"$sparkle_tools/generate_appcast" --account aria-browser --maximum-deltas 0 \
+  --download-url-prefix "https://github.com/ryankuah/aria-browser/releases/download/v$version/" \
+  "$work_dir/dist"
 (cd "$work_dir/dist" && shasum -a 256 "$(basename "$dmg_path")" > SHA256SUMS.txt)
 echo "DMG: $dmg_path"
