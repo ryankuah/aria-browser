@@ -48,6 +48,7 @@
 		F1EB00000000000000000011 /* SettingsPageContentSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000011 /* SettingsPageContentSection.swift */; };
 		F1EB00000000000000000012 /* PageContentLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000012 /* PageContentLayout.swift */; };
 		F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000013 /* PageContentOverlay.swift */; };
+		F1EB000000000000000000B3 /* PageControlEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA000000000000000000B3 /* PageControlEditor.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -95,6 +96,7 @@
 		F1EA00000000000000000011 /* SettingsPageContentSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPageContentSection.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000012 /* PageContentLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentLayout.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000013 /* PageContentOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentOverlay.swift; sourceTree = "<group>"; };
+		F1EA000000000000000000B3 /* PageControlEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageControlEditor.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -177,6 +179,7 @@
 				F1EA0000000000000000000B /* BrowserOnboardingView.swift */,
 				F1EA00000000000000000011 /* SettingsPageContentSection.swift */,
 				F1EA00000000000000000013 /* PageContentOverlay.swift */,
+				F1EA000000000000000000B3 /* PageControlEditor.swift */,
 			);
 			path = Window;
 			sourceTree = "<group>";
@@ -302,6 +305,7 @@
 				F1EB00000000000000000011 /* SettingsPageContentSection.swift in Sources */,
 				F1EB00000000000000000012 /* PageContentLayout.swift in Sources */,
 				F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */,
+				F1EB000000000000000000B3 /* PageControlEditor.swift in Sources */,
 					2B336D852C3D4C8700B63C2B /* BrowserModels.swift in Sources */,
 					2B336D892C3D4C8700B63C2B /* BrowserNavigation.swift in Sources */,
 					2BC100112D1D000100000001 /* BrowserInternalPage.swift in Sources */,

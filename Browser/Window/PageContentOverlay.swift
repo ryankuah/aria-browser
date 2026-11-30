@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The autofill list and the video control, drawn over the page with the page content layout
-/// (Settings › Page Content › Layout). Pages only say where the field or video is; Aria draws the rest.
+/// (Settings › Page Content). Pages only say where the field or video is; Aria draws the rest.
 struct PageContentOverlayLayer: View {
     let document: LayoutDocument
     let autofill: AutofillOverlay?

@@ -22,11 +22,19 @@ Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc
 
 ## Customize what appears on websites
 
-Open **Settings → Page Content → Layout**. The smaller editor uses a sample sign-in field and video. Select the autofill list or video controls, edit their contents and placement, and save. The next time you focus a login field or hover over a supported video, Aria draws the controls from that profile’s layout.
+Open **Settings → Page Content**. Autofill and Video Controls each have their own compact editor. Changes are saved to the active profile as you make them.
 
-![Selecting the video control and opening Edit Contents to see its layout and component palette.](docs/media/page-content.gif)
+**Autofill layout.** Pick the kind of suggestion you want to edit, such as a saved login or a generated password. Use **Parts** to choose what appears in that row, drag a part in the preview, and choose whether the list opens above or below the field.
 
-[Watch the Page Content demo as an MP4](docs/media/page-content.mp4)
+![Editing a saved-login suggestion in the Autofill layout card.](docs/media/autofill-layout.gif)
+
+[Watch the Autofill demo as an MP4](docs/media/autofill-layout.mp4)
+
+**Video control layout.** Arrange the speed, skip and Picture in Picture controls, change their row height, and choose the corner of the video where they appear.
+
+![Editing the video control row in its own settings card.](docs/media/video-control-layout.gif)
+
+[Watch the Video Controls demo as an MP4](docs/media/video-control-layout.mp4)
 
 ## Give each profile a different setup
 
