@@ -5,8 +5,8 @@
 The window layout, autofill and video control demos were captured on macOS from Aria’s SwiftUI editors using a disposable profile and the bundled layout presets. Each uses the editor’s own sample data. Native mouse events drive the selections, and the captures pause on each result for readability. Each recording is available as a looping GIF and an H.264 MP4.
 
 - **Window layout** opens the notification list in Layers, switches between card templates, and expands the permission card to inspect its parts.
-- **Autofill layout** shows the saved-login row in its own settings card.
-- **Video control layout** shows the playback controls in their own settings card.
+- **Autofill layout** shows a saved-login row above and below a dummy sign-in field.
+- **Video control layout** places the playback controls directly on a paused-player mockup.
 
 ## Earlier browsing demos
 
