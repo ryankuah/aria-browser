@@ -46,6 +46,16 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/ryankuah/aria-browser/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>D94CB79uHkMljEpf9lEyU+HDUli8iTkM1QBhR+RC7s4=</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Aria needs camera access for websites you allow.</string>
 	<key>NSMicrophoneUsageDescription</key>
