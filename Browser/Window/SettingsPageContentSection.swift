@@ -310,7 +310,7 @@ struct SettingsPageContentSection: View {
                 Divider().opacity(0.4)
                 toggleRow(
                     "Keyboard shortcuts",
-                    "S slower, D faster, R switches between 1× and your last speed, Z back 10 seconds, X forward 10 seconds.",
+                    "S slower, D faster, R switches between 1× and your last speed, Z back 10 seconds, X forward 10 seconds. The page still gets these keys, and typing never triggers them.",
                     \.videoShortcuts
                 )
                 Divider().opacity(0.4)

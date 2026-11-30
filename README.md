@@ -30,7 +30,7 @@ Open **Settings → Page Content**. Autofill and Video Controls each have their 
 
 [Watch the Autofill demo as an MP4](docs/media/autofill-layout.mp4)
 
-**Video control layout.** Click or drag on the sample video to place the control where you want it. The live control keeps its distance from the nearest video corner as the player resizes. Use **Parts** to arrange speed, skip and Picture in Picture actions.
+**Video control layout.** Drag the control on the sample video, or click where you want it. The live control keeps its distance from the nearest video corner as the player resizes. Use **Parts** to choose speed, skip and Picture in Picture actions, and drag a button in the strip below the video to move it. **Undo** and **Reset** apply to each editor separately.
 
 ![Placing the playback control on a sample video and seeing its position change.](docs/media/video-control-layout.gif)
 

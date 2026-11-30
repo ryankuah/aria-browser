@@ -349,6 +349,9 @@ enum PageContentScripts {
       const settling = new WeakMap();
       let counter = 0;
 
+      // Until someone picks a speed, here or as the starting speed, a video's speed is the site's business.
+      const controlsSpeed = () => userChanged || settings.speed !== 1;
+      const speedOf = video => controlsSpeed() ? speed : clamp(video.playbackRate);
       const apply = video => {
         if (Math.abs(video.playbackRate - speed) < 0.001) return;
         expected.set(video, speed);
@@ -359,7 +362,7 @@ enum PageContentScripts {
         const rate = video.playbackRate;
         if (Math.abs(rate - (expected.get(video) ?? -1)) < 0.001) return;
         // Players often reset the speed as they load; keep Aria's for a moment, then follow the player.
-        if ((settling.get(video) || 0) > Date.now()) return apply(video);
+        if (controlsSpeed() && (settling.get(video) || 0) > Date.now()) return apply(video);
         speed = clamp(rate);
         expected.set(video, rate);
         if (shown === video) reveal(video, 1400);
@@ -373,7 +376,11 @@ enum PageContentScripts {
         clearTimeout(setSpeed.timer);
         setSpeed.timer = setTimeout(() => send({ type: "videoSpeed", speed }), 700);
       };
-      const toggleSpeed = () => setSpeed(speed === 1 ? previousSpeed : 1);
+      const toggleSpeed = video => {
+        const current = speedOf(video);
+        if (current !== 1) previousSpeed = current;
+        setSpeed(current === 1 ? previousSpeed : 1);
+      };
 
       const canPictureInPicture = video =>
         (typeof video.webkitSupportsPresentationMode === "function" && video.webkitSupportsPresentationMode("picture-in-picture"))
@@ -402,7 +409,7 @@ enum PageContentScripts {
         const rect = await frameAPI.place(video.getBoundingClientRect());
         if (!rect) return;
         shown = video;
-        send({ type: "video", id: videos.get(video), rect, speed, pip: !!settings.pip && canPictureInPicture(video), linger: ms / 1000 });
+        send({ type: "video", id: videos.get(video), rect, speed: speedOf(video), pip: !!settings.pip && canPictureInPicture(video), linger: ms / 1000 });
       };
       const conceal = () => {
         if (!shown) return;
@@ -413,12 +420,14 @@ enum PageContentScripts {
       const attach = video => {
         if (videos.has(video)) return;
         videos.set(video, "v" + ++counter);
-        for (const name of ["loadedmetadata", "play", "emptied"]) {
-          video.addEventListener(name, () => { settle(video); apply(video); });
-        }
+        const begin = () => {
+          if (!controlsSpeed()) return;
+          settle(video);
+          apply(video);
+        };
+        for (const name of ["loadedmetadata", "play", "emptied"]) video.addEventListener(name, begin);
         video.addEventListener("ratechange", () => onRate(video));
-        settle(video);
-        apply(video);
+        begin();
       };
       const scan = root => {
         if (root.tagName === "VIDEO") attach(root);
@@ -456,35 +465,58 @@ enum PageContentScripts {
       document.documentElement.addEventListener("mouseleave", () => { pointer = null; conceal(); }, { passive: true });
       addEventListener("scroll", () => { if (shown) reveal(shown, 1400); }, { capture: true, passive: true });
 
+      // The video the keys work on: one in view, or one that's scrolled away but still heard or popped out.
+      const isInView = video => {
+        const r = video.getBoundingClientRect();
+        return r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+      };
+      const isStillWatched = video => video.webkitPresentationMode === "picture-in-picture"
+        || document.pictureInPictureElement === video
+        || (!video.paused && !video.muted && video.volume > 0);
       const activeVideo = () => {
         const hovered = pointer && videoAt(pointer);
         if (hovered) return hovered;
-        const visible = [...videos.keys()].filter(v => v.isConnected && isBigEnough(v));
+        const visible = [...videos.keys()].filter(v => v.isConnected && isBigEnough(v) && (isInView(v) || isStillWatched(v)));
         return visible.find(v => !v.paused) || visible.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0] || null;
       };
+      // Someone is typing: focus is in a field, however deep in shadow trees, or in something that acts as one.
+      const isTyping = event => {
+        let focused = document.activeElement;
+        while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) focused = focused.shadowRoot.activeElement;
+        const path = event.composedPath ? event.composedPath() : [event.target];
+        return [focused, path[0]].some(el => el && el.nodeType === 1 && (el.isContentEditable
+          || /^(input|textarea|select)$/i.test(el.tagName)
+          || /^(textbox|searchbox|combobox)$/i.test(el.getAttribute("role") || "")
+          // Focus in a closed shadow tree shows only as its host, unless that's a player.
+          || (el.tagName.includes("-") && el === focused && !el.shadowRoot && !el.querySelector("video"))));
+      };
+      // The keys always go to the page as well. Aria waits for it, and leaves the video alone when the page
+      // used the key itself or moved focus into a field, as type-to-search does.
       addEventListener("keydown", event => {
-        if (!settings.videoShortcuts || !event.isTrusted || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-        const field = event.composedPath ? event.composedPath()[0] : event.target;
-        if (field && (field.isContentEditable || /^(input|textarea|select)$/i.test(field.tagName || ""))) return;
-        const video = activeVideo();
-        if (!video) return;
-        switch (event.key.toLowerCase()) {
-          case "s": setSpeed(speed - 0.25); break;
-          case "d": setSpeed(speed + 0.25); break;
-          case "r": toggleSpeed(); break;
-          case "z": skip(video, -10); break;
-          case "x": skip(video, 10); break;
-          default: return;
-        }
-        if (frameAPI) reveal(video, 1400);
-        event.preventDefault();
-        event.stopPropagation();
+        if (!settings.videoShortcuts || !event.isTrusted || event.isComposing
+          || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+        const key = event.key.toLowerCase();
+        if (!/^[sdrzx]$/.test(key) || isTyping(event)) return;
+        setTimeout(() => {
+          if (!settings.videoShortcuts || event.defaultPrevented || isTyping(event)) return;
+          const video = activeVideo();
+          if (!video) return;
+          switch (key) {
+            case "s": setSpeed(speedOf(video) - 0.25); break;
+            case "d": setSpeed(speedOf(video) + 0.25); break;
+            case "r": toggleSpeed(video); break;
+            case "z": skip(video, -10); break;
+            case "x": skip(video, 10); break;
+          }
+          if (frameAPI) reveal(video, 1400);
+        }, 0);
       }, true);
 
       globalThis.__ariaVideo = Object.freeze({
         update(next) {
+          const startsAtNewSpeed = next.speed !== settings.speed;
           settings = next;
-          if (!userChanged) {
+          if (startsAtNewSpeed && !userChanged) {
             speed = clamp(next.speed || 1);
             videos.forEach((_, video) => apply(video));
           }
@@ -495,14 +527,14 @@ enum PageContentScripts {
           const video = [...videos.keys()].find(v => videos.get(v) === id);
           if (!video) return null;
           switch (action) {
-            case "slower": setSpeed(speed - 0.25); break;
-            case "faster": setSpeed(speed + 0.25); break;
-            case "toggle": toggleSpeed(); break;
+            case "slower": setSpeed(speedOf(video) - 0.25); break;
+            case "faster": setSpeed(speedOf(video) + 0.25); break;
+            case "toggle": toggleSpeed(video); break;
             case "pip": togglePictureInPicture(video); break;
             case "back": skip(video, -10); break;
             case "forward": skip(video, 10); break;
           }
-          return { speed };
+          return { speed: speedOf(video) };
         },
       });
     })();

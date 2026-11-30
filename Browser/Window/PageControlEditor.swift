@@ -7,6 +7,8 @@ struct PageControlEditor: View {
     let environment: LayoutEnvironment
     @State private var kind: String
     @State private var error: String?
+    /// This control's earlier layouts, newest last. The other editor's changes aren't part of them.
+    @State private var history: [LayoutNode] = []
 
     init(store: LayoutStore, source: ListSource, environment: LayoutEnvironment) {
         self.store = store
@@ -33,6 +35,11 @@ struct PageControlEditor: View {
                     .fixedSize()
                 }
                 Spacer(minLength: 4)
+                Button("Undo", action: undo)
+                    .disabled(history.isEmpty)
+                Button("Reset", action: reset)
+                    .disabled(panel == defaultPanel)
+                    .help("Go back to the standard " + source.title.lowercased() + " layout")
                 if let item, let list {
                     Menu("Parts") {
                         ForEach(source.parts(for: kind), id: \.self) { type in
@@ -91,8 +98,10 @@ struct PageControlEditor: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }
-        .onChange(of: store.directory) { _, _ in error = nil; kind = source.fallbackKind }
+        .onChange(of: store.directory) { _, _ in error = nil; kind = source.fallbackKind; history = [] }
     }
+
+    private var defaultPanel: LayoutNode? { PageContentLayout.defaultDocument.node(panelID) }
 
     private var positions: [String] {
         source == .autofill ? ["Below field", "Above field"] : ["Top left", "Top right", "Bottom left", "Bottom right"]
@@ -136,16 +145,27 @@ struct PageControlEditor: View {
         let natural = ComponentCatalog.itemParts[type]?.naturalSize ?? CGSize(width: 26, height: 26)
         edit { document in
             var placement = defaultPart?.layout ?? Placement(left: 0, width: natural.width, height: natural.height)
-            if enabled, source == .video, let listRect = frames.frames[list.id], let panelRect = frames.frames[panelID] {
+            if source == .video, let listRect = frames.frames[list.id], let panelRect = frames.frames[panelID] {
                 let area = CGRect(x: 0, y: 0, width: listRect.width, height: item.itemSettings.height)
-                let proposed = placement.rect(in: area, natural: natural)
-                let used = item.children.map { $0.layout.rect(in: area, natural: store.natural($0)) }
-                if defaultPart == nil || used.contains(where: { $0.intersects(proposed) }) {
-                    let x = (used.map(\.maxX).max() ?? 0) + 2
-                    placement = Placement(left: x, width: natural.width, height: min(natural.height, area.height))
-                    if x + natural.width > area.width {
-                        let width = panelRect.width + x + natural.width - area.width + 2
-                        document.update(panelID) { resizeVideo(&$0, rect: panelRect, width: width, height: panelRect.height) }
+                let others = item.children.filter { $0.type != type }
+                let used = others.map { $0.layout.rect(in: area, natural: store.natural($0)) }
+                let usedMaxX = used.map(\.maxX).max() ?? 0
+                var widthChange: CGFloat = 0
+                if enabled {
+                    let proposed = placement.rect(in: area, natural: natural)
+                    if defaultPart == nil || used.contains(where: { $0.intersects(proposed) }) {
+                        placement = Placement(left: usedMaxX + 2, width: natural.width, height: min(natural.height, area.height))
+                    }
+                    let maxX = placement.rect(in: area, natural: natural).maxX
+                    if maxX > area.width { widthChange = maxX - area.width + 2 }
+                } else if let removed = item.children.first(where: { $0.type == type }), !used.isEmpty,
+                          // Parts pinned to the right or centred would move as the control narrows.
+                          others.allSatisfy({ $0.layout.left != nil && $0.layout.right == nil }) {
+                    widthChange = min(0, usedMaxX - removed.layout.rect(in: area, natural: store.natural(removed)).maxX)
+                }
+                if widthChange != 0 {
+                    document.update(panelID) {
+                        resizeVideo(&$0, rect: panelRect, width: panelRect.width + widthChange, height: panelRect.height)
                     }
                 }
             }
@@ -174,13 +194,33 @@ struct PageControlEditor: View {
     }
 
     private func edit(_ change: (inout LayoutDocument) -> Void) {
+        let before = panel
         var document = store.pageContent
         change(&document)
+        guard save(document), let before, before != panel else { return }
+        history = history.suffix(49) + [before]
+    }
+
+    private func undo() {
+        guard let previous = history.last else { return }
+        var document = store.pageContent
+        document.update(panelID) { $0 = previous }
+        if save(document) { history.removeLast() }
+    }
+
+    private func reset() {
+        guard let defaultPanel else { return }
+        edit { document in document.update(panelID) { $0 = defaultPanel } }
+    }
+
+    private func save(_ document: LayoutDocument) -> Bool {
         do {
             try store.savePageContent(document)
             error = nil
+            return true
         } catch {
             self.error = error.localizedDescription
+            return false
         }
     }
 }
@@ -194,10 +234,14 @@ private struct PageControlPreview: View {
     let movePart: (String, Placement) -> Void
     let moveVideo: (CGRect) -> Void
     @GestureState private var draggingVideo: CGRect?
+    private static let videoSpace = "video-placement"
 
     private var rowSize: CGSize { CGSize(width: max(1, list.width), height: max(1, item.itemSettings.height)) }
     private var row: some View {
         EditablePageControlRow(item: item, source: source, size: rowSize, environment: environment, onMove: movePart)
+    }
+    private var rowView: some View {
+        PageControlRowView(item: item, source: source, size: rowSize, environment: environment)
     }
 
     var body: some View {
@@ -205,7 +249,11 @@ private struct PageControlPreview: View {
             autofillPreview
         } else {
             videoPreview
-            Text("Click or drag on the video to place the control.")
+            Text("Drag the control, or click on the video, to place it.")
+                .font(.caption).foregroundStyle(.secondary)
+            fitted(rowSize, height: min(120, max(52, rowSize.height * 1.5 + 16)), maxScale: 1.5) { row }
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
+            Text("Drag a button here to move it within the control.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -248,23 +296,21 @@ private struct PageControlPreview: View {
             ZStack(alignment: .topLeading) {
                 sampleVideo
                     .frame(width: size.width, height: size.height)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("video-placement"))
-                        .updating($draggingVideo) { value, state, _ in
-                            state = control(at: value.location, in: bounds)
-                        }
-                        .onEnded { value in
-                            moveVideo(PageContentLayout.videoFrame(control(at: value.location, in: bounds),
-                                                                   from: bounds, in: reference))
-                        })
                 RoundedRectangle(cornerRadius: 8)
                     .fill(.background)
                     .frame(width: rect.width, height: rect.height)
                     .offset(x: rect.minX, y: rect.minY)
-                    .allowsHitTesting(false)
-                row.offset(x: rect.minX + list.minX - panel.minX, y: rect.minY + list.minY - panel.minY)
+                rowView.offset(x: rect.minX + list.minX - panel.minX, y: rect.minY + list.minY - panel.minY)
             }
-            .coordinateSpace(name: "video-placement")
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.videoSpace))
+                .updating($draggingVideo) { value, state, _ in state = control(for: value, from: saved, in: bounds) }
+                .onEnded { value in
+                    let moved = control(for: value, from: saved, in: bounds)
+                    if moved != saved { moveVideo(PageContentLayout.videoFrame(moved, from: bounds, in: reference)) }
+                })
+            .coordinateSpace(name: Self.videoSpace)
             .clipShape(RoundedRectangle(cornerRadius: 9))
         }
     }
@@ -293,10 +339,14 @@ private struct PageControlPreview: View {
         .accessibilityLabel("Sample video")
     }
 
-    private func control(at point: CGPoint, in bounds: CGRect) -> CGRect {
-        CGRect(x: min(max(0, point.x - panel.width / 2), bounds.width - panel.width),
-               y: min(max(0, point.y - panel.height / 2), bounds.height - panel.height),
-               width: panel.width, height: panel.height)
+    /// Where a drag leaves the control. One that starts on it carries it along; one that starts elsewhere brings it there.
+    private func control(for drag: DragGesture.Value, from saved: CGRect, in bounds: CGRect) -> CGRect {
+        let origin = saved.contains(drag.startLocation)
+            ? CGPoint(x: saved.minX + drag.translation.width, y: saved.minY + drag.translation.height)
+            : CGPoint(x: drag.location.x - panel.width / 2, y: drag.location.y - panel.height / 2)
+        return CGRect(x: min(max(0, origin.x), bounds.width - panel.width),
+                      y: min(max(0, origin.y), bounds.height - panel.height),
+                      width: panel.width, height: panel.height)
     }
 
     /// Keep the reference coordinates used by the gestures independent of the Settings window size.
@@ -309,6 +359,20 @@ private struct PageControlPreview: View {
                 .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
         .frame(height: height)
+    }
+}
+
+private struct PageControlRowView: View {
+    let item: LayoutNode
+    let source: ListSource
+    let size: CGSize
+    let environment: LayoutEnvironment
+
+    var body: some View {
+        ItemView(node: item, source: source, data: ListSamples.item(source, kind: item.itemSettings.kind),
+                 size: size, host: item.id, environment: environment)
+            .allowsHitTesting(false)
+            .background(.background, in: RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -327,10 +391,7 @@ private struct EditablePageControlRow: View {
             example.children[index].layout = moving.placement
         }
         return ZStack(alignment: .topLeading) {
-            ItemView(node: example, source: source, data: ListSamples.item(source, kind: item.itemSettings.kind),
-                     size: size, host: item.id, environment: environment)
-                .allowsHitTesting(false)
-                .background(.background, in: RoundedRectangle(cornerRadius: 7))
+            PageControlRowView(item: example, source: source, size: size, environment: environment)
             ForEach(item.children.filter(\.isItemPart)) { part in
                 let definition = ComponentCatalog.itemParts[part.type]
                 let rect = part.layout.rect(in: bounds, natural: definition?.naturalSize ?? .zero)

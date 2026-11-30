@@ -510,7 +510,11 @@ extension BrowserState {
 
         Task { @MainActor [weak self, persistence] in
             let all = await persistence.loadLoginCredentials()
-            let saved = all.first { $0.normalizedOrigin == origin && $0.username.lowercased() == username.lowercased() }
+            let onSite = all.filter { $0.normalizedOrigin == origin }
+            let saved = onSite.first { $0.username == username }
+                ?? onSite.first { $0.username.lowercased() == username.lowercased() }
+            // An update keeps the saved login's own spelling, so it changes that login instead of adding another.
+            let savedUsername = saved?.username ?? username
             if let saved, await persistence.loginPassword(id: saved.id) == password { return }
             guard let self, self.profileGeneration == generation else { return }
 
@@ -531,7 +535,7 @@ extension BrowserState {
             ]
             if !isUpdate { actions.insert(BrowserNoticeAction(id: "never", label: "Never"), at: 0) }
             let save = { [weak self] in
-                self?.saveLoginCredential(origin: origin, username: username, password: password)
+                self?.saveLoginCredential(origin: origin, username: savedUsername, password: password)
             }
             let never = { [weak self] in self?.setNeverSave(origin: origin, true) }
             let cardID = self.ask(
