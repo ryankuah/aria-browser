@@ -122,6 +122,10 @@ final class AriaSDK {
     private var cachedHistorySection: AnyJSON?
     private var cachedDatabaseRevision: UInt64?
     private var cachedDatabaseSection: AnyJSON?
+    /// The console's messages only change by being added, trimmed or cleared, so its ends identify it.
+    private struct ConsoleKey: Equatable { var first: UUID?, last: UUID?, count: Int }
+    private var cachedConsoleKey: ConsoleKey?
+    private var cachedConsoleSection: AnyJSON?
 
     // MARK: State Assembly
 
@@ -175,7 +179,7 @@ final class AriaSDK {
             sections["passwords"] = Passwords.encodeState(browser)
         }
         if uses.contains("console") {
-            sections["console"] = Console.encodeState(browser)
+            sections["console"] = encodedConsoleSection(for: browser)
         }
         if uses.contains("notices") {
             sections["notices"] = Notices.encodeState(browser)
@@ -193,6 +197,18 @@ final class AriaSDK {
         let encoded = History.encodeState(browser)
         cachedHistoryRevision = browser.historyRevision
         cachedHistorySection = encoded
+        return encoded
+    }
+
+    private func encodedConsoleSection(for browser: BrowserState) -> AnyJSON {
+        let messages = browser.consoleMessages
+        let key = ConsoleKey(first: messages.first?.id, last: messages.last?.id, count: messages.count)
+        if cachedConsoleKey == key, let cachedConsoleSection {
+            return cachedConsoleSection
+        }
+        let encoded = Console.encodeState(browser)
+        cachedConsoleKey = key
+        cachedConsoleSection = encoded
         return encoded
     }
 

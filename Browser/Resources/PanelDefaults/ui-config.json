@@ -640,7 +640,7 @@
     {
       "id": "notices",
       "type": "ItemList",
-      "layout": {"top": 68, "right": 12, "width": 320, "height": 360},
+      "layout": {"top": 12, "right": 12, "width": 320, "height": 360},
       "list": {
         "source": "notices",
         "grow": "down",

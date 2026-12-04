@@ -289,7 +289,9 @@ struct BrowserWindowView: View {
     private var renderInput: RenderInput { renderInput(rows: listRows) }
 
     var body: some View {
-        GeometryReader { proxy in
+        // Built once per update: it encodes the browser state components read.
+        let input = renderInput
+        return GeometryReader { proxy in
             windowCanvas(size: proxy.size)
         }
         .ignoresSafeArea()
@@ -316,7 +318,7 @@ struct BrowserWindowView: View {
             hasFindQuery: !browser.findQuery.isEmpty,
             run: { runCommand($0, origin: .userAction) }
         ))
-        .task(id: renderInput) { [input = renderInput] in await runtime.update(input) }
+        .task(id: input) { await runtime.update(input) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             layoutStore.reloadConfigIfErrored()
             layoutStore.reloadComponents()
@@ -683,11 +685,12 @@ struct BrowserWindowView: View {
             let matches = keybindStore.componentBindings(in: layoutStore.activeDefinitions).filter { $0.shortcut.matches(event) }
             if let binding = matches.first {
                 // A panel's keybind that components inside it also bind opens the panel, then runs their
-                // bindings: ⌘+ opens the zoom panel and zooms.
-                // With nothing inside it binding them, the browser's own keybind for the keys runs: ⌘F opens the
-                // find panel and focuses its field. With neither, the keybind toggles the panel itself (e.g. ⇧⌘S).
+                // bindings. With nothing inside it binding them, the browser's own keybind for the keys runs too:
+                // ⌘= opens the zoom panel and zooms, ⌘F opens the find panel and focuses its field.
+                // With neither, the keybind toggles the panel itself (e.g. ⇧⌘S).
+                // `KeybindStore.sharing` decides the same way for the Keybinds page; keep the two in step.
                 if let panel = matches.first(where: { LayoutDocument.panelID($0.component) != nil }) {
-                    let inside = matches.filter { isPlaced($0.component, inside: panel.component) }
+                    let inside = matches.filter { layoutStore.document.places($0.component, inside: panel.component) }
                     let builtIn = inside.isEmpty ? keybindStore.matching(event) : nil
                     if inside.isEmpty && builtIn == nil {
                         perform(panel.action, in: panel.component, host: panel.component, origin: .userKey, event: nil)
@@ -792,11 +795,6 @@ struct BrowserWindowView: View {
     }
 
     /// Whether `component` is placed somewhere inside the panel named `panel`.
-    private func isPlaced(_ component: String, inside panel: String) -> Bool {
-        guard let id = LayoutDocument.panelID(panel), let node = layoutStore.document.node(id) else { return false }
-        return node.flattened.dropFirst().contains { $0.role == .view && $0.name == component }
-    }
-
     /// Starts, or starts over, the count after which a panel with `closeAfter` closes itself.
     /// While the pointer is over the panel, it waits another round.
     private func restartAutoClose(_ name: String) {

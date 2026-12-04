@@ -2178,13 +2178,13 @@ private struct PanelKeybindsField: View {
             if let message {
                 Text(message).font(.caption).foregroundStyle(.orange)
             } else if let shadowed = shadowedBrowserKeybinds.first {
-                Text("Takes over \(shadowed) while the panel is placed.").font(.caption).foregroundStyle(.secondary)
+                Text("Shows the panel and still runs \(shadowed).").font(.caption).foregroundStyle(.secondary)
             }
         }
         .onDisappear { stop() }
     }
 
-    /// Aria keybinds these shortcuts take over, since panels get keys first.
+    /// Aria keybinds that share these shortcuts: the panel shows and the keybind runs too.
     private var shadowedBrowserKeybinds: [String] {
         let shortcuts = Set(keybinds.compactMap(KeyShortcut.init))
         return KeybindStore.shared.keybinds.filter { $0.shortcut.map(shortcuts.contains) == true }

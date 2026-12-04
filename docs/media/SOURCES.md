@@ -1,12 +1,11 @@
 # README media
 
-## Aria 1.6.0
+## Layout editor
 
-The window layout, autofill and video control demos were captured on macOS from Aria’s SwiftUI editors using a disposable profile and the bundled layout presets. Each uses the editor’s own sample data. Native mouse events drive the selections, and the captures pause on each result for readability. Each recording is available as a looping GIF and an H.264 MP4.
+Both layout editor demos were captured on macOS from Aria’s SwiftUI layout editor using a disposable profile with the bundled Arc layout. Each uses the editor’s own sample data. Native mouse and keyboard events drive the edits, and the captures pause on each result for readability. Each recording is available as a looping GIF and an H.264 MP4.
 
-- **Window layout** opens the notification list in Layers, switches between card templates, and expands the permission card to inspect its parts.
-- **Autofill layout** shows a saved-login row above and below a dummy sign-in field.
-- **Video control layout** places the playback controls directly on a paused-player mockup.
+- **Window layout** (Aria 1.6.0) opens the notification list in Layers, switches between card templates, and expands the permission card to inspect its parts.
+- **Layout editing** (Aria 1.6.2) holds the Sidebar open with its eye, ⇧-drags it from the left edge to the right and makes it always showing, drags a Home button from the Navigation group into its toolbar, moves the notification list to the left, and ⇧-drags the WebView’s right edge so it snaps beside the sidebar.
 
 ## Earlier browsing demos
 

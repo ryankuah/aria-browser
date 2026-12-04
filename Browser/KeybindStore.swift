@@ -382,6 +382,22 @@ final class KeybindStore: ObservableObject {
         _ = commit(keybinds, overrides: overrides)
     }
 
+    /// How an Aria keybind with `shortcut` gets along with the component bindings in `rows` for the same keys,
+    /// decided the way the window's key monitor dispatches them. A panel's keybind shows the panel and lets the
+    /// Aria keybind run too, unless a component inside the panel binds the keys; any other binding takes them over.
+    static func sharing(_ shortcut: KeyShortcut, among rows: [ComponentShortcutRow],
+                        in document: LayoutDocument?) -> ShortcutSharing? {
+        let matches = rows.filter { $0.shortcut == shortcut }
+        guard let first = matches.first else { return nil }
+        guard let panel = matches.first(where: { LayoutDocument.panelID($0.component) != nil }) else {
+            return .overriddenBy(first)
+        }
+        if let inside = matches.first(where: { document?.places($0.component, inside: panel.component) == true }) {
+            return .overriddenBy(inside)
+        }
+        return .showsPanel(panel)
+    }
+
     func matching(_ event: NSEvent) -> KeybindEntry? {
         keybinds.first { $0.shortcut?.matches(event) == true }
     }
@@ -409,6 +425,13 @@ enum ShortcutGroup {
         default: nil
         }
     }
+}
+
+enum ShortcutSharing {
+    /// The keys also show this panel; the Aria keybind still runs.
+    case showsPanel(ComponentShortcutRow)
+    /// This component binding runs instead of the Aria keybind.
+    case overriddenBy(ComponentShortcutRow)
 }
 
 struct ComponentShortcutRow: Identifiable {
@@ -459,6 +482,7 @@ private struct KeybindWindowObserver: NSViewRepresentable {
 struct KeybindsEditorContent: View {
     @ObservedObject var store: KeybindStore
     var componentShortcuts: [ComponentShortcutRow] = []
+    var document: LayoutDocument?
 
     @State private var recorderID = UUID()
     @State private var hostWindowNumber: Int?
@@ -617,9 +641,13 @@ struct KeybindsEditorContent: View {
     }
 
     private func bindingRow(_ entry: KeybindEntry) -> some View {
-        let shadowing = componentShortcuts.first { $0.shortcut == entry.shortcut }?.title
+        let note: ShortcutNote? = switch entry.shortcut.flatMap({ KeybindStore.sharing($0, among: componentShortcuts, in: document) }) {
+        case .showsPanel(let panel): ShortcutNote(text: "Also shows \(panel.title)", warning: false)
+        case .overriddenBy(let row): ShortcutNote(text: "Overridden by \(row.title)", warning: true)
+        case nil: nil
+        }
         return shortcutRow(KeybindCommandOption.label(for: entry.command, arg: entry.arg),
-                           note: shadowing.map { "Overridden by \($0)" },
+                           note: note,
                            keys: entry.shortcut?.display ?? entry.keys, isValid: entry.shortcut != nil,
                            target: .existing(entry.id)) {
             rowButton("trash", label: "Remove keybind") {
@@ -630,7 +658,15 @@ struct KeybindsEditorContent: View {
     }
 
     private func componentRow(_ row: ComponentShortcutRow) -> some View {
-        shortcutRow(row.label, icon: row.icon, keys: row.shortcut.display, target: .component(row.id)) {
+        // A panel that shares its keys with an Aria keybind shows alongside it rather than toggling.
+        let shared = store.keybinds.first { entry in
+            guard let shortcut = entry.shortcut, shortcut == row.shortcut,
+                  case .showsPanel(let panel) = KeybindStore.sharing(shortcut, among: componentShortcuts, in: document) else { return false }
+            return panel.id == row.id
+        }
+        let title = shared == nil ? row.label : "Show \(row.title)"
+        let note = shared.map { ShortcutNote(text: "With \(KeybindCommandOption.label(for: $0.command, arg: $0.arg))", warning: false) }
+        return shortcutRow(title, icon: row.icon, note: note, keys: row.shortcut.display, target: .component(row.id)) {
             if row.shortcut != row.original {
                 rowButton("arrow.uturn.backward", label: "Restore \(row.original.display)") {
                     store.rebind(row, to: nil, among: componentShortcuts)
@@ -642,7 +678,12 @@ struct KeybindsEditorContent: View {
     }
 
     /// One shortcut: its name, the keys (click to record new ones) and a trailing button.
-    private func shortcutRow<Trailing: View>(_ title: String, icon: String? = nil, note: String? = nil, keys: String,
+    private struct ShortcutNote {
+        let text: String
+        let warning: Bool
+    }
+
+    private func shortcutRow<Trailing: View>(_ title: String, icon: String? = nil, note: ShortcutNote? = nil, keys: String,
                                              isValid: Bool = true, target: RecordingTarget,
                                              @ViewBuilder trailing: () -> Trailing) -> some View {
         let recording = recordingTarget == target
@@ -653,12 +694,13 @@ struct KeybindsEditorContent: View {
                 }
                 Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
                 if let note {
-                    Text(note)
+                    let tint: Color = note.warning ? .orange : .secondary
+                    Text(note.text)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(tint)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        .background(Capsule().fill(tint.opacity(0.14)))
                         .lineLimit(1)
                 }
             }

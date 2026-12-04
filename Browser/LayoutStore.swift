@@ -1017,6 +1017,8 @@ final class ScriptSandbox {
       return found;
     }
     onmessage = ({ data }) => {
+      // Answers carry the job's number, so the runner can tell them from anything left over from an earlier job.
+      const postMessage = message => globalThis.postMessage({ ...message, seq: data.seq });
       try {
         const spec = load(data.source);
         const state = makeState(data.state);
@@ -1077,26 +1079,76 @@ final class ScriptSandbox {
       } catch (error) { postMessage({ error: String(error) }); }
     };
     postMessage({ready: true});`;
-    const url = URL.createObjectURL(new Blob([code], {type: "text/javascript"}));
-    try {
-      return await Promise.all(jobs.map(job => new Promise(resolve => {
-        const worker = new Worker(url);
-        function finish(result) {
-          clearTimeout(timer);
-          worker.terminate();
-          resolve({id: job.id, ...result});
+    // Workers stay warm between runs: starting one and loading the SDK costs more than most renders.
+    // Each component instance (with its row copies) gets its own worker, so components never share globals.
+    const pool = globalThis.__ariaSandbox ??= {
+      url: URL.createObjectURL(new Blob([code], {type: "text/javascript"})), workers: new Map(), seq: 0,
+    };
+    const LIMIT = 64;
+    function retire(key, entry, error) {
+      if (entry.dead) return;
+      entry.dead = true;
+      clearTimeout(entry.timer);
+      entry.worker.terminate();
+      if (pool.workers.get(key) === entry) pool.workers.delete(key);
+      // The job that broke the worker fails; jobs waiting behind it get a fresh one.
+      if (entry.current) entry.current.resolve({ error });
+      const waiting = entry.queue;
+      entry.current = null;
+      entry.queue = [];
+      for (const task of waiting) enqueue(key, task);
+    }
+    function pump(key, entry) {
+      if (entry.dead || !entry.ready || entry.current || entry.queue.length === 0) return;
+      const task = entry.current = entry.queue.shift();
+      task.seq = ++pool.seq;
+      entry.timer = setTimeout(() => retire(key, entry, "Script timed out."), 1000);
+      entry.worker.postMessage({ ...task.job, seq: task.seq });
+    }
+    function workerFor(key) {
+      const existing = pool.workers.get(key);
+      if (existing) {
+        // Most recently used last, for eviction.
+        pool.workers.delete(key);
+        pool.workers.set(key, existing);
+        return existing;
+      }
+      const entry = { worker: new Worker(pool.url), ready: false, queue: [], current: null, timer: null, dead: false };
+      // Cold WebKit startup can exceed the execution budget before the add-on runs.
+      entry.timer = setTimeout(() => retire(key, entry, "Component worker failed to start."), 10000);
+      entry.worker.onmessage = ({ data }) => {
+        if (!entry.ready) {
+          if (data && data.ready) { entry.ready = true; clearTimeout(entry.timer); pump(key, entry); }
+          return;
         }
-        // Cold WebKit startup can exceed the execution budget before the add-on runs.
-        let timer = setTimeout(() => finish({error: "Component worker failed to start."}), 10000);
-        worker.onmessage = () => {
-          clearTimeout(timer);
-          timer = setTimeout(() => finish({error: "Script timed out."}), 1000);
-          worker.onmessage = event => finish(event.data);
-          worker.postMessage(job);
-        };
-        worker.onerror = event => finish({error: event.message || "Script failed."});
-      })));
-    } finally { URL.revokeObjectURL(url); }
+        const task = entry.current;
+        if (!task || !data || data.seq !== task.seq) return;
+        clearTimeout(entry.timer);
+        entry.current = null;
+        const { seq, ...result } = data;
+        task.resolve(result);
+        pump(key, entry);
+      };
+      entry.worker.onerror = event => {
+        event.preventDefault();
+        retire(key, entry, event.message || "Script failed.");
+      };
+      pool.workers.set(key, entry);
+      for (const [other, idle] of pool.workers) {
+        if (pool.workers.size <= LIMIT) break;
+        if (idle !== entry && !idle.current && idle.queue.length === 0) retire(other, idle, "");
+      }
+      return entry;
+    }
+    function enqueue(key, task) {
+      const entry = workerFor(key);
+      entry.queue.push(task);
+      pump(key, entry);
+    }
+    return await Promise.all(jobs.map(job => new Promise(resolve => {
+      const key = String(job.id).split("@")[0] + "\u0000" + String(job.source ?? "");
+      enqueue(key, { job, resolve: result => resolve({ id: job.id, ...result }) });
+    })));
     """#
 }
 

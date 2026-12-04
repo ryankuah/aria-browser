@@ -5,6 +5,7 @@ import WebKit
 /// Autofill and the video control run in their own content world, so pages can't see or call them.
 /// The passkey bridge has to replace `navigator.credentials` for the page itself, so it runs in the
 /// page's world and only forwards requests; Aria checks the frame's real origin and asks before using one.
+/// It runs in every frame, and Aria accepts requests from frames with the page's own origin.
 @MainActor
 enum PageContentScripts {
     static let world = WKContentWorld.world(name: "AriaPageContent")
@@ -23,7 +24,9 @@ enum PageContentScripts {
                          injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world),
         ]
         if settings.passkeysEnabled {
-            scripts.append(WKUserScript(source: passkeys, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+            // In every frame: without it, a frame would fall through to WebKit's own WebAuthn, which
+            // does nothing in an app without Apple's browser entitlement.
+            scripts.append(WKUserScript(source: passkeys, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
         return scripts
     }
