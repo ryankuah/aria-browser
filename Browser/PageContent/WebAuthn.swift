@@ -31,6 +31,10 @@ enum WebAuthn {
         return port == 0 || port == defaultPort ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
     }
 
+    static func origin(of url: URL) -> String? {
+        origin(scheme: url.scheme ?? "", host: url.host ?? "", port: url.port ?? 0)
+    }
+
     /// The relying party a page may use: its own host or a parent domain of it, but never a public suffix.
     static func relyingParty(_ requested: String?, host: String) throws -> String {
         let host = host.lowercased()

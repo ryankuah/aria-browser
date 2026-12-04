@@ -847,6 +847,12 @@ struct LayoutDocument: Codable, Equatable, Sendable {
 
     func nodes(of type: String) -> [LayoutNode] { allNodes.filter { $0.type == type } }
 
+    /// Whether the component named `component` is placed inside the panel named `panel` (see `panelName`).
+    func places(_ component: String, inside panel: String) -> Bool {
+        guard let id = Self.panelID(panel), let node = node(id) else { return false }
+        return node.flattened.dropFirst().contains { $0.role == .view && $0.name == component }
+    }
+
     /// Searches without building `allNodes`, since the editor asks many times while something is dragged.
     func node(_ id: String) -> LayoutNode? {
         func find(_ nodes: [LayoutNode]) -> LayoutNode? {

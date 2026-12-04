@@ -423,7 +423,8 @@ private struct SettingsKeybindsSection: View {
 
     var body: some View {
         SettingsScrollPage(title: "Keybinds", subtitle: "Browser shortcuts and the shortcuts your components use, grouped by what they do.") {
-            KeybindsEditorContent(store: keybindStore, componentShortcuts: keybindStore.componentBindings(in: layoutStore.activeDefinitions))
+            KeybindsEditorContent(store: keybindStore, componentShortcuts: keybindStore.componentBindings(in: layoutStore.activeDefinitions),
+                                  document: layoutStore.document)
         }
     }
 }

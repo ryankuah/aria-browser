@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import LocalAuthentication
+import OSLog
 import WebKit
 
 typealias PageReply = @MainActor @Sendable (Any?, String?) -> Void
@@ -570,11 +571,14 @@ extension BrowserState {
     ) {
         guard pageContentSettings.passkeysEnabled else { return reply(["native": true], nil) }
         let requestID = (body["requestId"] as? String) ?? UUID().uuidString
-        guard frame.isMainFrame else {
-            return reply(PageContentErrors.error("NotAllowedError", "Passkeys in Aria only work on the page itself, not in a frame inside it."), nil)
-        }
+        let security = frame.securityOrigin
+        let frameOrigin = WebAuthn.origin(scheme: security.protocol, host: security.host, port: security.port)
+        // A frame from the page's own origin may use passkeys, as browsers allow by default. Frames from
+        // other sites need a permission Aria can't check, so they're turned down.
+        let isPageOrigin = frame.isMainFrame
+            || (frameOrigin != nil && frameOrigin == tab.webView.url.flatMap(WebAuthn.origin(of:)))
         if type == "available" {
-            return reply(["available": LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)], nil)
+            return reply(["available": isPageOrigin && LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)], nil)
         }
         if type == "abort" {
             if let pending = pageContentRuntime.passkeyRequests.first(where: {
@@ -585,17 +589,26 @@ extension BrowserState {
             return reply(nil, nil)
         }
         guard type == "create" || type == "get" else { return reply(nil, nil) }
-        let security = frame.securityOrigin
-        guard let origin = WebAuthn.origin(scheme: security.protocol, host: security.host, port: security.port) else {
-            return reply(PageContentErrors.error("SecurityError", "Passkeys need a secure (HTTPS) page."), nil)
+        let isConditional = type == "get" && body["conditional"] as? Bool == true
+        Self.passkeyLog.info("Passkey \(type, privacy: .public) request from \(security.host, privacy: .private)")
+        // Pages rarely say why a passkey request failed, so Aria does, unless it was a quiet autofill request.
+        func fail(_ name: String, _ message: String) {
+            if !isConditional { reportPasskeyFailure(message, host: security.host, tabID: tab.id) }
+            reply(PageContentErrors.error(name, message), nil)
+        }
+        guard isPageOrigin else {
+            return fail("NotAllowedError", "\(security.host) asked for a passkey from inside another site's page. Aria only uses passkeys on the site you're visiting.")
+        }
+        guard let origin = frameOrigin else {
+            return fail("SecurityError", "Passkeys need a secure (HTTPS) page.")
         }
         let rpID: String
         do {
             rpID = try WebAuthn.relyingParty(body["rpId"] as? String, host: security.host)
         } catch let failure as WebAuthn.Failure {
-            return reply(PageContentErrors.error(failure.name, failure.message), nil)
+            return fail(failure.name, failure.message)
         } catch {
-            return reply(PageContentErrors.notAllowed, nil)
+            return fail("NotAllowedError", "This site's passkey request isn't valid.")
         }
         guard let challenge = (body["challenge"] as? String).flatMap(WebAuthn.data(base64URL:)), !challenge.isEmpty else {
             return reply(PageContentErrors.error("TypeError", "The request has no challenge."), nil)
@@ -603,7 +616,6 @@ extension BrowserState {
 
         // A page asks for one passkey at a time; a new request ends the one before.
         pageContentRuntime.cancelPasskeys(tabID: tab.id)
-        let isConditional = type == "get" && body["conditional"] as? Bool == true
         // An old prompt must never complete a replacement request, even if a page reuses an ID.
         let key = UUID().uuidString
         pageContentRuntime.passkeyRequests[key] = PageContentRuntime.PasskeyRequest(
@@ -624,14 +636,16 @@ extension BrowserState {
     private func createPasskey(_ body: [String: Any], requestKey key: String) async {
         guard let request = pageContentRuntime.passkeyRequests[key] else { return }
         let algorithms = ((body["algorithms"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        func fail(_ name: String, _ message: String) {
+            reportPasskeyFailure(message, host: request.rpID, tabID: request.tabID)
+            pageContentRuntime.finish(key, PageContentErrors.error(name, message))
+        }
         guard algorithms.isEmpty || algorithms.contains(WebAuthn.es256) else {
-            return pageContentRuntime.finish(key, PageContentErrors.error(
-                "NotSupportedError", "This site doesn't accept the kind of passkey Aria makes (ES256)."
-            ))
+            return fail("NotSupportedError", "This site doesn't accept the kind of passkey Aria makes (ES256).")
         }
         guard let userHandle = (body["userId"] as? String).flatMap(WebAuthn.data(base64URL:)),
               (1...64).contains(userHandle.count) else {
-            return pageContentRuntime.finish(key, PageContentErrors.error("TypeError", "The account id must be 1 to 64 bytes."))
+            return fail("TypeError", "The site sent an account ID Aria can't use (it must be 1 to 64 bytes).")
         }
         let userName = String(((body["userName"] as? String) ?? "").prefix(256))
         let displayName = String(((body["userDisplayName"] as? String) ?? "").prefix(256))
@@ -639,9 +653,10 @@ extension BrowserState {
 
         let stored = await persistence.loadPasskeys()
         if stored.contains(where: { $0.rpID == request.rpID && exclude.contains($0.id) }) {
-            return pageContentRuntime.finish(key, PageContentErrors.error(
-                "InvalidStateError", "A passkey for this account is already saved in Aria."
-            ))
+            return fail("InvalidStateError", "A passkey for this account is already saved in Aria.")
+        }
+        guard LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+            return fail("NotAllowedError", "Aria protects passkeys with your Mac's login password or Touch ID, and neither is available.")
         }
 
         let account = userName.isEmpty ? displayName : userName
@@ -668,7 +683,7 @@ extension BrowserState {
             lastUsedAt: nil
         )
         if let failure = await persistence.savePasskey(passkey, privateKey: privateKey.rawRepresentation) {
-            return pageContentRuntime.finish(key, PageContentErrors.error("UnknownError", "Aria couldn't save the passkey: \(failure)"))
+            return fail("UnknownError", "Aria couldn't save the passkey: \(failure)")
         }
         passkeys = await persistence.loadPasskeys()
         pageContentRuntime.finish(key, ["credential": WebAuthn.registration(
@@ -690,7 +705,8 @@ extension BrowserState {
         let candidates = stored.filter { $0.rpID == request.rpID && (request.allow.isEmpty || request.allow.contains($0.id)) }
         guard !candidates.isEmpty else {
             pageContentRuntime.finish(key, PageContentErrors.notAllowed)
-            ask(title: "No passkey for \(request.rpID)", message: "Aria doesn't have a passkey saved for this site.",
+            ask(title: "No passkey for \(request.rpID)",
+                message: "Aria can only use passkeys it saved itself. Passkeys in Apple Passwords or on your phone can't be used here. Sign in another way, then add a passkey from Aria.",
                 icon: "person.badge.key", source: "Passkeys",
                 actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], tabID: tab.id,
                 fallback: {}, answer: { _, _ in })
@@ -756,6 +772,21 @@ extension BrowserState {
         await persistence.markPasskeyUsed(id: passkey.id, signCount: 0)
         if let index = passkeys.firstIndex(where: { $0.id == passkey.id }) { passkeys[index].lastUsedAt = Date() }
         pageContentRuntime.finish(key, ["credential": assertion])
+    }
+
+    fileprivate static let passkeyLog = Logger(subsystem: "com.ryankuah.browser", category: "Passkeys")
+
+    /// Says why a site's passkey request stopped, since the page itself usually shows nothing.
+    private func reportPasskeyFailure(_ message: String, host: String, tabID: BrowserTab.ID) {
+        Self.passkeyLog.error("Passkey request failed: \(message, privacy: .public)")
+        let title = host.isEmpty ? "Passkey not saved" : "Passkey for \(host)"
+        let window = tabs.first { $0.id == tabID }?.webView.window
+        ask(title: title, message: message, icon: "person.badge.key", source: "Passkeys",
+            actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], tabID: tabID,
+            fallback: {
+                Self.runPageContentAlert(title: title, message: message, buttons: ["OK"], window: window) { _ in }
+            },
+            answer: { _, _ in })
     }
 
     static func authenticateOwner(reason: String) async -> Bool {

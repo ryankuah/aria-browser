@@ -2,7 +2,7 @@
 
 # Aria
 
-Aria is a native macOS browser you can give your own personality. Start with an edge-hover sidebar, a familiar tab strip, or a blank window. You decide where the page sits, which controls surround it, what opens them, and how much stays on screen while you browse. Each profile can have a different answer.
+Aria is a browser that can take on any personality. Start with a Chrome-style or Arc-style layout, then customize every part of the interface to your preference.
 
 [Download Aria for Mac](https://github.com/ryankuah/aria-browser/releases/latest) · [Build from source](docs/development.md) · [Report an issue](https://github.com/ryankuah/aria-browser/issues)
 
@@ -20,21 +20,17 @@ Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc
 - **Design the contents.** Open a panel to arrange its controls. Lists have editable item templates and sections. Choose which parts belong in a tab, a download, a suggestion or a notification. A list can grow up from its bottom edge or down from its top edge. Select a notification item in Layers to work on that card in isolation.
 - **Make room for the page.** Move and resize the WebView and the window controls. Docked panels can give their space back to the page when they close. Use **⇧** while dragging to snap, **⌘Z** to undo, or **Revert** to discard the draft.
 
+![Moving the Arc sidebar from the left edge to the right and docking it, adding a Home button to its toolbar, moving the notification list to the left, and snapping the WebView beside the sidebar.](docs/media/layout-editing.gif)
+
+[Watch the layout editing demo as an MP4](docs/media/layout-editing.mp4)
+
 ## Customize what appears on websites
 
 Open **Settings → Page Content**. Autofill and Video Controls each have their own compact editor. Changes are saved to the active profile as you make them.
 
 **Autofill layout.** Pick the kind of suggestion you want to edit, such as a saved login or a generated password. A sample input shows where the suggestion will open. Use **Parts** to choose what appears in that row, drag a part to move it, or switch the list above or below the field.
 
-![Moving a saved-login suggestion above and below a sample email field.](docs/media/autofill-layout.gif)
-
-[Watch the Autofill demo as an MP4](docs/media/autofill-layout.mp4)
-
 **Video control layout.** Drag the control on the sample video, or click where you want it. The live control keeps its distance from the nearest video corner as the player resizes. Use **Parts** to choose speed, skip and Picture in Picture actions, and drag a button in the strip below the video to move it. **Undo** and **Reset** apply to each editor separately.
-
-![Placing the playback control on a sample video and seeing its position change.](docs/media/video-control-layout.gif)
-
-[Watch the Video Controls demo as an MP4](docs/media/video-control-layout.mp4)
 
 ## Give each profile a different setup
 
