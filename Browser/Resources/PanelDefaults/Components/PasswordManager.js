@@ -3,7 +3,7 @@
 
 // Quick password panel using Aria's `sdk.passwords` capability.
 // - Passwords stay encrypted in the profile's database; only login metadata is exposed in `state.passwords`.
-// - Aria itself fills sign-in fields and offers to save logins (Settings › Page Content).
+// - Aria itself fills sign-in fields and offers to save logins (set on the WebView in the layout editor; saved logins are at browser://passwords).
 // - Press ⌘⇧P to fill (exact origin match only), copy, add, or delete saved logins.
 
 /** @param {string} rawInput */
@@ -19,6 +19,9 @@ const normalizeSiteOrigin = (rawInput) => {
 };
 
 /** @param {PasswordItem} item @param {boolean} canFill */
+/** How the add-login fields look. */
+const fieldLook = { size: 13, padding: [10, 7], background: "primary/0.07", cornerRadius: 8 };
+
 const credentialRow = (item, canFill) => {
   const siteLabel = item.displayHost || item.origin;
   return row([
@@ -170,31 +173,9 @@ export default defineComponent({
       adding
         ? column([
             text("Add Saved Login", { size: 12, weight: "semibold", color: "secondary" }),
-            textField({
-              bind: "newSite",
-              placeholder: "Origin or site (e.g. https://github.com)",
-              size: 13,
-              padding: [10, 7],
-              background: "primary/0.07",
-              cornerRadius: 8,
-            }),
-            textField({
-              bind: "newUsername",
-              placeholder: "Username or email",
-              size: 13,
-              padding: [10, 7],
-              background: "primary/0.07",
-              cornerRadius: 8,
-            }),
-            textField({
-              bind: "newPassword",
-              placeholder: "Password",
-              secure: true,
-              size: 13,
-              padding: [10, 7],
-              background: "primary/0.07",
-              cornerRadius: 8,
-            }),
+            textField({ ...fieldLook, bind: "newSite", placeholder: "Origin or site (e.g. https://github.com)" }),
+            textField({ ...fieldLook, bind: "newUsername", placeholder: "Username or email" }),
+            textField({ ...fieldLook, bind: "newPassword", placeholder: "Password", secure: true }),
             row([
               spacer(),
               button({

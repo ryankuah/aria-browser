@@ -77,30 +77,50 @@ private final class DirectoryEventWatcher {
 @MainActor
 final class LayoutStore: ObservableObject {
     static let shared = LayoutStore()
-    /// Add-ons a style installs beside the ones its layout places. Chrome style
-    /// edits the address in its toolbar, so it has no floating Omnibox.
-    @Published private(set) var document = LayoutDocument(root: [])
-    @Published private(set) var userComponents: [ComponentDefinition] = []
+    @Published private(set) var document = LayoutDocument(root: []) {
+        didSet {
+            documentRevision &+= 1
+            invalidateCaches()
+        }
+    }
+    @Published private(set) var userComponents: [ComponentDefinition] = [] {
+        didSet {
+            sourcesRevision &+= 1
+            invalidateCaches()
+        }
+    }
     /// Each loaded component's source, by component name.
-    @Published private(set) var sources: [String: String] = [:]
+    @Published private(set) var sources: [String: String] = [:] {
+        didSet {
+            sourcesRevision &+= 1
+        }
+    }
     @Published private(set) var componentErrors: [String: String] = [:]
     @Published private(set) var fileError: String?
+    @Published var migrationNotice: String?
     @Published private(set) var hasConfigReadError = false
     @Published private(set) var hasLoadedComponents = false
     @Published private(set) var directory: URL
     @Published private(set) var isWatchingComponents = false
+    private(set) var documentRevision: UInt64 = 0
+    private(set) var sourcesRevision: UInt64 = 0
+    private(set) var missingBundledFiles: [String] = []
+    private var cachedDefinitionsByName: [String: ComponentDefinition?] = [:]
+    private var cachedActiveComponents: [ComponentDefinition]?
+    private var cachedActiveDefinitions: [ComponentDefinition]?
 
-    /// What shows over web pages: the autofill list and the video control. See `PageContentLayout`.
-    @Published private(set) var pageContent = PageContentLayout.defaultDocument {
-        didSet { renderedPageContent = PageContentLayout.forRendering(pageContent) }
+    private func invalidateCaches() {
+        cachedDefinitionsByName.removeAll(keepingCapacity: true)
+        cachedActiveComponents = nil
+        cachedActiveDefinitions = nil
     }
-    private(set) var renderedPageContent = PageContentLayout.forRendering(PageContentLayout.defaultDocument)
 
     let bundledFiles: [String]
     private let defaults: URL?
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
-    var pageContentURL: URL { directory.appendingPathComponent(PageContentLayout.fileName) }
+    private var legacyPageContentURL: URL { directory.appendingPathComponent(PageContentLayout.legacyFileName) }
     var componentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
+    private var diskWriteTask: Task<Void, Never>?
     private var fileSources: [String: String] = [:]
     private var unreadableFiles: [String] = []
     private var componentTask: Task<Void, Never>?
@@ -119,6 +139,7 @@ final class LayoutStore: ObservableObject {
 
     func switchDirectory(to newDirectory: URL) {
         guard newDirectory != directory else { return }
+        flushPendingSave()
         stopWatchingComponents()
         componentTask?.cancel()
         componentTask = nil
@@ -128,6 +149,7 @@ final class LayoutStore: ObservableObject {
         sources = [:]
         componentErrors = [:]
         fileError = nil
+        migrationNotice = nil
         hasConfigReadError = false
         hasLoadedComponents = false
         directory = newDirectory
@@ -168,7 +190,7 @@ final class LayoutStore: ObservableObject {
     private func loadCurrentDirectory() {
         do {
             guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-            document = try LayoutDocument.read(from: defaults.appendingPathComponent("ui-config.json"))
+            document = try LayoutDocument.read(from: defaults.appendingPathComponent(BrowserStylePreset.arc.fileName))
             try FileManager.default.createDirectory(at: componentsURL, withIntermediateDirectories: true)
             if let types = try? Data(contentsOf: defaults.appendingPathComponent("aria.d.ts")) {
                 try? types.write(to: directory.appendingPathComponent("aria.d.ts"), options: .atomic)
@@ -176,13 +198,17 @@ final class LayoutStore: ObservableObject {
             switch Self.storedConfig(at: configURL) {
             case .version(LayoutDocument.currentVersion):
                 document = try LayoutDocument.read(from: configURL)
-            case .version:
+            case .version(let stored) where LayoutDocument.migratableVersions.contains(stored):
+                try migrate(from: stored)
+            case .version(let stored):
                 // A layout from another version of Aria: start over, keeping the old files as backups.
                 let fm = FileManager.default
-                let backup = directory.appendingPathComponent("Components.backup.\(Int(Date().timeIntervalSince1970))")
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
                 if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: componentsURL, to: backup) }
                 try installComponents()
                 try save(try layout(.arc), allowOverwriteAfterBackup: true)
+                migrationNotice = "Layout v\(stored) wasn’t compatible with v\(LayoutDocument.currentVersion). Your previous layout and Components were backed up to \(backup.lastPathComponent)."
             case .missing:
                 try installComponents()
                 try save(try layout(.arc), allowOverwriteAfterBackup: true)
@@ -194,25 +220,54 @@ final class LayoutStore: ObservableObject {
             fileError = error.localizedDescription
             hasConfigReadError = true
         }
-        pageContent = Self.readPageContent(at: pageContentURL)
         reloadComponents()
         startWatchingComponents()
     }
 
-    /// The saved page content layout, or the default one when there's none, or it's from another version.
-    private static func readPageContent(at url: URL) -> LayoutDocument {
-        guard let data = try? Data(contentsOf: url),
-              let document = try? JSONDecoder().decode(LayoutDocument.self, from: data),
-              (try? document.validate(pageContent: true)) != nil else { return PageContentLayout.defaultDocument }
-        return document
+    /// Brings a layout from an earlier version forward, keeping copies of the layout and the component files
+    /// first. Bundled components whose API changed with v15+ are updated, and legacy `page-content.json`
+    /// panels are folded directly into `WebView.children` in `ui-config.json`.
+    private func migrate(from storedVersion: Int) throws {
+        let fm = FileManager.default
+        let stamp = Int(Date().timeIntervalSince1970)
+        let legacyPage = Self.readLegacyPageContent(at: legacyPageContentURL)
+        guard let old = try? JSONDecoder().decode(LayoutDocument.self, from: Data(contentsOf: configURL)),
+              let migrated = old.migrated(pageContent: legacyPage), (try? migrated.validate()) != nil else {
+            // Couldn't be brought forward: start over, keeping the old files as backups.
+            let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
+            if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: componentsURL, to: backup) }
+            try installComponents()
+            try save(try layout(.arc), allowOverwriteAfterBackup: true)
+            migrationNotice = "Layout v\(storedVersion) couldn’t be migrated automatically and was reset to Arc. Backups were saved in \(backup.lastPathComponent)."
+            return
+        }
+        var replaced: [String] = []
+        if storedVersion < 15 {
+            let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
+            if !fm.fileExists(atPath: backup.path) { try fm.copyItem(at: componentsURL, to: backup) }
+            for file in Self.replacedOnMigration where bundledFiles.contains(file) {
+                guard let bundled = defaults?.appendingPathComponent("Components").appendingPathComponent(file) else { continue }
+                try Data(contentsOf: bundled).write(to: componentsURL.appendingPathComponent(file), options: .atomic)
+                replaced.append(file)
+            }
+            if !replaced.isEmpty {
+                migrationNotice = "Updated \(replaced.joined(separator: ", ")) for the new list provider format. Your previous Components folder was backed up to \(backup.lastPathComponent)."
+            }
+        }
+        try installComponents(for: migrated)
+        try save(migrated, allowOverwriteAfterBackup: true)
     }
 
-    func savePageContent(_ edited: LayoutDocument) throws {
-        try edited.validate(pageContent: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(edited).write(to: pageContentURL, options: .atomic)
-        pageContent = edited
+    /// Bundled component files that use the list API v15 replaced: Suggestions became a list provider, and
+    /// Field steers lists by name.
+    static let replacedOnMigration = ["Field.js", "Suggestions.js"]
+
+    /// Reads a legacy `page-content.json` once during migration to v16.
+    private static func readLegacyPageContent(at url: URL) -> LayoutDocument? {
+        guard let data = try? Data(contentsOf: url),
+              let document = try? JSONDecoder().decode(LayoutDocument.self, from: data),
+              !document.root.isEmpty else { return nil }
+        return document
     }
 
     /// The bundled Arc or Chrome layout.
@@ -286,10 +341,12 @@ final class LayoutStore: ObservableObject {
         reloadComponents()
     }
 
-    /// Installs the bundled components `document` places that aren't installed yet.
+    /// Installs the bundled components `document` places or references as list providers that aren't installed yet.
     func installComponents(for document: LayoutDocument) throws {
         let available = Set(bundledFiles)
-        let needed = Set(document.allNodes.map { "\($0.type).js" } + Self.alwaysInstalled).filter(available.contains)
+        let placed = document.allNodes.map { "\($0.type).js" }
+        let providers = document.allNodes.compactMap { $0.isList ? $0.listSettings.provider.map { "\($0).js" } : nil }
+        let needed = Set(placed + providers + Self.alwaysInstalled).filter(available.contains)
         if !needed.isEmpty { try installComponents(named: needed.sorted()) }
     }
 
@@ -302,6 +359,15 @@ final class LayoutStore: ObservableObject {
         case missing
         case version(Int)
         case unreadable(String)
+
+        /// Unreadable or from another version, so saving mustn't overwrite it.
+        var isProtected: Bool {
+            switch self {
+            case .missing: false
+            case .unreadable: true
+            case .version(let version): version != LayoutDocument.currentVersion
+            }
+        }
     }
 
     private static func storedConfig(at url: URL) -> StoredConfig {
@@ -345,43 +411,71 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    func save(_ edited: LayoutDocument, allowOverwriteAfterBackup: Bool = false) throws {
+    private static let protectedConfigMessage = "ui-config.json couldn’t be read or uses a different version, so Aria didn’t overwrite it. Fix the file or choose Back Up & Replace."
+
+    func save(_ edited: LayoutDocument, allowOverwriteAfterBackup: Bool = false, debounceDisk: Bool = false) throws {
         try edited.validate()
-        let diskState = Self.storedConfig(at: configURL)
-        let isProtected: Bool = {
-            if hasConfigReadError { return true }
-            switch diskState {
-            case .missing:
-                return false
-            case .unreadable:
-                return true
-            case .version(let version):
-                return version != LayoutDocument.currentVersion
-            }
-        }()
-        if isProtected {
-            guard allowOverwriteAfterBackup else {
-                let message = "ui-config.json couldn’t be read or uses a different version, so Aria didn’t overwrite it. Fix the file or choose Back Up & Replace."
-                fileError = message
-                hasConfigReadError = true
-                throw NSError(domain: "Aria.LayoutStore", code: 10, userInfo: [NSLocalizedDescriptionKey: message])
-            }
-            guard backupConfigIfPresent() != nil || !FileManager.default.fileExists(atPath: configURL.path) else {
-                throw CocoaError(.fileWriteUnknown)
+        let needsImmediateDiskCheck = !debounceDisk || hasConfigReadError || allowOverwriteAfterBackup
+        if needsImmediateDiskCheck {
+            if hasConfigReadError || Self.storedConfig(at: configURL).isProtected {
+                guard allowOverwriteAfterBackup else {
+                    fileError = Self.protectedConfigMessage
+                    hasConfigReadError = true
+                    throw NSError(domain: "Aria.LayoutStore", code: 10, userInfo: [NSLocalizedDescriptionKey: Self.protectedConfigMessage])
+                }
+                guard backupConfigIfPresent() != nil || !FileManager.default.fileExists(atPath: configURL.path) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
             }
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(edited).write(to: configURL, options: .atomic)
+        diskWriteTask?.cancel()
+        diskWriteTask = nil
         document = edited
         fileError = nil
         hasConfigReadError = false
+        if debounceDisk {
+            let targetURL = configURL
+            diskWriteTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, let self, self.configURL == targetURL else { return }
+                guard !Self.storedConfig(at: targetURL).isProtected else {
+                    self.fileError = Self.protectedConfigMessage
+                    self.hasConfigReadError = true
+                    return
+                }
+                do {
+                    try self.writeDocumentToDisk(self.document, at: targetURL)
+                } catch {
+                    self.fileError = error.localizedDescription
+                }
+            }
+        } else {
+            try writeDocumentToDisk(edited, at: configURL)
+        }
+    }
+
+    func flushPendingSave() {
+        guard diskWriteTask != nil else { return }
+        diskWriteTask?.cancel()
+        diskWriteTask = nil
+        guard !hasConfigReadError else { return }
+        try? writeDocumentToDisk(document, at: configURL)
+    }
+
+    private func writeDocumentToDisk(_ edited: LayoutDocument, at url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(edited).write(to: url, options: .atomic)
     }
 
     /// What a name opens: a component, something built in, or a panel ("panel:<id>") placed in the layout.
     func definition(for name: String) -> ComponentDefinition? {
-        Self.definition(for: name, in: document, components: userComponents)
-            ?? Self.definition(for: name, in: renderedPageContent, components: userComponents)
+        if let cached = cachedDefinitionsByName[name] {
+            return cached
+        }
+        let resolved = Self.definition(for: name, in: document, components: userComponents)
+        cachedDefinitionsByName[name] = resolved
+        return resolved
     }
 
     /// Looks a name up in `document`, so the editor can find the panels in its draft.
@@ -399,15 +493,25 @@ final class LayoutStore: ObservableObject {
         default:
             if let part = ComponentCatalog.itemParts[name] { return part }
             if name.hasPrefix(LayoutDocument.listPrefix) {
-                return ListSource(rawValue: String(name.dropFirst(LayoutDocument.listPrefix.count))).map(ComponentCatalog.list)
+                let rest = String(name.dropFirst(LayoutDocument.listPrefix.count))
+                if let source = ListSource(rawValue: rest), source != .component { return ComponentCatalog.list(source) }
+                return components.first { $0.type == rest && $0.provider != nil }.map { ComponentCatalog.list(provider: $0) }
             }
             if let id = LayoutDocument.panelID(name) {
                 guard let owner = document.node(id), owner.isPanel else { return nil }
                 return ComponentCatalog.panel(owner)
             }
             if let instance = LayoutDocument.instance(name) {
-                guard let node = document.node(instance.id), node.isInstance, node.type == instance.type,
+                guard let node = document.node(instance.id),
                       let base = components.first(where: { $0.type == instance.type }) else { return nil }
+                // A provider runs once for each list showing it, as "<Provider>#<list id>".
+                if node.isList, node.listSettings.provider == instance.type, base.provider != nil {
+                    var definition = base
+                    definition.type = name
+                    definition.baseType = base.type
+                    return definition
+                }
+                guard node.isInstance, node.type == instance.type else { return nil }
                 return ComponentCatalog.instance(base, node: node)
             }
             return components.first { $0.type == name }
@@ -420,16 +524,34 @@ final class LayoutStore: ObservableObject {
     }
 
     /// Sources to render, by name: each component file, and each instance under its own name.
-    /// An instanced component renders only as its instances.
+    /// An instanced component renders only as its instances, and a provider only for each list showing it.
     nonisolated static func renderSources(_ sources: [String: String], in document: LayoutDocument,
                                           components: [ComponentDefinition]) -> [String: String] {
-        let instanced = Set(components.filter(\.instanced).map(\.type))
+        let instanced = Set(components.filter { $0.instanced || $0.provider != nil }.map(\.type))
         var result = sources.filter { !instanced.contains($0.key) }
         let inRows = rowComponentIDs(in: document)
         for node in document.allNodes where node.isInstance && !inRows.contains(node.id) {
             if let source = sources[node.type] { result[node.name] = source }
         }
+        for (list, provider) in providedLists(in: document, components: components) {
+            if let source = sources[provider.type] { result[providerName(of: list)] = source }
+        }
         return result
+    }
+
+    /// Lists placed showing what a component provides, with that component.
+    nonisolated static func providedLists(in document: LayoutDocument,
+                                          components: [ComponentDefinition]) -> [(list: LayoutNode, provider: ComponentDefinition)] {
+        document.allNodes.compactMap { node in
+            guard node.isList, node.listSettings.source == .component, let name = node.listSettings.provider,
+                  let provider = components.first(where: { $0.type == name && $0.provider != nil }) else { return nil }
+            return (node, provider)
+        }
+    }
+
+    /// The name a list's provider runs under for that list: "<Provider>#<list id>".
+    nonisolated static func providerName(of list: LayoutNode) -> String {
+        LayoutDocument.instanceName(list.listSettings.provider ?? "", list.id)
     }
 
     /// Components placed inside list items. They render only as each row's copy.
@@ -469,6 +591,23 @@ final class LayoutStore: ObservableObject {
         for node in document.allNodes where node.isInstance && !inRows.contains(node.id) {
             if let base = byType[node.type] { result[node.name] = base.resolved(node.props ?? [:]) }
         }
+        // A provider's settings for one list sit on that list.
+        for (list, provider) in providedLists(in: document, components: components) {
+            result[providerName(of: list)] = provider.resolved(list.props ?? [:])
+        }
+        return result
+    }
+
+    /// What each provided list's provider reads from the inputs, by its name for them, by the name it runs under.
+    nonisolated static func providerInputs(in document: LayoutDocument, components: [ComponentDefinition],
+                                           value: (String) -> String) -> [String: [String: AnyJSON]] {
+        var result: [String: [String: AnyJSON]] = [:]
+        for (list, provider) in providedLists(in: document, components: components) {
+            guard let spec = provider.provider else { continue }
+            result[providerName(of: list)] = Dictionary(uniqueKeysWithValues: spec.inputs.map { input in
+                (input.name, AnyJSON(value(spec.input(input.name, in: list.listSettings))))
+            })
+        }
         return result
     }
 
@@ -491,7 +630,10 @@ final class LayoutStore: ObservableObject {
 
     /// Installed component files that are active, and each placed instance.
     var activeComponents: [ComponentDefinition] {
-        userComponents.filter { !$0.instanced && isActive($0) } + instanceDefinitions
+        if let cachedActiveComponents { return cachedActiveComponents }
+        let computed = userComponents.filter { !$0.instanced && isActive($0) } + instanceDefinitions
+        cachedActiveComponents = computed
+        return computed
     }
 
     /// Each placement of an instanced component.
@@ -506,12 +648,21 @@ final class LayoutStore: ObservableObject {
 
     /// Everything that can open, close or take keys right now: active components and placed panels.
     var activeDefinitions: [ComponentDefinition] {
-        activeComponents + panelDefinitions
+        if let cachedActiveDefinitions { return cachedActiveDefinitions }
+        let computed = activeComponents + panelDefinitions
+        cachedActiveDefinitions = computed
+        return computed
     }
 
-    /// Instances placed to show `content`, like the Fields showing the address.
-    func nodes(showing content: String) -> [LayoutNode] {
-        document.allNodes.filter { $0.isInstance && $0.props?["content"]?.string == content }
+    /// Placed components that declare `role` (e.g. `"address"`, `"find"`, `"input"`, `"downloads"`),
+    /// evaluated via their component definition's `roles` rules rather than hardcoded component names.
+    func nodes(withRole role: String) -> [LayoutNode] {
+        document.allNodes.filter { node in
+            guard node.role == .view, !LayoutDocument.builtInTypes.contains(node.type),
+                  let def = userComponents.first(where: { $0.type == node.type }) else { return false }
+            let props = node.props ?? document.props(of: node.type)
+            return def.hasRole(role, props: props)
+        }
     }
 
     /// Lists placed showing `source`.
@@ -519,14 +670,19 @@ final class LayoutStore: ObservableObject {
         document.allNodes.filter { $0.isList && $0.listSettings.source == source }
     }
 
+    /// Lists placed that go by `name`, like "list:Suggestions".
+    func lists(named name: String) -> [LayoutNode] {
+        document.allNodes.filter { $0.isList && $0.listSettings.name == name }
+    }
+
     /// Whether something in the layout answers a command that only components answer: a component
     /// that handles it, or a field or list Aria opens for it.
     func canAnswer(_ command: String) -> Bool {
         if activeComponents.contains(where: { $0.handles[command] != nil }) { return true }
         switch command {
-        case "editAddress": return !nodes(showing: "address").isEmpty
-        case "find": return !nodes(showing: "find").isEmpty
-        case "downloads": return !nodes(showing: "downloads").isEmpty || !lists(of: .downloads).isEmpty
+        case "editAddress": return !nodes(withRole: "address").isEmpty
+        case "find": return !nodes(withRole: "find").isEmpty
+        case "downloads": return !nodes(withRole: "downloads").isEmpty || !lists(of: .downloads).isEmpty
         default: return false
         }
     }
@@ -545,6 +701,7 @@ final class LayoutStore: ObservableObject {
             hasLoadedComponents = true
             return
         }
+        missingBundledFiles = bundledFiles.filter { !FileManager.default.fileExists(atPath: componentsURL.appendingPathComponent($0).path) }
         guard loaded.files != fileSources || loaded.unreadable != unreadableFiles || componentTask == nil else {
             hasLoadedComponents = true
             return
@@ -629,6 +786,7 @@ final class ScriptSandbox {
     static let shared = ScriptSandbox()
     private let engine: WKWebView
     private let ready: Task<Void, Error>
+    private var didSendWorkerCode = false
 
     init() {
         let config = WKWebViewConfiguration()
@@ -648,8 +806,36 @@ final class ScriptSandbox {
     func run(_ jobs: [[String: Any]]) async throws -> [[String: String]] {
         try await ready.value
         guard !jobs.isEmpty else { return [] }
-        let result = try await engine.callAsyncJavaScript(Self.evaluate, arguments: ["jobs": jobs],
-                                                          in: nil, contentWorld: .defaultClient)
+
+        // Deduplicate component source strings across jobs in this batch (e.g. 20 Button instances share 1 string).
+        var sourceIndexByText: [String: Int] = [:]
+        var uniqueSources: [String] = []
+        var packedJobs: [[String: Any]] = []
+        packedJobs.reserveCapacity(jobs.count)
+        for var job in jobs {
+            if let source = job["source"] as? String {
+                let index: Int
+                if let existing = sourceIndexByText[source] {
+                    index = existing
+                } else {
+                    index = uniqueSources.count
+                    uniqueSources.append(source)
+                    sourceIndexByText[source] = index
+                }
+                job.removeValue(forKey: "source")
+                job["sourceIndex"] = index
+            }
+            packedJobs.append(job)
+        }
+
+        let codeArg = didSendWorkerCode ? "" : Self.workerCode
+        let result = try await engine.callAsyncJavaScript(
+            Self.evaluate,
+            arguments: ["jobs": packedJobs, "sources": uniqueSources, "workerCode": codeArg],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        didSendWorkerCode = true
         guard let rows = result as? [[String: String]] else { throw CocoaError(.coderInvalidValue) }
         return rows
     }
@@ -671,418 +857,22 @@ final class ScriptSandbox {
         }
     }
 
-    // Kept free of backticks and dollar-brace, since it sits inside a template literal.
-    private static let evaluate = #"""
-    const code = `
-    "use strict";
-    const SECTIONS = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords", "console", "notices", "address"];
-    const prop = {
-      number: (value = 0, options = {}) => ({ kind: "number", default: value, ...options }),
-      choice: (options, value, extra = {}) => ({ kind: "choice", options, default: value ?? options[0], ...extra }),
-      toggle: (value = false, options = {}) => ({ kind: "toggle", default: value, ...options }),
-      text: (value = "", options = {}) => ({ kind: "text", default: value, ...options }),
-    };
-    const hover = (options = {}) => ({ kind: "hover", edge: "left", size: 6, ...options });
-    const button = (options = {}) => ({ kind: "button", ...options });
-    const shortcut = keys => ({ kind: "shortcut", keys: String(keys) });
-    const when = test => ({ kind: "when", test });
-    const stack = kind => (children = [], options = {}) => ({ kind, children, ...options });
-    const piece = kind => (options = {}) => ({ kind, ...options });
-    const target = kind => name => ({ kind, target: name == null ? "" : String(name) });
-    const makeAction = (kind, name, arg) => {
-      const out = { kind, target: name == null ? "" : String(name) };
-      if (arg !== undefined) out.arg = arg;
-      return out;
-    };
-    const codeString = code => typeof code === "function" ? "(" + code.toString() + ")(typeof aria !== 'undefined' ? aria : undefined);" : String(code ?? "");
-    const makeSDK = emit => Object.freeze({
-      downloads: Object.freeze({
-        open: id => emit("command", "openDownload", String(id)),
-        reveal: id => emit("command", "revealDownload", String(id)),
-        cancel: id => emit("command", "cancelDownload", String(id)),
-        retry: id => emit("command", "retryDownload", String(id)),
-        copyPath: id => emit("command", "copyDownloadPath", String(id)),
-        copySource: id => emit("command", "copyDownloadSource", String(id)),
-        openFolder: () => emit("command", "openDownloadsFolder"),
-        toggle: () => emit("command", "downloads"),
-      }),
-      history: Object.freeze({
-        open: () => emit("command", "history"),
-        refresh: limit => emit("command", "refreshHistory", limit == null ? undefined : Number(limit)),
-      }),
-      tabs: Object.freeze({
-        new: address => emit("command", "newTab", address == null ? undefined : String(address)),
-        open: address => emit("openTab", String(address)),
-        close: id => emit("command", "closeTab", id == null ? undefined : String(id)),
-        reopen: () => emit("command", "reopenTab"),
-        select: id => emit("command", "selectTab", String(id)),
-        selectItem: index => emit("command", "selectItem", Number(index)),
-        move: (id, before) => emit("command", "moveTab", before == null ? { id: String(id) } : { id: String(id), before: String(before) }),
-        mute: id => emit("command", "muteTab", id == null ? undefined : String(id)),
-        bookmark: id => emit("command", "bookmarkTab", id == null ? undefined : String(id)),
-        unpin: id => emit("command", "unpinTab", String(id)),
-      }),
-      bookmarks: Object.freeze({
-        open: id => emit("command", "openBookmark", String(id)),
-        edit: id => emit("command", "editBookmark", String(id)),
-        copy: id => emit("command", "copyBookmark", String(id)),
-        remove: id => emit("command", "removeBookmark", String(id)),
-      }),
-      page: Object.freeze({
-        navigate: address => emit("navigate", String(address)),
-        back: () => emit("command", "back"),
-        forward: () => emit("command", "forward"),
-        reload: () => emit("command", "reload"),
-        stop: () => emit("command", "stop"),
-        retry: () => emit("command", "retry"),
-        zoomIn: () => emit("command", "zoomIn"),
-        zoomOut: () => emit("command", "zoomOut"),
-        resetZoom: () => emit("command", "resetZoom"),
-        copyLink: () => emit("command", "copyLink"),
-        togglePermission: kind => emit("command", "togglePermission", String(kind)),
-        find: (query, options) => emit("command", "find", query === undefined ? undefined : (options ? { query: String(query), backwards: Boolean(options.backwards) } : String(query))),
-        findNext: () => emit("command", "findNext"),
-        findPrevious: () => emit("command", "findPrevious"),
-        clearFind: () => emit("command", "clearFind"),
-        editAddress: () => emit("command", "editAddress"),
-        eval: (code, tabId) => emit("command", "evalPage", tabId == null ? { code: codeString(code) } : { code: codeString(code), tabId: String(tabId) }),
-      }),
-      profiles: Object.freeze({
-        switch: id => emit("command", "switchProfile", String(id)),
-        open: () => emit("command", "openProfiles"),
-      }),
-      db: Object.freeze({
-        refresh: () => emit("command", "refreshDatabase"),
-        query: (id, sql, params, limit) => {
-          const payload = { id: String(id), sql: String(sql) };
-          if (Array.isArray(params)) payload.params = json(params);
-          if (limit != null) payload.limit = Number(limit);
-          return emit("command", "queryDatabase", payload);
-        },
-        exec: (sql, params, refreshQueryId) => {
-          const payload = { sql: String(sql) };
-          if (Array.isArray(params)) payload.params = json(params);
-          if (refreshQueryId != null) payload.refreshQueryId = String(refreshQueryId);
-          return emit("command", "executeDatabase", payload);
-        },
-        clearQuery: id => emit("command", "clearDatabaseQuery", String(id)),
-        set: (namespace, key, value) => emit("command", "setDatabaseKV", { namespace: String(namespace), key: String(key), value: json(value) }),
-        remove: (namespace, key) => emit("command", "removeDatabaseKV", { namespace: String(namespace), key: String(key) }),
-        clear: namespace => emit("command", "clearDatabaseKV", String(namespace)),
-        setSetting: (key, value) => emit("command", "setDatabaseSetting", { key: String(key), value: String(value ?? "") }),
-        openFolder: () => emit("command", "openDatabaseFolder"),
-      }),
-      passwords: Object.freeze({
-        refresh: () => emit("command", "refreshPasswords"),
-        save: payload => emit("command", "savePassword", json(payload)),
-        fill: id => emit("command", "fillPassword", String(id)),
-        copyPassword: id => emit("command", "copyPassword", String(id)),
-        copyUsername: id => emit("command", "copyPasswordUsername", String(id)),
-        remove: id => emit("command", "deletePassword", String(id)),
-      }),
-      settings: Object.freeze({
-        open: section => emit("command", "settings", section == null ? undefined : String(section)),
-        toggleQuick: () => emit("command", "quickSettings"),
-        setBezelStyle: id => emit("command", "setBezelStyle", String(id)),
-        setSearchEngine: id => emit("command", "setSearchEngine", String(id)),
-        makeDefaultBrowser: () => emit("command", "makeDefaultBrowser"),
-      }),
-      console: Object.freeze({
-        toggle: () => emit("command", "console"),
-        clear: () => emit("command", "clearConsole"),
-        copy: () => emit("command", "copyConsole"),
-      }),
-      notices: Object.freeze({
-        show: options => {
-          const o = options && typeof options === "object" ? options : { title: String(options ?? "") };
-          const payload = {
-            id: o.id == null ? undefined : String(o.id),
-            title: String(o.title ?? ""),
-            message: String(o.message ?? ""),
-            icon: o.icon == null ? undefined : String(o.icon),
-            status: o.status == null ? undefined : String(o.status),
-            duration: o.duration == null ? undefined : Number(o.duration),
-            source: o.source == null ? undefined : String(o.source),
-          };
-          if (Array.isArray(o.actions)) {
-            payload.actions = o.actions.filter(Boolean).map((item, idx) => {
-              const rawAction = item.action;
-              let actions;
-              if (rawAction != null) {
-                const list = Array.isArray(rawAction) ? rawAction : [rawAction];
-                actions = list.filter(a => a != null).map(a => {
-                  if (typeof a === "function") throw Error("Notice button actions must be SDK action objects (like sdk.db.set(...) or open(...)), not functions.");
-                  return action(a, []);
-                });
-              }
-              return {
-                id: item.id == null ? String(idx) : String(item.id),
-                label: String(item.label ?? ""),
-                primary: Boolean(item.primary),
-                destructive: Boolean(item.destructive),
-                actions,
-              };
-            });
-          }
-          return emit("command", "showNotice", json(payload));
-        },
-        dismiss: id => emit("command", "dismissNotice", String(id)),
-        respond: (id, actionId) => emit("command", "respondNotice", { id: String(id), actionId: String(actionId) }),
-        clear: () => emit("command", "clearNotices"),
-      }),
-      clipboard: Object.freeze({
-        copy: text => emit("command", "copy", String(text ?? "")),
-      }),
-      window: Object.freeze({
-        customize: () => emit("command", "customize"),
-        setAccent: (hex, tabId) => emit("command", "setAccent", tabId == null ? (hex == null ? null : String(hex)) : { color: hex == null ? null : String(hex), tabId: String(tabId) }),
-      }),
-      components: Object.freeze({
-        open: name => emit("open", name),
-        close: name => emit("close", name),
-        toggle: name => emit("toggle", name),
-      }),
-      address: Object.freeze({
-        edit: text => emit("command", "editAddress", text == null ? undefined : String(text)),
-        type: text => emit("command", "typeAddress", text == null ? undefined : String(text)),
-        select: index => emit("command", "selectAddressSuggestion", index == null ? undefined : Number(index)),
-        key: name => emit("command", "addressKey", String(name)),
-        submit: text => emit("command", "submitAddress", text == null ? undefined : String(text)),
-        blur: () => emit("command", "blurAddress"),
-        end: () => emit("command", "endAddress"),
-      }),
-    });
-    const sdk = makeSDK(makeAction);
-    const api = {
-      prop, hover, button, shortcut, when, sdk,
-      row: stack("row"), column: stack("column"), layers: stack("layers"),
-      scroll: (children = [], options = {}) => ({ kind: "scroll", children, direction: "column", ...options }),
-      spacer: piece("spacer"), divider: piece("divider"),
-      text: (value, options = {}) => ({ kind: "text", text: String(value), ...options }),
-      icon: (name, options = {}) => ({ kind: "icon", icon: String(name), ...options }),
-      favicon: (src, options = {}) => ({ kind: "favicon", src: src == null ? "" : String(src), ...options }),
-      progress: (value, options = {}) => ({ kind: "progress", ...(value == null ? {} : { value: Number(value) }), ...options }),
-      textField: (options = {}) => ({ kind: "textField", ...options }),
-      switchControl: (options = {}) => ({ kind: "switch", ...options }),
-      dragRegion: piece("dragRegion"),
-      open: target("open"), close: target("close"), toggle: target("toggle"),
-      run: (command, arg) => ({ kind: "command", target: String(command), arg }),
-      set: (key, value) => ({ kind: "set", target: String(key), arg: value }),
-      openTab: address => ({ kind: "openTab", target: String(address) }),
-      navigate: address => ({ kind: "navigate", target: String(address) }),
-      defineComponent: spec => spec,
-    };
-    function load(source) {
-      const body = source.replace(/^\\s*export\\s+default\\s+/m, "return ");
-      const spec = Function(...Object.keys(api), '"use strict";\\n' + body)(...Object.values(api));
-      if (!spec || typeof spec !== "object" || typeof spec.name !== "string") throw Error("Export defineComponent({ name: ... }).");
-      const activate = spec.activate ?? [];
-      if (!Array.isArray(activate) || activate.some(item => !item || typeof item.kind !== "string")) {
-        throw Error("activate is a list made with hover(), shortcut() and when().");
-      }
-      return { ...spec, activate };
-    }
-    function json(value) {
-      if (value === undefined) return null;
-      return JSON.parse(JSON.stringify(value));
-    }
-    function specAction(value, path) {
-      if (value == null) return undefined;
-      if (typeof value === "function") return { kind: "fn", target: path };
-      return action(value, []);
-    }
-    function specActions(map, prefix) {
-      if (map == null) return undefined;
-      if (typeof map !== "object") throw Error(prefix + " maps names to actions.");
-      const out = {};
-      for (const [key, value] of Object.entries(map)) out[key] = specAction(value, prefix + "/" + key);
-      return out;
-    }
-    function specPageScripts(list) {
-      if (list == null) return undefined;
-      if (!Array.isArray(list)) throw Error("pageScripts is a list of { matches, runAt, frames, code }.");
-      return list.map((item, index) => {
-        if (!item || typeof item !== "object") throw Error("pageScripts[" + index + "] must be an object.");
-        const matches = item.matches == null ? undefined : (Array.isArray(item.matches) ? item.matches.map(String) : [String(item.matches)]);
-        return {
-          id: item.id == null ? undefined : String(item.id),
-          matches,
-          runAt: item.runAt == null ? undefined : String(item.runAt),
-          frames: item.frames == null ? undefined : String(item.frames),
-          code: codeString(item.code),
-        };
-      });
-    }
-    function describe(spec) {
-      const props = Object.entries(spec.props ?? {}).map(([name, p]) => ({ name, ...p }));
-      const activate = spec.activate.map(({ test, ...rest }) => rest);
-      if (spec.uses != null && !Array.isArray(spec.uses)) throw Error("uses is a list, like [\\"tabs\\", \\"page\\"].");
-      if (spec.local != null && typeof spec.local !== "object") throw Error("local is an object of starting values.");
-      if (spec.presets != null && !Array.isArray(spec.presets)) throw Error("presets is a list of { title, props }.");
-      return { ...spec, props, activate,
-               presets: spec.presets == null ? undefined : json(spec.presets),
-               keys: specActions(spec.keys, "keys"), handles: specActions(spec.handles, "handles"),
-               pageScripts: specPageScripts(spec.pageScripts),
-               onPageEvent: specActions(spec.onPageEvent, "onPageEvent"),
-               onOpen: specAction(spec.onOpen, "onOpen"), onClose: specAction(spec.onClose, "onClose"),
-               uses: spec.uses == null ? undefined : spec.uses.map(String),
-               local: spec.local == null ? undefined : json(spec.local),
-               hasRender: typeof spec.render === "function" };
-    }
-    function padding(value) {
-      if (typeof value === "number") return [value, value];
-      if (Array.isArray(value) && value.length === 2) return value.map(Number);
-      throw Error("padding is a number or [horizontal, vertical].");
-    }
-    function action(value, fns) {
-      if (typeof value === "function") { fns.push(value); return { kind: "fn", target: "", index: fns.length - 1 }; }
-      if (typeof value === "string") return { kind: "command", target: value };
-      if (value && typeof value.kind === "string") {
-        const out = { kind: value.kind, target: String(value.target ?? "") };
-        if (value.arg !== undefined) out.arg = json(value.arg);
-        return out;
-      }
-      throw Error("An action is a command name, run(), set(), open(), close(), toggle() or a function.");
-    }
-    const stringKeys = ["text", "icon", "label", "help", "style", "align", "direction", "color", "background",
-      "hoverBackground", "border", "drag", "weight", "truncate", "bind", "placeholder", "src", "followEnd"];
-    const numberKeys = ["spacing", "size", "width", "height", "badge", "minWidth", "maxWidth", "minHeight", "maxHeight",
-      "cornerRadius", "opacity", "lineLimit", "value", "focusKey"];
-    const boolKeys = ["grow", "enabled", "active", "hoverGroup", "showOnHover", "monospaced", "autofocus", "selectAll", "secure",
-      "on", "indicators"];
-    const actionKeys = ["action", "onDrop", "onSubmit", "onChange", "onFocus", "onBlur"];
-    function menuItem(item, fns) {
-      if (item === "divider") return { divider: true };
-      if (!item || typeof item !== "object") throw Error("A menu item is { label, action } or \\"divider\\".");
-      const out = { label: String(item.label ?? "") };
-      if (item.icon != null) out.icon = String(item.icon);
-      if (item.action != null) out.action = action(item.action, fns);
-      if (item.destructive != null) out.destructive = Boolean(item.destructive);
-      if (item.enabled != null) out.enabled = Boolean(item.enabled);
-      return out;
-    }
-    function tree(node, fns) {
-      if (node == null || node === false || node === true) return null;
-      if (typeof node === "string" || typeof node === "number") return { kind: "text", text: String(node) };
-      if (Array.isArray(node)) return { kind: "column", children: node.flat(Infinity).map(child => tree(child, fns)).filter(Boolean) };
-      if (typeof node !== "object" || typeof node.kind !== "string") throw Error("render returned something that isn't a piece.");
-      const out = { kind: node.kind };
-      for (const key of stringKeys) if (node[key] != null) out[key] = String(node[key]);
-      for (const key of numberKeys) {
-        const value = Number(node[key]);
-        if (node[key] != null && Number.isFinite(value)) out[key] = value;
-      }
-      for (const key of boolKeys) if (node[key] != null) out[key] = Boolean(node[key]);
-      for (const key of actionKeys) if (node[key] != null) out[key] = action(node[key], fns);
-      if (node.onKey != null) {
-        out.onKey = {};
-        for (const [key, value] of Object.entries(node.onKey)) if (value != null) out.onKey[key] = action(value, fns);
-      }
-      if (node.menu != null) out.menu = [node.menu].flat(Infinity).filter(item => item != null && item !== false).map(item => menuItem(item, fns));
-      if (node.padding != null) out.padding = padding(node.padding);
-      if (node.popover != null) out.popover = [tree(node.popover, fns)].filter(Boolean);
-      if (node.dropdown != null && node.dropdown !== false) out.dropdown = [tree(node.dropdown, fns)].filter(Boolean);
-      if (node.children != null) out.children = [node.children].flat(Infinity).map(child => tree(child, fns)).filter(Boolean);
-      return out;
-    }
-    function render(spec, data, fns) {
-      if (typeof spec.render !== "function") {
-        if (spec.opensAs === "none" || typeof spec.items === "function") return null;
-        throw Error("render must be a function.");
-      }
-      return tree(spec.render(Object.freeze({ ...data.props }), data.state, data.local), fns);
-    }
-    function freeze(value) {
-      if (value && typeof value === "object" && !Object.isFrozen(value)) {
-        for (const key of Object.keys(value)) freeze(value[key]);
-        Object.freeze(value);
-      }
-      return value;
-    }
-    // Parts of the state a component didn't ask for explain how to get them.
-    function makeState(raw) {
-      const state = { ...(raw ?? {}) };
-      for (const name of SECTIONS) {
-        if (name in state) continue;
-        Object.defineProperty(state, name, { enumerable: false, get() {
-          throw Error("state." + name + " needs uses: [\\"" + name + "\\"] in the component's file.");
-        } });
-      }
-      return freeze(state);
-    }
-    function specFunction(spec, path) {
-      const [group, key] = path.split(/\\/(.*)/s);
-      const found = key === undefined ? spec[group] : (spec[group] ?? {})[key];
-      if (typeof found !== "function") throw Error(path + " is no longer a function.");
-      return found;
-    }
-    onmessage = ({ data }) => {
-      // Answers carry the job's number, so the runner can tell them from anything left over from an earlier job.
-      const postMessage = message => globalThis.postMessage({ ...message, seq: data.seq });
-      try {
-        const spec = load(data.source);
-        const state = makeState(data.state);
-        const local = freeze({ ...(data.local ?? {}) });
-        if (data.mode === "describe") {
-          postMessage({ value: JSON.stringify(describe(spec)) });
-        } else if (data.mode === "render") {
-          const conditions = spec.activate.filter(item => item.kind === "when").map(item => {
-            if (typeof item.test !== "function") throw Error("when() takes a function.");
-            const result = item.test(state, local);
-            if (typeof result !== "boolean") throw Error("A when() function must return true or false.");
-            return result;
-          });
-          const rendered = render(spec, { ...data, state, local }, []);
-          let items;
-          if (typeof spec.items === "function") {
-            const listed = spec.items(Object.freeze({ ...data.props }), state, local);
-            if (!Array.isArray(listed)) throw Error("items must return a list.");
-            items = json(listed);
-          }
-          postMessage({ value: JSON.stringify({ tree: rendered, conditions, items }) });
-        } else {
-          let fn;
-          if (data.path != null) {
-            fn = specFunction(spec, data.path);
-          } else {
-            const fns = [];
-            // Recreate the closures behind the displayed rows, even if browser
-            // state has already moved on. The callback itself sees current state.
-            const snapshot = data.snapshot;
-            render(spec, { ...snapshot, state: makeState(snapshot.state), local: freeze(snapshot.local) }, fns);
-            fn = fns[data.index];
-            if (typeof fn !== "function") throw Error("That button's function no longer exists.");
-          }
-          const commands = [];
-          const now = { ...local };
-          const push = (kind, target, arg) => {
-            const out = { kind, target: target == null ? "" : String(target) };
-            if (arg !== undefined) out.arg = json(arg);
-            commands.push(out);
-          };
-          const setOne = (key, value) => { now[key] = value; push("set", key, value); };
-          const aria = {
-            ...makeSDK(push),
-            open: name => push("open", name), close: name => push("close", name), toggle: name => push("toggle", name),
-            run: (command, arg) => push("command", command, arg),
-            openTab: address => push("openTab", address), navigate: address => push("navigate", address),
-            set: (key, value) => {
-              if (key && typeof key === "object") { for (const [k, v] of Object.entries(key)) setOne(k, v); }
-              else setOne(String(key), value);
-            },
-            find: (query, options = {}) => push("command", "find", { query: String(query ?? ""), backwards: Boolean(options.backwards) }),
-            copy: text => push("command", "copy", String(text ?? "")),
-          };
-          fn(aria, state, now, data.event === undefined ? null : data.event, Object.freeze({ ...(data.props ?? {}) }));
-          postMessage({ value: JSON.stringify(commands) });
+    /// Loaded once from `PanelDefaults/sandbox-prelude.js` so the worker SDK lives in a real, syntax-checked JS file.
+    private static let workerCode: String = {
+        guard let url = Bundle.main.url(forResource: "PanelDefaults", withExtension: nil)?
+            .appendingPathComponent("sandbox-prelude.js"),
+              let source = try? String(contentsOf: url, encoding: .utf8) else {
+            return ""
         }
-      } catch (error) { postMessage({ error: String(error) }); }
-    };
-    postMessage({ready: true});`;
+        return source
+    }()
+
+    private static let evaluate = #"""
+    if (!globalThis.__ariaSandbox && !workerCode) throw Error("Missing sandbox-prelude.js resource.");
     // Workers stay warm between runs: starting one and loading the SDK costs more than most renders.
     // Each component instance (with its row copies) gets its own worker, so components never share globals.
     const pool = globalThis.__ariaSandbox ??= {
-      url: URL.createObjectURL(new Blob([code], {type: "text/javascript"})), workers: new Map(), seq: 0,
+      url: URL.createObjectURL(new Blob([workerCode], {type: "text/javascript"})), workers: new Map(), seq: 0,
     };
     const LIMIT = 64;
     function retire(key, entry, error) {
@@ -1146,8 +936,13 @@ final class ScriptSandbox {
       pump(key, entry);
     }
     return await Promise.all(jobs.map(job => new Promise(resolve => {
-      const key = String(job.id).split("@")[0] + "\u0000" + String(job.source ?? "");
-      enqueue(key, { job, resolve: result => resolve({ id: job.id, ...result }) });
+      const source = job.sourceIndex != null ? String(sources[job.sourceIndex] ?? "") : String(job.source ?? "");
+      const payload = { ...job, source };
+      delete payload.sourceIndex;
+      const key = job.mode === "describe"
+        ? "__describe__"
+        : String(job.id).split("@")[0] + "\u0000" + source;
+      enqueue(key, { job: payload, resolve: result => resolve({ id: job.id, ...result }) });
     })));
     """#
 }
@@ -1160,16 +955,14 @@ struct RuntimeState: Equatable, Sendable {
     var sections: [String: AnyJSON] = [:]
 
     /// What a component that uses `sections` sees.
-    /// Scopes `db.kv` to the requesting component's own namespace so add-ons cannot read each other's KV data.
+    /// Scopes `db.kv` to the requesting component's exact base-type namespace so add-ons cannot read each other's KV data.
     func slice(_ uses: Set<String>, componentName: String? = nil) -> [String: AnyJSON] {
         var filtered = sections.filter { uses.contains($0.key) }
         if let componentName,
            case .object(var dbObj) = filtered["db"],
            case .object(let allKV) = dbObj["kv"] {
-            let allowedLower = componentName.lowercased()
-            let scoped = allKV.filter { ns, _ in
-                ns == componentName || ns.lowercased() == allowedLower
-            }
+            let baseName = LayoutDocument.baseType(componentName)
+            let scoped = allKV.filter { ns, _ in ns == baseName }
             dbObj["kv"] = .object(scoped)
             filtered["db"] = .object(dbObj)
         }
@@ -1185,6 +978,8 @@ struct RenderInput: Equatable {
     var state: RuntimeState
     /// The row each copy of a component inside a list item shows, by the copy's name.
     var rows: [String: AnyJSON] = [:]
+    /// What each list's provider reads from the inputs, by the name it runs under for that list.
+    var inputs: [String: [String: AnyJSON]] = [:]
 }
 
 /// Renders component files, keeps each one's own state, and tracks which are open.
@@ -1215,12 +1010,14 @@ final class ComponentRuntime: ObservableObject {
     private var rendered: [String: Inputs] = [:]
     private var loop: Task<Void, Never>?
     private var dirty = false
+    private let decoder = JSONDecoder()
 
     private struct Inputs: Equatable {
         var source: String
         var props: [String: JSONValue]
         var local: [String: AnyJSON]
         var state: [String: AnyJSON]
+        var input: [String: AnyJSON] = [:]
     }
 
     private struct Rendered: Decodable {
@@ -1274,16 +1071,18 @@ final class ComponentRuntime: ObservableObject {
     private func inputs(_ name: String, _ input: RenderInput) -> Inputs? {
         guard let source = input.sources[name] else { return nil }
         var state = input.state.slice(definition(LayoutDocument.baseType(name))?.uses ?? [],
-                                      componentName: LayoutDocument.rowBase(name))
+                                      componentName: LayoutDocument.baseType(name))
         if let row = input.rows[name] { state["item"] = row }
-        return Inputs(source: source, props: input.props[name] ?? [:], local: localState(name), state: state)
+        return Inputs(source: source, props: input.props[name] ?? [:], local: localState(name), state: state,
+                      input: input.inputs[name] ?? [:])
     }
 
     private func job(_ name: String, _ inputs: Inputs, mode: String) -> [String: Any] {
         ["id": name, "source": inputs.source, "mode": mode,
          "state": inputs.state.mapValues(\.foundation),
          "props": inputs.props.mapValues(\.foundation),
-         "local": inputs.local.mapValues(\.foundation)]
+         "local": inputs.local.mapValues(\.foundation),
+         "input": inputs.input.mapValues(\.foundation)]
     }
 
     private func renderChanged(_ input: RenderInput) async {
@@ -1312,7 +1111,7 @@ final class ComponentRuntime: ObservableObject {
                 items[name] = nil
                 if let value = row["value"] {
                     do {
-                        let result = try JSONDecoder().decode(Rendered.self, from: Data(value.utf8))
+                        let result = try decoder.decode(Rendered.self, from: Data(value.utf8))
                         trees[name] = result.tree ?? Piece(kind: "column")
                         conditions[name] = result.conditions.contains(true)
                         items[name] = result.items

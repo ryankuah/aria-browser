@@ -36,7 +36,7 @@ enum WebAuthn {
     }
 
     /// The relying party a page may use: its own host or a parent domain of it, but never a public suffix.
-    static func relyingParty(_ requested: String?, host: String) throws -> String {
+    static func relyingParty(_ requested: String?, host: String) async throws -> String {
         let host = host.lowercased()
         guard let requested, !requested.isEmpty else { return host }
         let rpID = requested.lowercased()
@@ -47,7 +47,9 @@ enum WebAuthn {
         guard host == rpID || host.hasSuffix("." + rpID) else {
             throw Failure.security("The relying party ID isn't a registrable domain suffix of the page's origin.")
         }
-        guard rpID == host || (!host.allSatisfy { $0.isNumber || $0 == "." } && PublicSuffixList.allowsParent(rpID)) else {
+        if rpID == host { return rpID }
+        guard !host.allSatisfy({ $0.isNumber || $0 == "." }),
+              await PublicSuffixList.allowsParent(rpID) else {
             throw Failure.security("The relying party ID is a public suffix.")
         }
         return rpID
@@ -221,11 +223,12 @@ enum CBOR {
 /// Parent RP IDs must sit below both registry and private hosting boundaries.
 /// The bundled list includes exact rules, wildcard rules and their exceptions.
 enum PublicSuffixList {
-    private static let rules: Set<String>? = {
+    private static let loadTask: Task<Set<String>?, Never> = Task.detached(priority: .userInitiated) {
         guard let url = Bundle.main.url(forResource: "public_suffix_list", withExtension: "dat"),
               let source = try? String(contentsOf: url, encoding: .utf8),
               source.contains("// ===END PRIVATE DOMAINS===") else { return nil }
         var result = Set<String>()
+        result.reserveCapacity(11_000)
         for line in source.split(whereSeparator: \.isNewline) where !line.hasPrefix("//") {
             let rule = String(line)
             let prefix = rule.hasPrefix("*.") ? "*." : (rule.hasPrefix("!") ? "!" : "")
@@ -239,11 +242,12 @@ enum PublicSuffixList {
             }
         }
         return result
-    }()
+    }
 
-    static func allowsParent(_ domain: String) -> Bool {
+    static func allowsParent(_ domain: String) async -> Bool {
         let labels = domain.components(separatedBy: ".")
-        guard let rules, labels.count >= 2, labels.allSatisfy({ !$0.isEmpty }) else { return false }
+        guard labels.count >= 2, labels.allSatisfy({ !$0.isEmpty }),
+              let rules = await loadTask.value else { return false }
         if rules.contains("!" + domain) { return true }
         return !rules.contains(domain) && !rules.contains("*." + labels.dropFirst().joined(separator: "."))
     }

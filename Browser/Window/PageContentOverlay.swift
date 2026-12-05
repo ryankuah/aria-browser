@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The autofill list and the video control, drawn over the page with the page content layout
-/// (Settings › Page Content). Pages only say where the field or video is; Aria draws the rest.
+/// (edited inside the WebView in the layout editor). Pages only say where the field or video is; Aria draws the rest.
 struct PageContentOverlayLayer: View {
     let document: LayoutDocument
     let autofill: AutofillOverlay?
@@ -18,12 +18,16 @@ struct PageContentOverlayLayer: View {
     let onHover: (_ panel: String, _ isHovered: Bool) -> Void
 
     var body: some View {
+        let videoPlaced = videoPlacement
         ZStack(alignment: .topLeading) {
             Color.clear.allowsHitTesting(false)
+            ForEach(pageOverlayPlacements, id: \.panel.id) { placed in
+                panel(placed)
+            }
             if let placed = autofillPlacement {
                 panel(placed)
             }
-            if let placed = videoPlacement {
+            if let placed = videoPlaced {
                 panel(placed)
                     .transition(.opacity)
             }
@@ -33,7 +37,12 @@ struct PageContentOverlayLayer: View {
         .overlayPreferenceValue(PieceDropdownKey.self) { dropdowns in
             PieceDropdownLayer(dropdowns: dropdowns, environment: environment)
         }
-        .animation(.easeOut(duration: 0.14), value: videoPlacement != nil)
+        .animation(.easeOut(duration: 0.14), value: videoPlaced != nil)
+    }
+
+    private var pageOverlayPlacements: [PageContentLayout.Placed] {
+        guard tabID != nil else { return [] }
+        return PageContentLayout.pageOverlays(document, page: webRect, window: size, natural: natural)
     }
 
     private var autofillPlacement: PageContentLayout.Placed? {

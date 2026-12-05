@@ -31,6 +31,7 @@ final class PageContentRuntime {
     /// The frame each page content script runs in, by the token it sends.
     fileprivate var frames: [String: WKFrameInfo] = [:]
     fileprivate var autofillTicket = 0
+    fileprivate var cachedOriginLogins: (origin: String, logins: [StoredLoginCredential])?
     fileprivate var autofillHide: Task<Void, Never>?
     fileprivate var videoHide: Task<Void, Never>?
     fileprivate var isPointerOverAutofill = false
@@ -162,12 +163,21 @@ extension BrowserState {
     }
 
     private func adoptPageContentSettings(_ settings: PageContentSettings) {
-        guard settings != pageContentSettings else { return }
+        let previous = pageContentSettings
+        guard settings != previous else { return }
         pageContentSettings = settings
         if !settings.passkeysEnabled {
             for tab in tabs { pageContentRuntime.cancelPasskeys(tabID: tab.id) }
         }
-        applyPageScriptsToOpenTabs()
+        // Only rebuild WKUserScripts on open tabs when passkeys injection changes or non-speed settings change;
+        // speed-only updates (e.g. clicking +/- with remembersVideoSpeed) are already applied live below.
+        var previousWithoutSpeed = previous
+        var nextWithoutSpeed = settings
+        previousWithoutSpeed.defaultVideoSpeed = 1
+        nextWithoutSpeed.defaultVideoSpeed = 1
+        if previousWithoutSpeed != nextWithoutSpeed {
+            applyPageScriptsToOpenTabs()
+        }
         let update = PageContentScripts.liveUpdate(settings)
         for tab in tabs {
             tab.webView.evaluateJavaScript(update, in: nil, in: PageContentScripts.world) { _ in }
@@ -225,7 +235,9 @@ extension BrowserState {
                 let matches = await self.autofillRows(kind: kind, typed: typed, maxLength: maxLength, origin: origin,
                                                    frame: frame, tab: tab)
                 guard ticket == self.pageContentRuntime.autofillTicket else { return reply(["count": 0], nil) }
-                let list = LayoutStore.shared.pageContent.node(PageContentLayout.autofillPanelID)?.children.first(where: \.isList)
+                let list = LayoutStore.shared.document.pagePanels
+                    .first(where: { PageContentLayout.anchor(of: $0) == .field })?
+                    .children.first(where: \.isList)
                 let rows = Array(matches.prefix(max(0, list?.listSettings.limit ?? 0)))
                 self.pageContentRuntime.autofillHide?.cancel()
                 if rows.isEmpty || tab.id != self.selectedTabID {
@@ -279,6 +291,13 @@ extension BrowserState {
                 if let overlay = autofillOverlay, overlay.token != token { hideAutofill() }
                 if let overlay = videoOverlay, overlay.token != token { videoOverlay = nil }
             }
+        case "frameUnload":
+            reply(nil, nil)
+            if let token {
+                pageContentRuntime.frames.removeValue(forKey: token)
+                if autofillOverlay?.token == token { hideAutofill() }
+                if videoOverlay?.token == token { videoOverlay = nil }
+            }
         case "submitted":
             reply(nil, nil)
             guard let origin, let password = body["password"] as? String else { return }
@@ -320,6 +339,7 @@ extension BrowserState {
     /// Hides the autofill list and tells its page, so the arrow keys go back to the field.
     func hideAutofill() {
         pageContentRuntime.autofillHide?.cancel()
+        pageContentRuntime.cachedOriginLogins = nil
         guard let overlay = autofillOverlay else { return }
         autofillOverlay = nil
         callPageContent("globalThis.__ariaAutofill && __ariaAutofill.hidden()", [:], token: overlay.token, tabID: overlay.tabID)
@@ -370,7 +390,7 @@ extension BrowserState {
         hideAutofill()
         switch row.kind {
         case "manage":
-            openInternalPage(.settings(section: .content))
+            openInternalPage(.passwords)
         case "passkey":
             guard let pending = pageContentRuntime.conditionalRequest(for: tab.id),
                   let passkey = passkeys.first(where: { $0.id == row.id && $0.rpID == pending.request.rpID }),
@@ -451,14 +471,16 @@ extension BrowserState {
                                            message: "Passkey for \(page.host)") }
         }
         if pageContentSettings.fillsPasswords, kind != "filledPassword" {
-            let generation = profileGeneration
-            let all = await persistence.loadLoginCredentials()
-            guard profileGeneration == generation else { return [] }
-            if all != loginCredentials {
-                loginCredentials = all
-                passwordsRevision &+= 1
+            let matching: [StoredLoginCredential]
+            if !typed.isEmpty, let cached = pageContentRuntime.cachedOriginLogins, cached.origin == origin {
+                matching = cached.logins
+            } else {
+                let generation = profileGeneration
+                matching = await persistence.loadLoginCredentials(forOrigin: origin)
+                guard profileGeneration == generation else { return [] }
+                pageContentRuntime.cachedOriginLogins = (origin, matching)
             }
-            rows += Self.logins(all, matching: origin)
+            rows += matching
                 .filter { typed.isEmpty || $0.username.lowercased().hasPrefix(typed) }
                 .map { AutofillOverlay.Row(kind: "login", id: $0.id.uuidString,
                                            title: $0.username.isEmpty ? "No username" : $0.username, message: $0.displayHost) }
@@ -487,9 +509,9 @@ extension BrowserState {
     private func autofillLogin(id: UUID, origin: String) async -> (username: String, password: String)? {
         let generation = profileGeneration
         let store = persistence
-        let all = await store.loadLoginCredentials()
+        let matching = await store.loadLoginCredentials(forOrigin: origin)
         guard profileGeneration == generation, pageContentSettings.fillsPasswords,
-              let login = Self.logins(all, matching: origin).first(where: { $0.id == id }),
+              let login = matching.first(where: { $0.id == id }),
               let password = await store.loginPassword(id: id), profileGeneration == generation else { return nil }
         markLoginCredentialUsed(id: id)
         return (login.username, password)
@@ -510,8 +532,7 @@ extension BrowserState {
         let generation = profileGeneration
 
         Task { @MainActor [weak self, persistence] in
-            let all = await persistence.loadLoginCredentials()
-            let onSite = all.filter { $0.normalizedOrigin == origin }
+            let onSite = await persistence.loadLoginCredentials(forOrigin: origin)
             let saved = onSite.first { $0.username == username }
                 ?? onSite.first { $0.username.lowercased() == username.lowercased() }
             // An update keeps the saved login's own spelling, so it changes that login instead of adding another.
@@ -578,7 +599,14 @@ extension BrowserState {
         let isPageOrigin = frame.isMainFrame
             || (frameOrigin != nil && frameOrigin == tab.webView.url.flatMap(WebAuthn.origin(of:)))
         if type == "available" {
-            return reply(["available": isPageOrigin && LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)], nil)
+            guard isPageOrigin else { return reply(["available": false], nil) }
+            Task.detached(priority: .userInitiated) {
+                let canEvaluate = LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+                await MainActor.run {
+                    reply(["available": canEvaluate], nil)
+                }
+            }
+            return
         }
         if type == "abort" {
             if let pending = pageContentRuntime.passkeyRequests.first(where: {
@@ -602,29 +630,38 @@ extension BrowserState {
         guard let origin = frameOrigin else {
             return fail("SecurityError", "Passkeys need a secure (HTTPS) page.")
         }
-        let rpID: String
-        do {
-            rpID = try WebAuthn.relyingParty(body["rpId"] as? String, host: security.host)
-        } catch let failure as WebAuthn.Failure {
-            return fail(failure.name, failure.message)
-        } catch {
-            return fail("NotAllowedError", "This site's passkey request isn't valid.")
-        }
         guard let challenge = (body["challenge"] as? String).flatMap(WebAuthn.data(base64URL:)), !challenge.isEmpty else {
             return reply(PageContentErrors.error("TypeError", "The request has no challenge."), nil)
         }
+        let requestedRPID = body["rpId"] as? String
+        let host = security.host
+        let allow = Set((body["allow"] as? [String]) ?? [])
+        let createBody = type == "create" ? body : nil
 
-        // A page asks for one passkey at a time; a new request ends the one before.
-        pageContentRuntime.cancelPasskeys(tabID: tab.id)
-        // An old prompt must never complete a replacement request, even if a page reuses an ID.
-        let key = UUID().uuidString
-        pageContentRuntime.passkeyRequests[key] = PageContentRuntime.PasskeyRequest(
-            pageRequestID: requestID, tabID: tab.id, rpID: rpID, origin: origin, challenge: challenge,
-            allow: Set((body["allow"] as? [String]) ?? []), isConditional: isConditional, reply: reply
-        )
-        Task { @MainActor in
-            if type == "create" {
-                await self.createPasskey(body, requestKey: key)
+        Task { @MainActor [weak self] in
+            guard let self else {
+                reply(PageContentErrors.notAllowed, nil)
+                return
+            }
+            let rpID: String
+            do {
+                rpID = try await WebAuthn.relyingParty(requestedRPID, host: host)
+            } catch let failure as WebAuthn.Failure {
+                return fail(failure.name, failure.message)
+            } catch {
+                return fail("NotAllowedError", "This site's passkey request isn't valid.")
+            }
+
+            // A page asks for one passkey at a time; a new request ends the one before.
+            self.pageContentRuntime.cancelPasskeys(tabID: tab.id)
+            // An old prompt must never complete a replacement request, even if a page reuses an ID.
+            let key = UUID().uuidString
+            self.pageContentRuntime.passkeyRequests[key] = PageContentRuntime.PasskeyRequest(
+                pageRequestID: requestID, tabID: tab.id, rpID: rpID, origin: origin, challenge: challenge,
+                allow: allow, isConditional: isConditional, reply: reply
+            )
+            if let createBody {
+                await self.createPasskey(createBody, requestKey: key)
             } else if !isConditional {
                 await self.choosePasskey(requestKey: key, tab: tab)
             } else {
@@ -800,38 +837,49 @@ extension BrowserState {
     /// Imports logins from a CSV exported by Chrome, Safari, Firefox, Edge or Bitwarden.
     /// Returns how many were added, or why the file couldn't be read.
     func importPasswords(from url: URL) async -> Result<Int, PasswordImportError> {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return .failure(.unreadable) }
-        let rows = PasswordCSV.rows(text)
-        guard let header = rows.first?.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) else {
-            return .failure(.empty)
-        }
-        func column(_ names: [String]) -> Int? { names.lazy.compactMap { header.firstIndex(of: $0) }.first }
-        guard let urlColumn = column(["url", "login_uri", "origin", "website", "web site"]),
-              let passwordColumn = column(["password", "login_password"]) else {
-            return .failure(.unknownFormat)
-        }
-        let usernameColumn = column(["username", "login_username", "login", "email", "user name"])
-
         let generation = profileGeneration
-        var added = 0
-        let now = Date()
-        for row in rows.dropFirst() {
-            guard row.count > max(urlColumn, passwordColumn),
-                  let parsed = StoredLoginCredential.parseOrigin(from: row[urlColumn]) else { continue }
-            let password = row[passwordColumn]
-            guard !password.isEmpty else { continue }
-            let username = usernameColumn.flatMap { $0 < row.count ? row[$0] : nil }?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let credential = StoredLoginCredential(
-                id: UUID(), origin: parsed.origin, scheme: parsed.scheme, host: parsed.host, port: parsed.port,
-                username: username, usernameFieldName: nil, passwordFieldName: nil,
-                createdAt: now, updatedAt: now, lastUsedAt: nil
-            )
-            if await persistence.saveLoginCredential(credential, password: password) == nil { added += 1 }
+        let parsedResult = await Task.detached(priority: .userInitiated) { () -> Result<[(credential: StoredLoginCredential, password: String)], PasswordImportError> in
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return .failure(.unreadable) }
+            let rows = PasswordCSV.rows(text)
+            guard let header = rows.first?.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) else {
+                return .failure(.empty)
+            }
+            func column(_ names: [String]) -> Int? { names.lazy.compactMap { header.firstIndex(of: $0) }.first }
+            guard let urlColumn = column(["url", "login_uri", "origin", "website", "web site"]),
+                  let passwordColumn = column(["password", "login_password"]) else {
+                return .failure(.unknownFormat)
+            }
+            let usernameColumn = column(["username", "login_username", "login", "email", "user name"])
+            let now = Date()
+            var entries: [(credential: StoredLoginCredential, password: String)] = []
+            entries.reserveCapacity(max(0, rows.count - 1))
+            for row in rows.dropFirst() {
+                guard row.count > max(urlColumn, passwordColumn),
+                      let parsed = StoredLoginCredential.parseOrigin(from: row[urlColumn]) else { continue }
+                let password = row[passwordColumn]
+                guard !password.isEmpty else { continue }
+                let username = usernameColumn.flatMap { $0 < row.count ? row[$0] : nil }?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let credential = StoredLoginCredential(
+                    id: UUID(), origin: parsed.origin, scheme: parsed.scheme, host: parsed.host, port: parsed.port,
+                    username: username, usernameFieldName: nil, passwordFieldName: nil,
+                    createdAt: now, updatedAt: now, lastUsedAt: nil
+                )
+                entries.append((credential, password))
+            }
+            return .success(entries)
+        }.value
+
+        guard profileGeneration == generation else { return .failure(.interrupted) }
+        switch parsedResult {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let entries):
+            let added = await persistence.saveLoginCredentialsBatch(entries)
             guard profileGeneration == generation else { return .failure(.interrupted) }
+            refreshLoginCredentials()
+            return .success(added)
         }
-        refreshLoginCredentials()
-        return .success(added)
     }
 
     // MARK: - Alerts

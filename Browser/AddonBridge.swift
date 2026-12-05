@@ -44,10 +44,20 @@ final class DefaultBrowserController: ObservableObject {
     @Published private(set) var isUpdating = false
 
     private let urlSchemes = ["http", "https"]
+    private var refreshTask: Task<Void, Never>?
 
     func refresh() {
-        let value = urlSchemes.allSatisfy(Self.isCurrentAppDefaultHandler(for:))
-        if value != isDefaultBrowser { isDefaultBrowser = value }
+        guard refreshTask == nil else { return }
+        let schemes = urlSchemes
+        let currentBundleID = Bundle.main.bundleIdentifier
+        refreshTask = Task.detached(priority: .utility) { [weak self] in
+            let value = schemes.allSatisfy { Self.isCurrentAppDefaultHandler(for: $0, currentBundleIdentifier: currentBundleID) }
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshTask = nil
+                if value != self.isDefaultBrowser { self.isDefaultBrowser = value }
+            }
+        }
     }
 
     func setAsDefaultBrowser() {
@@ -62,11 +72,11 @@ final class DefaultBrowserController: ObservableObject {
         }
     }
 
-    private static func isCurrentAppDefaultHandler(for scheme: String) -> Bool {
-        guard let probeURL = URL(string: "\(scheme)://example.com"),
+    nonisolated private static func isCurrentAppDefaultHandler(for scheme: String, currentBundleIdentifier: String?) -> Bool {
+        guard let currentBundleIdentifier,
+              let probeURL = URL(string: "\(scheme)://example.com"),
               let defaultApplicationURL = NSWorkspace.shared.urlForApplication(toOpen: probeURL),
-              let defaultBundleIdentifier = Bundle(url: defaultApplicationURL)?.bundleIdentifier,
-              let currentBundleIdentifier = Bundle.main.bundleIdentifier else {
+              let defaultBundleIdentifier = Bundle(url: defaultApplicationURL)?.bundleIdentifier else {
             return false
         }
         return defaultBundleIdentifier == currentBundleIdentifier

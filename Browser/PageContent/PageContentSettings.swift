@@ -1,6 +1,6 @@
 import Foundation
 
-/// What Aria adds to web pages, set in Settings › Page Content and kept in the profile's database.
+/// What Aria adds to web pages, set in the layout editor's WebView inspector and kept in the profile's database.
 struct PageContentSettings: Codable, Equatable, Sendable {
     static let settingKey = "pageContent"
     static let videoSpeeds: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3]

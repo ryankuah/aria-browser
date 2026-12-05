@@ -361,6 +361,22 @@ final class ProfileStore: ObservableObject {
         try? data.write(to: backupFileURL, options: .atomic)
     }
 
+    /// Switches to profile `id` from a menu or a component, first asking whether to cancel the
+    /// downloads still running in this one.
+    func switchProfileConfirmingDownloads(to id: String) {
+        guard !id.isEmpty, id != activeProfileID else { return }
+        if BrowserWindowCoordinator.shared.hasActiveDownloads(in: activeProfileID) {
+            let alert = NSAlert()
+            alert.messageText = "Active Downloads in Progress"
+            alert.informativeText = "Switching profiles will cancel in-progress downloads in the current profile."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Switch Anyway")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        switchProfile(to: id)
+    }
+
     func switchProfile(to id: String) {
         guard id != activeProfileID,
               let target = profiles.first(where: { $0.id == id }) else {
@@ -529,18 +545,21 @@ final class ProfileStore: ObservableObject {
     }
 
     private func executeDeletion(_ record: PendingDeletion) async -> [String] {
-        var errors: [String] = []
-        BrowserCredentialKeychain.deleteAllPasswords(for: record.profileID)
-        BrowserSecretBox.deleteKey(for: record.profileID)
+        var errors = await Task.detached(priority: .utility) { () -> [String] in
+            var backgroundErrors: [String] = []
+            BrowserCredentialKeychain.deleteAllPasswords(for: record.profileID)
+            BrowserSecretBox.deleteKey(for: record.profileID)
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: record.directoryPath) {
-            do {
-                try fm.removeItem(atPath: record.directoryPath)
-            } catch {
-                errors.append("Files: \(error.localizedDescription)")
+            let fm = FileManager.default
+            if fm.fileExists(atPath: record.directoryPath) {
+                do {
+                    try fm.removeItem(atPath: record.directoryPath)
+                } catch {
+                    backgroundErrors.append("Files: \(error.localizedDescription)")
+                }
             }
-        }
+            return backgroundErrors
+        }.value
 
         if let storeUUID = record.websiteDataStoreUUID {
             do {

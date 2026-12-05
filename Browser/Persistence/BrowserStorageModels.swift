@@ -51,6 +51,12 @@ struct StoredMediaPermissionDecision: Sendable {
     let isAllowed: Bool
 }
 
+struct StoredHistorySnapshot: Sendable {
+    let visits: [StoredHistoryVisit]
+    let treeNodes: [StoredHistoryTreeNode]
+    let faviconsByOrigin: [String: Data]
+}
+
 struct StoredLoginCredential: Sendable, Identifiable, Equatable {
     let id: UUID
     let origin: String
@@ -73,7 +79,12 @@ struct StoredLoginCredential: Sendable, Identifiable, Equatable {
 
     /// Canonical normalized origin (`scheme://host[:nonDefaultPort]`) used for strict origin matching.
     var normalizedOrigin: String {
-        Self.canonicalOrigin(scheme: scheme, host: host, port: port)
+        if !origin.isEmpty,
+           (origin.hasPrefix("https://") || origin.hasPrefix("http://")),
+           origin.utf8.allSatisfy({ !($0 >= 65 && $0 <= 90) && $0 > 32 }) {
+            return origin
+        }
+        return Self.canonicalOrigin(scheme: scheme, host: host, port: port)
     }
 
     static func canonicalOrigin(scheme: String, host: String, port: Int?) -> String {

@@ -10,7 +10,7 @@ Aria is a browser that can take on any personality. Start with a Chrome-style or
 
 ## Build your window
 
-Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc or Chrome preset. Select a layer to see where it appears, drag it on the canvas, then press **⌘S** to use the change in your browser.
+Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc or Chrome preset. Select a layer to see where it appears and drag it on the canvas — every change applies live, with **⌘Z** / **⇧⌘Z** to undo or redo.
 
 ![Expanding the notification list in Layers, selecting the permission and dialog cards, and inspecting the parts of the permission card.](docs/media/window-layout.gif)
 
@@ -18,7 +18,7 @@ Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc
 
 - **Give controls a home.** Dock a sidebar beside the page, float the address field over it, or place Downloads and Quick Settings in the same spot. Give each panel its own button, hover zone or shortcut so it appears when you need it. Layers start collapsed, and the eye lets you hold a panel open while you edit.
 - **Design the contents.** Open a panel to arrange its controls. Lists have editable item templates and sections. Choose which parts belong in a tab, a download, a suggestion or a notification. A list can grow up from its bottom edge or down from its top edge. Select a notification item in Layers to work on that card in isolation.
-- **Make room for the page.** Move and resize the WebView and the window controls. Docked panels can give their space back to the page when they close. Use **⇧** while dragging to snap, **⌘Z** to undo, or **Revert** to discard the draft.
+- **Make room for the page.** Move and resize the WebView and the window controls. Docked panels can give their space back to the page when they close. Use **⇧** while dragging to snap. Every change applies as you make it: **⌘Z** undoes it and **⇧⌘Z** redoes it.
 
 ![Moving the Arc sidebar from the left edge to the right and docking it, adding a Home button to its toolbar, moving the notification list to the left, and snapping the WebView beside the sidebar.](docs/media/layout-editing.gif)
 
@@ -26,19 +26,20 @@ Open **Aria → Settings → Layout**. Choose **Layout Style…** to try the Arc
 
 ## Customize what appears on websites
 
-Open **Settings → Page Content**. Autofill and Video Controls each have their own compact editor. Changes are saved to the active profile as you make them.
+In the layout editor, the WebView shows an example page with a sign-in form and a video. Double-click the WebView to edit what Aria draws over pages. Select the WebView to choose whether Aria fills and saves passwords, uses passkeys, and shows the video control.
 
-**Autofill layout.** Pick the kind of suggestion you want to edit, such as a saved login or a generated password. A sample input shows where the suggestion will open. Use **Parts** to choose what appears in that row, drag a part to move it, or switch the list above or below the field.
+**Autofill list.** Drag it to place it against the sample field, or pick **Below field** or **Above field**. On a real page it hangs from the field being typed in. Double-click a row, such as a saved login or a generated password, to arrange its parts from the **Parts** tab.
 
-**Video control layout.** Drag the control on the sample video, or click where you want it. The live control keeps its distance from the nearest video corner as the player resizes. Use **Parts** to choose speed, skip and Picture in Picture actions, and drag a button in the strip below the video to move it. **Undo** and **Reset** apply to each editor separately.
+**Video control.** Drag it anywhere on the sample video, or pick a corner. The live control keeps its distance from the nearest video corner as the player resizes. Double-click its row to add or move the speed, skip and Picture in Picture parts. **Reset to Standard Layout** puts either one back.
+
+Saved logins and passkeys are on their own page, **browser://passwords**, where you can also import logins from CSV.
 
 ## Give each profile a different setup
 
 | In Settings | What you can change |
 | --- | --- |
 | **General** | Search engine, window material and browser defaults. Open or reveal your downloads folder. |
-| **Layout** | Window panels, triggers, buttons, fields, lists, row contents and placement. |
-| **Page Content** | Password filling and saving, strong password suggestions, profile-local passkeys, and video controls. Import saved logins from CSV. |
+| **Layout** | Window panels, triggers, buttons, fields, lists, row contents and placement. The WebView's settings cover password filling and saving, strong password suggestions, profile-local passkeys, and video controls. |
 | **Pages** | Open built-in pages and pages supplied by your components, including history. |
 | **Keybinds** | Reassign browser actions and commands provided by components. |
 | **Profiles** | Keep separate layouts, components, shortcuts, browsing data, and website sessions. Copy a setup into another profile as a starting point. |
@@ -87,6 +88,6 @@ Starting with 1.6.1, choose **Aria → Check for Updates…** or **Settings → 
 
 **Upgrading from 1.5.4.** The default profile continues to use the existing database and WebKit data store. An older window layout is backed up as `ui-config.backup.<time>.json`, and its components as `Components.backup.<time>/`, before Aria installs the current Arc layout. Choose Chrome again or rebuild a custom arrangement in Settings. Legacy `Userscripts/` files need to be ported to a component’s `pageScripts`. Readable saved logins are copied from the Keychain into encrypted profile storage. The original Keychain entries are retained during migration.
 
-The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`. Other profiles live under `Profiles/`. Each profile keeps its window layout in `ui-config.json`, its page controls in `page-content.json`, shortcuts in `keybinds.json`, and browsing data in `browser.sqlite`.
+The first profile lives in `~/Library/Application Support/com.ryankuah.browser/`. Other profiles live under `Profiles/`. Each profile keeps its window and page-overlay layout in `ui-config.json`, shortcuts in `keybinds.json`, and browsing data in `browser.sqlite`.
 
 [Build and release guide](docs/development.md) · [Demo capture details](docs/media/SOURCES.md)

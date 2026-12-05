@@ -47,6 +47,10 @@ final class BrowserWebContainerView: NSView {
     var onWebViewMounted: (() -> Void)?
     var occlusionRects: [CGRect] = [] {
         didSet {
+            guard occlusionRects != oldValue else {
+                return
+            }
+
             hostedWebView?.occlusionRects = occlusionRects
             window?.invalidateCursorRects(for: self)
             if let hostedWebView {
@@ -57,6 +61,10 @@ final class BrowserWebContainerView: NSView {
 
     var cornerRadius: CGFloat = 0 {
         didSet {
+            guard cornerRadius != oldValue else {
+                return
+            }
+
             updateCornerMask()
         }
     }
@@ -246,6 +254,14 @@ final class BrowserWebView: WKWebView {
     static let safariUserAgentSuffix = "Version/\(safariVersion) Safari/605.1.15"
     static let desktopSafariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \(webKitBuildToken) \(safariUserAgentSuffix)"
     private var isPointerShieldUpdatePending = false
+    private var lastAppliedPointerShieldRects: [CGRect]? = []
+
+    func resetPointerShieldState() {
+        lastAppliedPointerShieldRects = []
+        if !occlusionRects.isEmpty {
+            updatePointerShield()
+        }
+    }
 
     var isElementFullscreenTransitionActive: Bool {
         Self.isElementFullscreenTransitionActive(fullscreenState)
@@ -267,6 +283,10 @@ final class BrowserWebView: WKWebView {
 
     var occlusionRects: [CGRect] = [] {
         didSet {
+            guard occlusionRects != oldValue else {
+                return
+            }
+
             window?.invalidateCursorRects(for: self)
             updatePointerShield()
         }
@@ -445,6 +465,10 @@ final class BrowserWebView: WKWebView {
 
             self.isPointerShieldUpdatePending = false
             let rects = self.normalizedOcclusionRects()
+            guard rects != self.lastAppliedPointerShieldRects else {
+                return
+            }
+            self.lastAppliedPointerShieldRects = rects
             self.evaluateJavaScript(Self.pointerShieldScript(rects: rects), completionHandler: nil)
         }
     }
@@ -471,6 +495,11 @@ final class BrowserWebView: WKWebView {
           const rects = \#(rectsJSON);
           let root = document.getElementById(rootId);
 
+          if (rects.length === 0) {
+            if (root) root.remove();
+            return;
+          }
+
           if (!root) {
             root = document.createElement("div");
             root.id = rootId;
@@ -485,11 +514,6 @@ final class BrowserWebView: WKWebView {
               pointerEvents: "none"
             });
             (document.documentElement || document.body).appendChild(root);
-          }
-
-          if (rects.length === 0) {
-            root.remove();
-            return;
           }
 
           while (root.children.length > rects.length) {
@@ -707,18 +731,26 @@ final class BrowserWebView: WKWebView {
       const contextMethods = new WeakMap();
       let isMuted = false;
       let reportTimer = null;
+      let hasRegistered = false;
+      let lastReportedPlaying = null;
 
       const mediaElements = () => Array.from(document.querySelectorAll("audio, video"));
 
-      const postState = override => {
+      const postState = (override, force = false, unloading = false) => {
         const isPlayingAudio = override ?? (!isMuted && (
           mediaElements().some(element => !element.paused && !element.ended && !element.muted && element.volume > 0) ||
           Array.from(audioContexts).some(context => context.state === "running")
         ));
 
+        if (!unloading && hasRegistered && !force && isPlayingAudio === lastReportedPlaying) {
+          return;
+        }
+        hasRegistered = true;
+        lastReportedPlaying = isPlayingAudio;
+
         try {
           window.webkit.messageHandlers.browserMedia.postMessage({
-            type: "state",
+            type: unloading ? "unload" : "state",
             frameID,
             isPlayingAudio
           });
@@ -745,17 +777,29 @@ final class BrowserWebView: WKWebView {
         }
       };
 
+      const untrackAudioContext = context => {
+        audioContexts.delete(context);
+        suspendedByMute.delete(context);
+      };
+
       const trackAudioContext = (context, resume, suspend) => {
-        if (!context || audioContexts.has(context)) return context;
+        if (!context || context.state === "closed" || audioContexts.has(context)) return context;
         audioContexts.add(context);
         contextMethods.set(context, { resume, suspend });
-        context.addEventListener("statechange", () => {
+        const onStateChange = () => {
+          if (context.state === "closed") {
+            untrackAudioContext(context);
+            context.removeEventListener("statechange", onStateChange);
+            scheduleReport();
+            return;
+          }
           if (isMuted && context.state === "running") {
             suspendedByMute.add(context);
             suspend.call(context).catch(() => {});
           }
           scheduleReport();
-        });
+        };
+        context.addEventListener("statechange", onStateChange);
 
         if (isMuted && context.state === "running") {
           suspendedByMute.add(context);
@@ -771,6 +815,7 @@ final class BrowserWebView: WKWebView {
 
         const originalResume = Original.prototype.resume;
         const originalSuspend = Original.prototype.suspend;
+        const originalClose = Original.prototype.close;
         if (typeof originalResume !== "function" || typeof originalSuspend !== "function") return;
 
         Original.prototype.resume = function(...args) {
@@ -781,6 +826,14 @@ final class BrowserWebView: WKWebView {
           }
           return originalResume.apply(this, args);
         };
+
+        if (typeof originalClose === "function") {
+          Original.prototype.close = function(...args) {
+            untrackAudioContext(this);
+            scheduleReport();
+            return originalClose.apply(this, args);
+          };
+        }
 
         const Wrapped = new Proxy(Original, {
           construct(target, args, newTarget) {
@@ -797,8 +850,9 @@ final class BrowserWebView: WKWebView {
       const setMuted = muted => {
         const nextMuted = Boolean(muted);
         if (isMuted === nextMuted) {
-          mediaElements().forEach(applyMutedToElement);
-          scheduleReport();
+          if (isMuted) {
+            mediaElements().forEach(applyMutedToElement);
+          }
           return;
         }
 
@@ -807,6 +861,10 @@ final class BrowserWebView: WKWebView {
 
         if (isMuted) {
           audioContexts.forEach(context => {
+            if (context.state === "closed") {
+              untrackAudioContext(context);
+              return;
+            }
             if (context.state !== "running") return;
             const methods = contextMethods.get(context);
             if (!methods) return;
@@ -816,6 +874,10 @@ final class BrowserWebView: WKWebView {
         } else {
           Array.from(suspendedByMute).forEach(context => {
             suspendedByMute.delete(context);
+            if (context.state === "closed") {
+              untrackAudioContext(context);
+              return;
+            }
             const methods = contextMethods.get(context);
             if (methods && context.state === "suspended") {
               methods.resume.call(context).catch(() => {});
@@ -842,14 +904,45 @@ final class BrowserWebView: WKWebView {
         }, true);
       });
 
-      const observer = new MutationObserver(() => {
-        mediaElements().forEach(applyMutedToElement);
-        scheduleReport();
+      const containsMedia = node => {
+        if (!node || node.nodeType !== 1 || node.id === "__browserPointerShields") return false;
+        if (node instanceof HTMLMediaElement) return true;
+        return typeof node.getElementsByTagName === "function" && (
+          node.getElementsByTagName("audio").length > 0 ||
+          node.getElementsByTagName("video").length > 0
+        );
+      };
+
+      const observer = new MutationObserver(records => {
+        let addedMedia = false;
+        let removedMedia = false;
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (containsMedia(node)) {
+              addedMedia = true;
+              if (isMuted) {
+                if (node instanceof HTMLMediaElement) applyMutedToElement(node);
+                else node.querySelectorAll("audio, video").forEach(applyMutedToElement);
+              }
+            }
+          }
+          if (!removedMedia && lastReportedPlaying) {
+            for (const node of record.removedNodes) {
+              if (containsMedia(node)) {
+                removedMedia = true;
+                break;
+              }
+            }
+          }
+        }
+        if (addedMedia || removedMedia) {
+          scheduleReport();
+        }
       });
       observer.observe(document, { childList: true, subtree: true });
 
-      window.addEventListener("pagehide", () => postState(false), { once: true });
-      postState();
+      window.addEventListener("pagehide", () => postState(false, true, true), { once: true });
+      postState(undefined, true);
     })();
     """#
 
@@ -858,23 +951,37 @@ final class BrowserWebView: WKWebView {
       if (window.__browserConsoleBridgeInstalled) return;
       window.__browserConsoleBridgeInstalled = true;
 
+      const MAX_VALUE_LENGTH = 2048;
+      const MAX_MESSAGE_LENGTH = 4096;
+      const truncate = text => text.length > MAX_VALUE_LENGTH ? `${text.slice(0, MAX_VALUE_LENGTH)}…` : text;
+      const formatElement = el => {
+        const tag = (el.tagName || "element").toLowerCase();
+        const id = el.id ? `#${el.id}` : "";
+        const cls = typeof el.className === "string" && el.className.trim()
+          ? `.${el.className.trim().split(/\s+/).slice(0, 3).join(".")}`
+          : "";
+        return `<${tag}${id}${cls}>`;
+      };
+
       const post = (level, values, source = "page") => {
         try {
+          const message = values.map(value => {
+            try {
+              if (typeof value === "string") return truncate(value);
+              if (value instanceof Error) return truncate(`${value.name}: ${value.message}\n${value.stack || ""}`);
+              if (value instanceof Element) return formatElement(value);
+              if (typeof value === "undefined") return "undefined";
+              const serialized = JSON.stringify(value);
+              return serialized === undefined ? String(value) : truncate(serialized);
+            } catch (_) {
+              return truncate(String(value));
+            }
+          }).join(" ");
           window.webkit.messageHandlers.browserConsole.postMessage({
             level,
             source,
             url: String(location.href),
-            message: values.map(value => {
-              try {
-                if (typeof value === "string") return value;
-                if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack || ""}`;
-                if (value instanceof Element) return value.outerHTML;
-                if (typeof value === "undefined") return "undefined";
-                return JSON.stringify(value);
-              } catch (_) {
-                return String(value);
-              }
-            }).join(" ")
+            message: message.length > MAX_MESSAGE_LENGTH ? `${message.slice(0, MAX_MESSAGE_LENGTH)}…` : message
           });
         } catch (_) {}
       };
@@ -887,31 +994,33 @@ final class BrowserWebView: WKWebView {
         };
       }
 
-      const diagnostics = (phase) => {
-        const connection = navigator.connection || navigator.webkitConnection || navigator.mozConnection;
-        let localStorageAvailable = false;
-        try {
-          localStorageAvailable = !!window.localStorage;
-        } catch (_) {}
+      if (window === window.top) {
+        const diagnostics = (phase) => {
+          const connection = navigator.connection || navigator.webkitConnection || navigator.mozConnection;
+          let localStorageAvailable = false;
+          try {
+            localStorageAvailable = !!window.localStorage;
+          } catch (_) {}
 
-        post("debug", [{
-          phase,
-          userAgent: navigator.userAgent,
-          cookieEnabled: navigator.cookieEnabled,
-          webdriver: navigator.webdriver,
-          saveData: connection ? connection.saveData : null,
-          effectiveType: connection ? connection.effectiveType : null,
-          hardwareConcurrency: navigator.hardwareConcurrency,
-          language: navigator.language,
-          languages: navigator.languages,
-          localStorageAvailable,
-          url: location.href
-        }], "diagnostic");
-      };
+          post("debug", [{
+            phase,
+            userAgent: navigator.userAgent,
+            cookieEnabled: navigator.cookieEnabled,
+            webdriver: navigator.webdriver,
+            saveData: connection ? connection.saveData : null,
+            effectiveType: connection ? connection.effectiveType : null,
+            hardwareConcurrency: navigator.hardwareConcurrency,
+            language: navigator.language,
+            languages: navigator.languages,
+            localStorageAvailable,
+            url: location.href
+          }], "diagnostic");
+        };
 
-      diagnostics("document-start");
-      window.addEventListener("DOMContentLoaded", () => diagnostics("dom-content-loaded"), { once: true });
-      window.addEventListener("load", () => diagnostics("window-load"), { once: true });
+        diagnostics("document-start");
+        window.addEventListener("DOMContentLoaded", () => diagnostics("dom-content-loaded"), { once: true });
+        window.addEventListener("load", () => diagnostics("window-load"), { once: true });
+      }
     })();
     """#
 

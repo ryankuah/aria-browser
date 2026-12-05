@@ -1,6 +1,6 @@
 import WebKit
 
-/// The scripts Aria adds to web pages for Settings › Page Content.
+/// The scripts Aria adds to web pages: password autofill, passkeys and the video control.
 ///
 /// Autofill and the video control run in their own content world, so pages can't see or call them.
 /// The passkey bridge has to replace `navigator.credentials` for the page itself, so it runs in the
@@ -63,10 +63,12 @@ enum PageContentScripts {
           setTimeout(() => { if (pending.delete(id)) resolve(null); }, 600);
         });
       };
+      let hasChildOverlay = false;
       addEventListener("message", event => {
         const data = event.data;
         if (!data || typeof data !== "object" || typeof data.id !== "string") return;
         if (data[KEY] === "ask") {
+          hasChildOverlay = true;
           const source = event.source;
           const element = Array.from(document.querySelectorAll("iframe, frame")).find(f => f.contentWindow === source);
           if (!element) return;
@@ -93,10 +95,19 @@ enum PageContentScripts {
       // Frames inside this one move with it, which they can't see; Aria lets go of what they show.
       let scrolled = 0;
       addEventListener("scroll", () => {
-        if (Date.now() - scrolled < 200 || !document.querySelector("iframe, frame")) return;
-        scrolled = Date.now();
+        if (!hasChildOverlay) return;
+        const now = Date.now();
+        if (now - scrolled < 200) return;
+        if (document.getElementsByTagName("iframe").length === 0 && document.getElementsByTagName("frame").length === 0) {
+          hasChildOverlay = false;
+          return;
+        }
+        scrolled = now;
         send({ type: "frameScrolled" });
       }, { capture: true, passive: true });
+      if (!isTop) {
+        addEventListener("pagehide", () => send({ type: "frameUnload" }), { once: true });
+      }
       globalThis.__ariaFrame = Object.freeze({ token, isTop, send, place });
     })();
     """#
@@ -126,7 +137,7 @@ enum PageContentScripts {
       };
       const isPassword = el => el instanceof HTMLInputElement && typeOf(el) === "password";
       const scopeOf = el => el.form || el.closest("form") || document;
-      const passwordsIn = scope => Array.from(scope.querySelectorAll("input")).filter(i => typeOf(i) === "password" && isVisible(i));
+      const passwordsIn = scope => Array.from(scope.querySelectorAll('input[type="password"]')).filter(isVisible);
       const textInputsIn = scope => Array.from(scope.querySelectorAll("input")).filter(i => textTypes.has(typeOf(i)) && isVisible(i));
       const looksLikeUsername = el => typeOf(el) === "email"
         || /username|email|webauthn/.test(ac(el))
@@ -229,13 +240,16 @@ enum PageContentScripts {
         const path = event.composedPath ? event.composedPath() : [];
         return path[0] || event.target;
       };
+      let inputTimer = 0;
+      const cancelInputTimer = () => { if (inputTimer) { clearTimeout(inputTimer); inputTimer = 0; } };
       document.addEventListener("focusin", event => {
+        cancelInputTimer();
         const field = target(event);
         if (field !== current) { hide(true); current = null; }
         if (settings.fill || settings.generate || settings.passkeys) show(field);
       }, true);
       document.addEventListener("focusout", event => {
-        if (target(event) === current) { request++; hide(false); lastField = current; current = null; }
+        if (target(event) === current) { cancelInputTimer(); request++; hide(false); lastField = current; current = null; }
       }, true);
       document.addEventListener("mousedown", event => {
         const field = target(event);
@@ -244,7 +258,13 @@ enum PageContentScripts {
       document.addEventListener("input", event => {
         const field = target(event);
         if (!event.isTrusted || field !== current) return;
-        if (kind === "username") show(field); else { request++; hide(true); }
+        cancelInputTimer();
+        if (kind === "username") {
+          inputTimer = setTimeout(() => {
+            inputTimer = 0;
+            if (current === field && document.activeElement === field) show(field);
+          }, 80);
+        } else { request++; hide(true); }
       }, true);
       document.addEventListener("keydown", event => {
         if (!event.isTrusted || target(event) !== current) return;
@@ -282,9 +302,11 @@ enum PageContentScripts {
       const capture = scope => {
         if (!settings.save) return;
         const root = scope || document;
-        const passwords = passwordsIn(root).filter(input => input.value);
+        const passwords = Array.from(root.querySelectorAll('input[type="password"]')).filter(input => input.value && isVisible(input));
         if (!passwords.length) {
-          const user = textInputsIn(root).find(i => i.value.trim() && (/username|webauthn/.test(ac(i)) || looksLikeUsername(i)));
+          const user = Array.from(root.querySelectorAll("input")).find(i =>
+            textTypes.has(typeOf(i)) && i.value.trim() && (/username|webauthn/.test(ac(i)) || looksLikeUsername(i)) && isVisible(i)
+          );
           if (user) send({ type: "username", username: user.value.trim() });
           return;
         }
@@ -401,15 +423,13 @@ enum PageContentScripts {
         video.currentTime = Math.min(video.duration || Infinity, Math.max(0, video.currentTime + seconds));
       };
 
-      const isBigEnough = video => {
-        const rect = video.getBoundingClientRect();
-        return rect.width >= 200 && rect.height >= 110;
-      };
       // Aria draws the control over the video; this says where the video is, for `linger` seconds.
       let shown = null;
       const reveal = async (video, ms) => {
-        if (!frameAPI || !settings.videoController || !video.isConnected || !isBigEnough(video)) return;
-        const rect = await frameAPI.place(video.getBoundingClientRect());
+        if (!frameAPI || !settings.videoController || !video.isConnected) return;
+        const box = video.getBoundingClientRect();
+        if (box.width < 200 || box.height < 110) return;
+        const rect = await frameAPI.place(box);
         if (!rect) return;
         shown = video;
         send({ type: "video", id: videos.get(video), rect, speed: speedOf(video), pip: !!settings.pip && canPictureInPicture(video), linger: ms / 1000 });
@@ -432,19 +452,51 @@ enum PageContentScripts {
         video.addEventListener("ratechange", () => onRate(video));
         begin();
       };
+      const detach = video => {
+        if (video.isConnected) return;
+        videos.delete(video);
+        if (shown === video) conceal();
+      };
       const scan = root => {
-        if (root.tagName === "VIDEO") attach(root);
-        else if (root.querySelectorAll) root.querySelectorAll("video").forEach(attach);
+        if (root.id === "__browserPointerShields") return;
+        if (root.tagName === "VIDEO") {
+          attach(root);
+        } else if (root.getElementsByTagName) {
+          const found = root.getElementsByTagName("video");
+          for (let i = 0; i < found.length; i++) attach(found[i]);
+        }
+      };
+      const cleanup = root => {
+        if (videos.size === 0 || root.id === "__browserPointerShields") return;
+        if (root.tagName === "VIDEO") {
+          detach(root);
+        } else if (root.getElementsByTagName) {
+          const found = root.getElementsByTagName("video");
+          for (let i = 0; i < found.length; i++) detach(found[i]);
+        }
       };
       scan(document);
       new MutationObserver(records => {
-        for (const record of records) record.addedNodes.forEach(node => node.nodeType === 1 && scan(node));
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (node.nodeType === 1) scan(node);
+          }
+          if (videos.size > 0) {
+            for (const node of record.removedNodes) {
+              if (node.nodeType === 1) cleanup(node);
+            }
+          }
+        }
       }).observe(document, { childList: true, subtree: true });
 
       let pointer = null, lastSent = 0, queued = 0;
       const videoAt = point => {
         for (const video of videos.keys()) {
-          if (!video.isConnected) continue;
+          if (!video.isConnected) {
+            videos.delete(video);
+            if (shown === video) conceal();
+            continue;
+          }
           const r = video.getBoundingClientRect();
           if (point[0] >= r.left && point[0] <= r.right && point[1] >= r.top && point[1] <= r.bottom) return video;
         }
@@ -460,13 +512,22 @@ enum PageContentScripts {
       document.addEventListener("mousemove", event => {
         pointer = [event.clientX, event.clientY];
         if (!frameAPI || !settings.videoController || queued) return;
+        if (videos.size === 0 && !shown) return;
         const video = videoAt(pointer);
         // Entering or leaving a video goes at once; moving over one, a few times a second.
         if (video !== shown) return track();
+        if (!video) return;
         queued = setTimeout(track, Math.max(0, 150 - (Date.now() - lastSent)));
       }, { capture: true, passive: true });
       document.documentElement.addEventListener("mouseleave", () => { pointer = null; conceal(); }, { passive: true });
-      addEventListener("scroll", () => { if (shown) reveal(shown, 1400); }, { capture: true, passive: true });
+      let scrollTimer = 0;
+      addEventListener("scroll", () => {
+        if (!shown || scrollTimer) return;
+        scrollTimer = setTimeout(() => {
+          scrollTimer = 0;
+          if (shown) reveal(shown, 1400);
+        }, 80);
+      }, { capture: true, passive: true });
 
       // The video the keys work on: one in view, or one that's scrolled away but still heard or popped out.
       const isInView = video => {

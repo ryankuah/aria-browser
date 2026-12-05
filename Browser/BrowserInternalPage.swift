@@ -4,7 +4,6 @@ import os
 enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
     case layout
-    case content
     case pages
     case keybinds
     case profiles
@@ -19,7 +18,6 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         switch self {
         case .general: "General"
         case .layout: "Layout"
-        case .content: "Page Content"
         case .pages: "Pages"
         case .keybinds: "Keybinds"
         case .profiles: "Profiles"
@@ -30,7 +28,6 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
         switch self {
         case .general: "gearshape"
         case .layout: "rectangle.3.group"
-        case .content: "doc.richtext"
         case .pages: "doc.on.doc"
         case .keybinds: "command"
         case .profiles: "person.2"
@@ -47,10 +44,13 @@ struct RegisteredComponentPage: Equatable, Sendable {
 
 enum BrowserInternalPage: Equatable, Hashable, Sendable {
     case settings(section: BrowserSettingsSection)
+    /// Saved logins and passkeys, at `browser://passwords`.
+    case passwords
     case component(route: String)
 
     static let scheme = "browser"
-    static let reservedRoutes: Set<String> = ["settings", "preferences"]
+    static let reservedRoutes: Set<String> = ["settings", "preferences", passwordsRoute]
+    static let passwordsRoute = "passwords"
     static let settings = BrowserInternalPage.settings(section: .general)
 
     private static let registeredPagesLock = OSAllocatedUnfairLock(initialState: [String: RegisteredComponentPage]())
@@ -74,7 +74,14 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
     }
 
     static func isValidRouteSlug(_ value: String) -> Bool {
-        value.range(of: "^[a-z0-9][a-z0-9-]*$", options: .regularExpression) != nil
+        let bytes = value.utf8
+        guard let first = bytes.first,
+              (first >= 97 && first <= 122) || (first >= 48 && first <= 57) else {
+            return false
+        }
+        return bytes.allSatisfy { b in
+            (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        }
     }
 
     var isSettings: Bool {
@@ -86,6 +93,8 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
         switch self {
         case .settings(let section):
             return section == .general ? "settings" : "settings/\(section.rawValue)"
+        case .passwords:
+            return Self.passwordsRoute
         case .component(let route):
             return route
         }
@@ -99,6 +108,8 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
         switch self {
         case .settings(let section):
             return section == .general ? "Settings" : "Settings — \(section.title)"
+        case .passwords:
+            return "Passwords"
         case .component(let route):
             return Self.registeredPage(for: route)?.title ?? route.capitalized
         }
@@ -108,6 +119,8 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
         switch self {
         case .settings(let section):
             return section.iconSystemName
+        case .passwords:
+            return "key"
         case .component(let route):
             return Self.registeredPage(for: route)?.iconSystemName ?? "doc.richtext"
         }
@@ -115,7 +128,7 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
 
     var isAvailable: Bool {
         switch self {
-        case .settings:
+        case .settings, .passwords:
             return true
         case .component(let route):
             return Self.registeredPage(for: route) != nil
@@ -140,10 +153,13 @@ enum BrowserInternalPage: Equatable, Hashable, Sendable {
 
         if primary == "settings" || primary == "preferences" {
             let subroute = (host?.isEmpty == false ? pathParts.first : pathParts.dropFirst().first) ?? ""
+            // Settings › Page Content became the WebView's settings and this page.
+            if subroute == "content" { return .passwords }
             let section = BrowserSettingsSection.resolve(subroute)
             return .settings(section: section)
         }
 
+        if primary == passwordsRoute { return .passwords }
         return isValidRouteSlug(primary) ? .component(route: primary) : nil
     }
 

@@ -1,9 +1,9 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// A text field for entering an address or searching inside the active page.
-// An address field can link to a list or component (such as "list:suggestions") so typing
-// opens it and ↑, ↓, Tab and Return steer it.
+// A text field for the address, Find in Page, or a named input that list providers read.
+// A field can link to a list (such as "list:Suggestions") so typing opens it and ↑, ↓, Tab and
+// Return steer it: the arrows move through its rows and Return picks the one they're on.
 
 const securityColor = {
   secure: "green",
@@ -17,14 +17,23 @@ export default defineComponent({
   name: "Field",
   group: "Generic",
   icon: "character.textbox",
-  summary: "A text field for an address bar or Find in Page.",
+  summary: "A text field for an address bar, Find in Page, or an input a list reads.",
   instanced: true,
-  uses: ["address", "page"],
+  uses: ["address", "page", "inputs"],
+  roles: {
+    address: { prop: "content", equals: "address" },
+    find: { prop: "content", equals: "find" },
+    input: { prop: "content", equals: "input" },
+  },
+  preview: [
+    { when: { prop: "content", equals: "find" }, kind: "find", state: { page: { find: { query: "", matched: null, focus: 0 } } } },
+  ],
   width: 280,
   height: 32,
   props: {
-    content: prop.choice(["address", "find"], "address", { label: "For" }),
-    linked: prop.text("", { label: "Opens while typing (like list:suggestions)" }),
+    content: prop.choice(["address", "find", "input"], "address", { label: "For" }),
+    input: prop.text("", { label: "Input name (when For is input)" }),
+    linked: prop.text("", { label: "List it steers (like list:Suggestions)" }),
     placeholder: prop.text("", { label: "Placeholder (empty uses default)" }),
     style: prop.choice(["bar", "prominent", "plain"], "bar", { label: "Style" }),
     size: prop.number(13, { min: 11, max: 24, step: 1, label: "Text size" }),
@@ -42,7 +51,7 @@ export default defineComponent({
       width: 460,
       height: 32,
       summary: "Type an address or search. Typing opens the panel around a Suggestions list.",
-      props: { content: "address", linked: "list:suggestions", style: "bar", size: 13, showIcon: true },
+      props: { content: "address", linked: "list:Suggestions", style: "bar", size: 13, showIcon: true },
     },
     {
       title: "Address prompt",
@@ -51,7 +60,7 @@ export default defineComponent({
       width: 500,
       height: 46,
       summary: "A larger address field for a centered panel.",
-      props: { content: "address", linked: "list:suggestions", style: "prominent", size: 18, showIcon: true },
+      props: { content: "address", linked: "list:Suggestions", style: "prominent", size: 18, showIcon: true },
     },
     {
       title: "Find field",
@@ -68,6 +77,12 @@ export default defineComponent({
     const style = String(props.style ?? "bar");
     const size = Number(props.size ?? 13);
     const showIcon = props.showIcon !== false;
+    const linked = String(props.linked ?? "");
+    // ↑ and ↓ move through the linked list's rows; Tab goes to the list's provider.
+    /** @type {Record<string, Action>} */
+    const steering = linked
+      ? { up: sdk.lists.move(linked, -1), down: sdk.lists.move(linked, 1), tab: sdk.lists.key(linked, "tab") }
+      : {};
 
     /** @type {StackOptions} */
     const frame =
@@ -108,6 +123,27 @@ export default defineComponent({
       );
     }
 
+    if (content === "input") {
+      const name = String(props.input ?? "");
+      return row(
+        [
+          showIcon ? icon("magnifyingglass", { size: 12, color: "secondary" }) : null,
+          textField({
+            text: String(state.inputs[name] ?? ""),
+            placeholder: String(props.placeholder || "") || "Type to search",
+            size,
+            selectAll: true,
+            grow: true,
+            onChange: sdk.inputs.set(name),
+            onBlur: sdk.inputs.blur(name),
+            onSubmit: sdk.lists.choose(linked),
+            onKey: { ...steering, escape: sdk.inputs.set(name, "") },
+          }),
+        ],
+        frame
+      );
+    }
+
     const editing = state.address.editing;
     const security = state.page.security;
     const warn = security === "insecure" || security === "certificateError";
@@ -137,16 +173,9 @@ export default defineComponent({
           },
           onBlur: sdk.address.blur(),
           onChange: sdk.address.type(),
-          onSubmit: (aria, current) => {
-            if (current.address.selected >= 0) aria.address.key("submit");
-            else aria.address.submit();
-          },
-          onKey: {
-            up: sdk.address.key("up"),
-            down: sdk.address.key("down"),
-            tab: sdk.address.key("tab"),
-            escape: sdk.address.end(),
-          },
+          // Return picks the row the arrow keys are on, else opens what's typed.
+          onSubmit: linked ? sdk.lists.choose(linked, "submitAddress") : sdk.address.submit(),
+          onKey: { ...steering, escape: sdk.address.end() },
         }),
       ],
       frame

@@ -196,6 +196,16 @@ struct PanelSettings: Codable, Equatable, Sendable {
         case slide
     }
 
+    /// How a panel inside the WebView attaches to web page content. Nil for ordinary window panels.
+    enum PageAnchor: String, Codable, CaseIterable, Sendable {
+        /// Hangs above or below the focused sign-in field.
+        case field
+        /// Tracks the nearest corner of the hovered video.
+        case video
+        /// Pinned over the page itself.
+        case page
+    }
+
     /// Its name in the editor.
     var title = "Panel"
     /// "glass", "solid" or "none".
@@ -225,6 +235,8 @@ struct PanelSettings: Codable, Equatable, Sendable {
     var animation: Animation = .slide
     /// The edge it slides in from. Nil uses the window edge it sits nearest.
     var slideFrom: PanelEdge?
+    /// When placed inside the WebView, what page element the panel anchors to.
+    var anchor: PageAnchor?
 
     static let defaultIcon = "rectangle.expand.vertical"
 
@@ -237,7 +249,7 @@ struct PanelSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case title, background, cornerRadius, corners, border
-        case alwaysShowing, triggers, keybinds, icon, closeDelay, closeAfter, clickThrough, animation, slideFrom
+        case alwaysShowing, triggers, keybinds, icon, closeDelay, closeAfter, clickThrough, animation, slideFrom, anchor
     }
 
     init(from decoder: Decoder) throws {
@@ -256,6 +268,7 @@ struct PanelSettings: Codable, Equatable, Sendable {
         clickThrough = try c.decodeIfPresent(Bool.self, forKey: .clickThrough) ?? false
         animation = try c.decodeIfPresent(Animation.self, forKey: .animation) ?? .slide
         slideFrom = try c.decodeIfPresent(PanelEdge.self, forKey: .slideFrom)
+        anchor = try c.decodeIfPresent(PageAnchor.self, forKey: .anchor)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -276,18 +289,20 @@ struct PanelSettings: Codable, Equatable, Sendable {
         if clickThrough { try c.encode(clickThrough, forKey: .clickThrough) }
         try c.encode(animation, forKey: .animation)
         try c.encodeIfPresent(slideFrom, forKey: .slideFrom)
+        try c.encodeIfPresent(anchor, forKey: .anchor)
     }
 }
 
 /// What a list shows. Each source has its own kinds of item, and parts that only make sense inside them,
-/// like a download's progress bar.
+/// like a download's progress bar. A `.component` list shows what a component file provides: its
+/// `ListSettings.provider` declares the list's kinds and fields (see `ProviderSpec`).
 enum ListSource: String, Codable, CaseIterable, Sendable {
     /// Downloads, permission requests, page dialogs, sign-in requests and `sdk.notices.show`, as cards.
     case notices
     /// Every download, newest first.
     case downloads
-    /// What the Suggestions component ranks while an address is typed.
-    case suggestions
+    /// Rows a component file's `items` provides, like Suggestions ranking what's typed into the address.
+    case component
     /// Open tabs, in order.
     case tabs
     /// Bookmarks, in order.
@@ -297,138 +312,175 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
     /// Browser profiles.
     case profiles
     /// Saved logins and passkeys under the sign-in field being typed in, a strong password on sign-up forms,
-    /// and a link to the saved passwords. Only in Settings › Page Content's layout.
+    /// and a link to the saved passwords. Only in the page content layout.
     case autofill
-    /// The video under the pointer, as one row whose parts change its speed. Only in Settings › Page Content's layout.
+    /// The video under the pointer, as one row whose parts change its speed. Only in the page content layout.
     case video
 
-    /// Lists that show over web pages, laid out in Settings › Page Content rather than the window layout.
+    /// Unified schema descriptor shared across built-in sources so kinds, titles, fields, parts,
+    /// card styling and timeline flags come from one table rather than parallel switches.
+    struct Schema: Sendable {
+        var title: String
+        var icon: String
+        var summary: String
+        var isCard: Bool = false
+        var badgesIcon: Bool = false
+        var isTimeline: Bool = false
+        var kinds: [ProviderSpec.Kind]
+        var fallbackKind: String
+        var fields: [ProviderSpec.Field]
+        var defaultParts: [String]
+        var kindParts: [String: [String]] = [:]
+
+        var providerSpec: ProviderSpec {
+            ProviderSpec(title: title, summary: summary, card: isCard, timeline: isTimeline, kinds: kinds, fields: fields)
+        }
+    }
+
+    private static let schemas: [ListSource: Schema] = {
+        func text(_ names: String...) -> [ProviderSpec.Field] { names.map { .init(name: $0, kind: .text) } }
+        let icon = ProviderSpec.Field(name: "icon", kind: .symbol)
+        let favicon = ProviderSpec.Field(name: "favicon", kind: .image)
+        func k(_ pairs: (String, String)...) -> [ProviderSpec.Kind] { pairs.map { .init(id: $0.0, title: $0.1) } }
+        return [
+            .notices: Schema(
+                title: "Notification list", icon: "bell",
+                summary: "Downloads, permission requests, page dialogs and notices from components, as cards that stack up.",
+                isCard: true, isTimeline: true,
+                kinds: k(("download", "Download card"), ("permission", "Permission card"), ("dialog", "Dialog card"), ("login", "Sign-in card"), ("custom", "Notice card")),
+                fallbackKind: "custom",
+                fields: text("title", "message", "source") + [icon],
+                defaultParts: ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemActions", "ItemDismiss"],
+                kindParts: [
+                    "download": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemProgress", "ItemActions", "ItemDismiss"],
+                    "dialog": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemField", "ItemActions", "ItemDismiss"],
+                    "login": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemField", "ItemActions", "ItemDismiss"],
+                ]
+            ),
+            .downloads: Schema(
+                title: "Downloads list", icon: "arrow.down.circle",
+                summary: "Every download, with its progress.",
+                isCard: true, isTimeline: true,
+                kinds: k(("download", "Download")), fallbackKind: "download",
+                fields: text("title", "message") + [icon],
+                defaultParts: ["ItemIcon", "ItemTitle", "ItemMessage", "ItemProgress", "ItemActions"]
+            ),
+            .component: Schema(
+                title: "Provided list", icon: "list.bullet.rectangle",
+                summary: "Rows a component file provides.",
+                kinds: [], fallbackKind: "", fields: [],
+                defaultParts: ItemPartField.providerParts + ["ItemActions", "ItemDismiss", "ItemProgress"]
+            ),
+            .tabs: Schema(
+                title: "Tab list", icon: "rectangle.stack",
+                summary: "Open tabs. Drag one to move it, or onto a bookmark list to bookmark it.",
+                kinds: k(("tab", "Tab")), fallbackKind: "tab",
+                fields: text("title", "message") + [icon, favicon],
+                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemIcon", "ItemDismiss"]
+            ),
+            .bookmarks: Schema(
+                title: "Bookmark list", icon: "bookmark",
+                summary: "Bookmarks. Drop a tab on it to bookmark the tab.",
+                kinds: k(("bookmark", "Bookmark")), fallbackKind: "bookmark",
+                fields: text("title", "message") + [favicon],
+                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemDismiss"]
+            ),
+            .history: Schema(
+                title: "History list", icon: "clock.arrow.circlepath",
+                summary: "Recently visited pages, newest first.",
+                isTimeline: true,
+                kinds: k(("visit", "Visit")), fallbackKind: "visit",
+                fields: text("title", "message", "badge") + [favicon],
+                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemBadge"]
+            ),
+            .profiles: Schema(
+                title: "Profile list", icon: "person.2",
+                summary: "Browser profiles. Click one to switch to it.",
+                kinds: k(("profile", "Profile")), fallbackKind: "profile",
+                fields: text("title") + [icon],
+                defaultParts: ["ItemIcon", "ItemTitle"]
+            ),
+            .autofill: Schema(
+                title: "Autofill list", icon: "key",
+                summary: "Saved logins and passkeys for the field you click, or a strong password on a sign-up form. The arrow keys move through it.",
+                isCard: true, badgesIcon: true,
+                kinds: k(("login", "Saved login"), ("passkey", "Passkey"), ("generate", "Strong password"), ("manage", "Passwords link")),
+                fallbackKind: "login",
+                fields: text("title", "message") + [icon],
+                defaultParts: ["ItemIcon", "ItemTitle", "ItemMessage"],
+                kindParts: ["manage": ["ItemIcon", "ItemTitle"]]
+            ),
+            .video: Schema(
+                title: "Video control", icon: "play.rectangle",
+                summary: "The video under the pointer. Its parts slow it down, speed it up, skip and pop it out.",
+                kinds: k(("video", "Video")), fallbackKind: "video",
+                fields: [],
+                defaultParts: LayoutDocument.videoPartTypes
+            ),
+        ]
+    }()
+
+    var schema: Schema { Self.schemas[self]! }
+    /// This source represented as a `ProviderSpec`, sharing the same descriptor shape as JS providers.
+    var spec: ProviderSpec { schema.providerSpec }
+
+    /// Lists that show over web pages, laid out inside the WebView rather than the window chrome.
     var isPageContent: Bool { self == .autofill || self == .video }
 
-    var title: String {
-        switch self {
-        case .notices: "Notification list"
-        case .downloads: "Downloads list"
-        case .suggestions: "Suggestions list"
-        case .tabs: "Tab list"
-        case .bookmarks: "Bookmark list"
-        case .history: "History list"
-        case .profiles: "Profile list"
-        case .autofill: "Autofill list"
-        case .video: "Video control"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .notices: "bell"
-        case .downloads: "arrow.down.circle"
-        case .suggestions: "text.magnifyingglass"
-        case .tabs: "rectangle.stack"
-        case .bookmarks: "bookmark"
-        case .history: "clock.arrow.circlepath"
-        case .profiles: "person.2"
-        case .autofill: "key"
-        case .video: "play.rectangle"
-        }
-    }
-
-    var summary: String {
-        switch self {
-        case .notices: "Downloads, permission requests, page dialogs and notices from components, as cards that stack up."
-        case .downloads: "Every download, with its progress."
-        case .suggestions: "Tabs, bookmarks and history that match the address being typed."
-        case .tabs: "Open tabs. Drag one to move it, or onto a bookmark list to bookmark it."
-        case .bookmarks: "Bookmarks. Drop a tab on it to bookmark the tab."
-        case .history: "Recently visited pages, newest first."
-        case .profiles: "Browser profiles. Click one to switch to it."
-        case .autofill: "Saved logins and passkeys for the field you click, or a strong password on a sign-up form. The arrow keys move through it."
-        case .video: "The video under the pointer. Its parts slow it down, speed it up, skip and pop it out."
-        }
-    }
-
+    var title: String { schema.title }
+    var icon: String { schema.icon }
+    var summary: String { schema.summary }
+    var isCard: Bool { schema.isCard }
+    var badgesIcon: Bool { schema.badgesIcon }
     /// Whether items come and go over time, so the list can put the newest first or last.
-    var isTimeline: Bool { self == .notices || self == .downloads || self == .history }
-
-    /// Its kinds of item. Every list has one item for each.
-    var kinds: [String] {
-        switch self {
-        case .notices: ["download", "permission", "dialog", "login", "custom"]
-        case .downloads: ["download"]
-        case .suggestions: ["tab", "bookmark", "page", "search"]
-        case .tabs: ["tab"]
-        case .bookmarks: ["bookmark"]
-        case .history: ["visit"]
-        case .profiles: ["profile"]
-        case .autofill: ["login", "passkey", "generate", "manage"]
-        case .video: ["video"]
-        }
-    }
-
+    var isTimeline: Bool { schema.isTimeline }
+    /// Its kinds of item. Every list has one item for each. A provider declares its own.
+    var kinds: [String] { schema.kinds.map(\.id) }
     /// The kind an item of no known kind is drawn as.
-    var fallbackKind: String {
-        switch self {
-        case .notices: "custom"
-        case .suggestions: "page"
-        case .autofill: "login"
-        default: kinds[0]
-        }
-    }
+    var fallbackKind: String { schema.fallbackKind }
 
     func title(of kind: String) -> String {
-        switch (self, kind) {
-        case (.notices, "download"): "Download card"
-        case (.notices, "permission"): "Permission card"
-        case (.notices, "dialog"): "Dialog card"
-        case (.notices, "login"): "Sign-in card"
-        case (.notices, _): "Notice card"
-        case (.downloads, _): "Download"
-        case (.suggestions, "tab"): "Open tab"
-        case (.suggestions, "bookmark"): "Bookmark"
-        case (.suggestions, "search"): "Search"
-        case (.suggestions, _): "History"
-        case (.tabs, _): "Tab"
-        case (.bookmarks, _): "Bookmark"
-        case (.history, _): "Visit"
-        case (.profiles, _): "Profile"
-        case (.autofill, "passkey"): "Passkey"
-        case (.autofill, "generate"): "Strong password"
-        case (.autofill, "manage"): "Passwords link"
-        case (.autofill, _): "Saved login"
-        case (.video, _): "Video"
-        }
+        schema.kinds.first { $0.id == kind }?.title ?? schema.kinds.first { $0.id == fallbackKind }?.title ?? kind
     }
 
     /// The parts an item of `kind` can hold, in the order the library lists them.
-    func parts(for kind: String) -> [String] {
-        switch self {
-        case .notices:
-            switch kind {
-            case "download": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemProgress", "ItemActions", "ItemDismiss"]
-            case "dialog", "login": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemField", "ItemActions", "ItemDismiss"]
-            default: ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemActions", "ItemDismiss"]
-            }
-        case .downloads:
-            ["ItemIcon", "ItemTitle", "ItemMessage", "ItemProgress", "ItemActions"]
-        case .suggestions:
-            kind == "search" ? ["ItemIcon", "ItemTitle"] : ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemBadge", "ItemIcon"]
-        case .tabs:
-            ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemIcon", "ItemDismiss"]
-        case .bookmarks:
-            ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemDismiss"]
-        case .history:
-            ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemBadge"]
-        case .profiles:
-            ["ItemIcon", "ItemTitle"]
-        case .autofill:
-            kind == "manage" ? ["ItemIcon", "ItemTitle"] : ["ItemIcon", "ItemTitle", "ItemMessage"]
-        case .video:
-            LayoutDocument.videoPartTypes
-        }
+    func parts(for kind: String, provider: ProviderSpec? = nil) -> [String] {
+        if self == .component, let provider { return provider.allParts }
+        return schema.kindParts[kind] ?? schema.defaultParts
     }
 
     /// The name a list of this source opens and closes by. Opening it opens the panels around every such list.
+    /// A provided list goes by its provider's name instead: see `ListSettings.name`.
     var name: String { LayoutDocument.listPrefix + rawValue }
+
+    /// The fields its rows carry for parts to show. A provider declares its own.
+    var fields: [ProviderSpec.Field] { schema.fields }
+}
+
+/// Which of a row's fields a part shows. Parts that show text, a symbol or an image read the field their
+/// `field` prop names, or the one they're named for, so a provider's rows can put anything in any part.
+enum ItemPartField {
+    /// The parts a provided list's items can hold: those that show one of the row's fields.
+    static let providerParts = ["ItemFavicon", "ItemIcon", "ItemTitle", "ItemMessage", "ItemBadge", "ItemSource"]
+
+    /// What kind of field a part shows, and the one it shows unless it names another.
+    static func binding(of type: String) -> (kind: ProviderSpec.FieldKind, field: String)? {
+        switch type {
+        case "ItemTitle": (.text, "title")
+        case "ItemMessage": (.text, "message")
+        case "ItemBadge": (.text, "badge")
+        case "ItemSource": (.text, "source")
+        case "ItemIcon": (.symbol, "icon")
+        case "ItemFavicon": (.image, "favicon")
+        default: nil
+        }
+    }
+
+    /// The field a placed part shows.
+    static func field(of part: LayoutNode) -> String? {
+        guard let binding = binding(of: part.type) else { return nil }
+        return part.props?["field"]?.string?.nonEmpty ?? binding.field
+    }
 }
 
 /// How a list stacks what it shows. A list is placed like anything else; its placed frame is the most
@@ -444,6 +496,11 @@ struct ListSettings: Codable, Equatable, Sendable {
     }
 
     var source: ListSource = .notices
+    /// For a `.component` list, the component whose `items` it shows.
+    var provider: String?
+    /// For a provided list, the input each of its provider's inputs reads, by the provider's name for it,
+    /// where it differs from the provider's own choice.
+    var inputs: [String: String] = [:]
     var grow: Grow = .down
     /// Items side by side in a column that grows down or up, like a grid of bookmarks.
     var columns = 1
@@ -462,8 +519,14 @@ struct ListSettings: Codable, Equatable, Sendable {
     /// The edge a new item slides in from. Nil uses the edge that stays put.
     var slideFrom: PanelEdge?
 
-    init(source: ListSource = .notices) {
+    init(source: ListSource = .notices, provider: String? = nil) {
         self.source = source
+        self.provider = source == .component ? provider : nil
+    }
+
+    /// The name it opens and closes by: "list:<source>", or "list:<Provider>" for a provided list.
+    var name: String {
+        source == .component ? LayoutDocument.listPrefix + (provider ?? "") : source.name
     }
 
     var isRow: Bool { grow == .right }
@@ -480,12 +543,25 @@ struct ListSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case source, grow, columns, newestFirst, spacing, limit, padding, background, cornerRadius, border, animation, slideFrom
+        case source, provider, inputs, grow, columns, newestFirst, spacing, limit, padding, background, cornerRadius, border
+        case animation, slideFrom
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        source = try c.decodeIfPresent(ListSource.self, forKey: .source) ?? .notices
+        let raw = try c.decodeIfPresent(String.self, forKey: .source) ?? ListSource.notices.rawValue
+        if raw == "suggestions" {
+            // Layout v14 and before: the suggestions list Aria drew from the Suggestions component.
+            source = .component
+            provider = "Suggestions"
+        } else {
+            guard let parsed = ListSource(rawValue: raw) else {
+                throw DecodingError.dataCorruptedError(forKey: .source, in: c, debugDescription: "Unknown list source \(raw).")
+            }
+            source = parsed
+            provider = parsed == .component ? try c.decodeIfPresent(String.self, forKey: .provider) : nil
+        }
+        inputs = try c.decodeIfPresent([String: String].self, forKey: .inputs) ?? [:]
         grow = try c.decodeIfPresent(Grow.self, forKey: .grow) ?? .down
         columns = try c.decodeIfPresent(Int.self, forKey: .columns) ?? 1
         newestFirst = try c.decodeIfPresent(Bool.self, forKey: .newestFirst) ?? true
@@ -502,6 +578,8 @@ struct ListSettings: Codable, Equatable, Sendable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(source, forKey: .source)
+        try c.encodeIfPresent(provider, forKey: .provider)
+        if !inputs.isEmpty { try c.encode(inputs, forKey: .inputs) }
         try c.encode(grow, forKey: .grow)
         if columns != 1 { try c.encode(columns, forKey: .columns) }
         try c.encode(newestFirst, forKey: .newestFirst)
@@ -699,8 +777,8 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
     var isItemPart: Bool { LayoutDocument.itemPartTypes.contains(type) }
     /// Sits in a list's stack, so it's sized there rather than placed.
     var isStacked: Bool { isItem || isSection }
-    /// Panels, lists, items and sections hold other nodes; nothing else does.
-    var holdsChildren: Bool { isPanel || isList || isItem || isSection }
+    /// Panels, lists, items, sections and the WebView (which holds anchored page-overlay panels) hold children.
+    var holdsChildren: Bool { isPanel || isList || isItem || isSection || type == LayoutDocument.webViewType }
     var panelKey: String { LayoutDocument.panelName(id) }
     /// The panel a hover zone or button opens.
     var triggerOwnerID: String? { role == .view ? nil : LayoutDocument.panelID(type) }
@@ -710,7 +788,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
     var name: String {
         let base: String
         if isPanel { base = LayoutDocument.panelName(id) }
-        else if isList { base = listSettings.source.name }
+        else if isList { base = listSettings.name }
         else if isInstance { base = LayoutDocument.instanceName(type, id) }
         else { base = type }
         return row.map { LayoutDocument.rowName(base, $0) } ?? base
@@ -745,7 +823,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct LayoutDocument: Codable, Equatable, Sendable {
-    static let currentVersion = 14
+    static let currentVersion = 16
     static let webViewType = "WebView"
     static let trafficLightsType = "TrafficLights"
     static let panelType = "Panel"
@@ -830,15 +908,45 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         return document
     }
 
+    /// The versions `migrated()` brings up to date.
+    static let migratableVersions: Set<Int> = [14, 15]
+
+    /// The layout in the current version's format, or nil when it's from a version Aria can't bring forward.
+    /// - v14 → v15: `list:suggestions` becomes the `Suggestions` component provider (`list:Suggestions`).
+    /// - v15 → v16: page overlays (autofill, video control) live directly inside `WebView.children` in
+    ///   `ui-config.json` with `PanelSettings.anchor`, eliminating the separate `page-content.json` file.
+    func migrated(pageContent: LayoutDocument? = nil) -> LayoutDocument? {
+        guard version != Self.currentVersion else { return self }
+        guard Self.migratableVersions.contains(version) else { return nil }
+        var result = self
+        result.version = Self.currentVersion
+        for node in allNodes where node.props?["linked"]?.string == "list:suggestions" {
+            result.update(node.id) { $0.props?["linked"] = .string("list:Suggestions") }
+        }
+        if let web = result.webView, web.children.isEmpty {
+            let panels = PageContentLayout.normalizedPanels(from: pageContent?.root ?? PageContentLayout.defaultPanels)
+            result.update(web.id) { $0.children = panels }
+        }
+        return result
+    }
+
     var webView: LayoutNode? { root.first { $0.type == Self.webViewType } }
 
     var trafficLights: LayoutNode? { allNodes.first { $0.type == Self.trafficLightsType } }
 
-    /// Everything placed, including what sits inside panels.
+    /// Everything placed, including what sits inside panels and WebView page overlays.
     var allNodes: [LayoutNode] { root.flatMap(\.flattened) }
 
-    /// Every panel placed, in the window or inside another panel.
-    var panels: [LayoutNode] { allNodes.filter(\.isPanel) }
+    /// Window chrome panels (excludes page overlay panels living inside `WebView.children`).
+    var panels: [LayoutNode] {
+        root.filter { $0.type != Self.webViewType }.flatMap(\.flattened).filter(\.isPanel)
+    }
+
+    /// Overlay panels living inside the WebView (autofill, video control, or custom page-anchored panels).
+    var pagePanels: [LayoutNode] { webView?.children.filter(\.isPanel) ?? [] }
+
+    /// A document view of `WebView.children` with the shared `props`, for rendering overlays over pages.
+    var pageOverlayDocument: LayoutDocument { LayoutDocument(root: pagePanels, props: props) }
 
     /// Where a component or panel is placed, by the name it opens by.
     func view(of name: String) -> LayoutNode? {
@@ -938,22 +1046,30 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         }
     }
 
-    /// Checks a window layout, or with `pageContent`, the layout of what shows over web pages: an autofill
-    /// panel and a video panel, each holding its own kind of list and what else is placed around it.
-    func validate(pageContent: Bool = false) throws {
+    /// Validates the unified layout document: window chrome and any anchored overlay panels inside `WebView.children`.
+    func validate() throws {
         let nodes = allNodes
+        let webID = webView?.id
+        let pageSubtreeIDs: Set<String> = Set(webView?.children.flatMap(\.flattened).map(\.id) ?? [])
         let pageLists = nodes.filter { $0.isList && $0.listSettings.source.isPageContent }
-        if pageContent {
-            let panels = Set(PageContentLayout.panelIDs)
-            guard root.count == panels.count, root.allSatisfy({ $0.isPanel && panels.contains($0.id) }),
-                  !nodes.contains(where: { $0.role != .view || $0.type == Self.webViewType || $0.type == Self.trafficLightsType }),
-                  !nodes.contains(where: { $0.isList && !$0.listSettings.source.isPageContent }),
-                  !nodes.contains(where: { $0.isPanel && !panels.contains($0.id) }),
-                  Set(pageLists.map(\.listSettings.source)).count == pageLists.count,
-                  pageLists.allSatisfy({ list in parent(of: list.id)?.id == PageContentLayout.panelID(for: list.listSettings.source) }) else {
+        // WebView direct children must be panels; page overlay subtrees hold no WebView, TrafficLights, or triggers.
+        if let web = webView {
+            guard web.children.allSatisfy({ $0.isPanel && $0.role == .view }) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-        } else if !pageLists.isEmpty {
+            let pageNodes = web.children.flatMap(\.flattened)
+            guard !pageNodes.contains(where: { $0.role != .view || $0.type == Self.webViewType || $0.type == Self.trafficLightsType }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        // Page-content lists (autofill, video) must live inside a WebView child panel, at most one of each.
+        guard Set(pageLists.map(\.listSettings.source)).count == pageLists.count,
+              pageLists.allSatisfy({ list in
+                  guard pageSubtreeIDs.contains(list.id),
+                        let panel = parent(of: list.id), panel.isPanel,
+                        parent(of: panel.id)?.id == webID else { return false }
+                  return true
+              }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         let numbers = nodes.flatMap { node in
@@ -970,7 +1086,7 @@ struct LayoutDocument: Codable, Equatable, Sendable {
               nodes.filter({ $0.type == Self.trafficLightsType }).count <= 1,
               // The WebView, traffic lights and panels are things in themselves, never hover areas.
               !builtIn.contains(where: { $0.role != .view }),
-              // The page and components' hover areas belong to the window; only panels hold things.
+              // The page and components' hover areas belong to the window; only containers hold things.
               !nested.contains(where: { $0.type == Self.webViewType || ($0.role == .hover && $0.triggerOwnerID == nil) }),
               !nodes.contains(where: { !$0.holdsChildren && !$0.children.isEmpty }),
               // A list sits in the window or a panel and holds only items, one of each of its kinds, and sections.
@@ -980,8 +1096,12 @@ struct LayoutDocument: Codable, Equatable, Sendable {
                   if node.isList {
                       let source = node.listSettings.source
                       let kinds = node.children.filter(\.isItem).map(\.itemSettings.kind)
+                      // A provider declares its own kinds, which only its file knows, so any are kept.
+                      let provided = source == .component
+                      let provider = node.listSettings.provider ?? ""
                       return !node.children.allSatisfy(\.isStacked) || Set(kinds).count != kinds.count
-                          || !kinds.allSatisfy(source.kinds.contains)
+                          || (provided ? provider.range(of: "^[A-Z][A-Za-z0-9]*$", options: .regularExpression) == nil
+                                       : !kinds.allSatisfy(source.kinds.contains))
                           || !(1...12).contains(node.listSettings.columns) || node.listSettings.limit < 0
                           || !(parent == nil || parent?.isPanel == true)
                   }
@@ -1081,8 +1201,7 @@ struct LayoutClipboardItem: Codable {
 
     /// Assemble and validate a new document before changing the draft. Every copied owner gets
     /// a new ID, so its copied triggers operate on the new panel independently of the original.
-    func paste(into document: inout LayoutDocument, parent: String?, placement: Placement, profileID: String,
-               pageContent: Bool = false) -> String? {
+    func paste(into document: inout LayoutDocument, parent: String?, placement: Placement, profileID: String) -> String? {
         var result = document
         let nodes = layer.flattened + triggers.map(\.node)
         var ids: [String: String] = [:]
@@ -1106,6 +1225,9 @@ struct LayoutClipboardItem: Codable {
         }
         guard var copy = duplicate(layer) else { return nil }
         copy.layout = placement
+        if copy.type == LayoutDocument.webViewType, copy.children.isEmpty {
+            copy.children = PageContentLayout.defaultPanels
+        }
         result.insert(copy, into: parent)
         for trigger in triggers {
             guard let buttonOrZone = duplicate(trigger.node) else { return nil }
@@ -1115,7 +1237,7 @@ struct LayoutClipboardItem: Codable {
         for (type, settings) in props where result.props[type] == nil && document.nodes(of: type).isEmpty {
             result.props[type] = settings
         }
-        guard (try? result.validate(pageContent: pageContent)) != nil else { return nil }
+        guard (try? result.validate()) != nil else { return nil }
         document = result
         return copy.id
     }
@@ -1315,9 +1437,11 @@ struct ListGeometry: Equatable {
 // MARK: Default lists
 
 extension LayoutNode {
-    /// A list with an item for each of its source's kinds, laid out the usual way.
-    static func list(_ source: ListSource, id: String = LayoutNode.newID(), layout: Placement) -> LayoutNode {
-        var settings = ListSettings(source: source)
+    /// A list with an item for each of its source's kinds, laid out the usual way. A provided list takes
+    /// its provider's name and what it declares.
+    static func list(_ source: ListSource, provider: (name: String, spec: ProviderSpec)? = nil,
+                     id: String = LayoutNode.newID(), layout: Placement) -> LayoutNode {
+        var settings = ListSettings(source: source, provider: provider?.name)
         var sections: [LayoutNode] = []
         switch source {
         case .notices:
@@ -1342,7 +1466,7 @@ extension LayoutNode {
                                props: ["content": "text", "text": "No downloads yet", "size": 12, "color": "secondary"]),
                 ]),
             ]
-        case .suggestions:
+        case .component:
             settings.limit = 8
             settings.spacing = 2
             settings.padding = 4
@@ -1369,8 +1493,9 @@ extension LayoutNode {
             settings.animation = .none
         }
         settings.newestFirst = true
+        let kinds = source == .component ? (provider?.spec.kinds.map(\.id) ?? []) : source.kinds
         return LayoutNode(id: id, type: LayoutDocument.listType, layout: layout, list: settings,
-                          children: sections + source.kinds.map { item(kind: $0, source: source, idPrefix: id) })
+                          children: sections + kinds.map { item(kind: $0, source: source, provider: provider?.spec, idPrefix: id) })
     }
 
     static func section(_ settings: SectionSettings, id: String = LayoutNode.newID(), children: [LayoutNode] = []) -> LayoutNode {
@@ -1378,9 +1503,13 @@ extension LayoutNode {
     }
 
     /// An item of `kind` with the parts it usually has. Parts with no top or bottom pin sit centred.
-    static func item(kind: String, source: ListSource, idPrefix: String = LayoutNode.newID()) -> LayoutNode {
-        func part(_ type: String, _ layout: Placement) -> LayoutNode {
-            LayoutNode(id: "\(idPrefix)-\(kind)-\(type.dropFirst(4).lowercased())", type: type, layout: layout)
+    /// A provided list's item shows its provider's fields, in the order it declares them.
+    static func item(kind: String, source: ListSource, provider: ProviderSpec? = nil,
+                     idPrefix: String = LayoutNode.newID()) -> LayoutNode {
+        func part(_ type: String, _ layout: Placement, field: String? = nil) -> LayoutNode {
+            let defaultField = ItemPartField.binding(of: type)?.field
+            return LayoutNode(id: "\(idPrefix)-\(kind)-\(type.dropFirst(4).lowercased())", type: type, layout: layout,
+                              props: field.flatMap { $0 == defaultField ? nil : ["field": .string($0)] })
         }
         /// A row with its icon on the left and its title beside it, as tabs, bookmarks and history show.
         func row(_ height: Double, icon: String, right: Double, extra: [LayoutNode]) -> (ItemSettings, [LayoutNode]) {
@@ -1434,21 +1563,37 @@ extension LayoutNode {
                 part("ItemProgress", Placement(left: 36, right: 8, bottom: 5, height: 4)),
                 part("ItemActions", Placement(top: 12, right: 6, width: 96, height: 22)),
             ]
-        case .suggestions:
-            settings = ItemSettings(kind: kind, height: 46, background: "none", cornerRadius: 8, border: "none")
-            if kind == "search" {
-                parts = [
-                    part("ItemIcon", Placement(left: 8, top: 8, width: 30, height: 30)),
-                    part("ItemTitle", Placement(left: 48, top: 14, right: 12, height: 18)),
-                ]
-            } else {
-                parts = [
-                    part("ItemFavicon", Placement(left: 8, top: 8, width: 30, height: 30)),
-                    part("ItemTitle", Placement(left: 48, top: 6, right: 132, height: 18)),
-                    part("ItemMessage", Placement(left: 48, top: 25, right: 132, height: 14)),
-                    part("ItemBadge", Placement(top: 15, right: 46, width: 80, height: 16)),
-                    part("ItemIcon", Placement(top: 8, right: 8, width: 30, height: 30)),
-                ]
+        case .component:
+            // A site icon or symbol on the left, the first text field as the title, the second under it,
+            // the third as a label on the right, and a symbol on the right when there's an image too.
+            let fields = provider?.fields ?? []
+            let texts = fields.filter { $0.kind == .text }.map(\.name)
+            let image = fields.first { $0.kind == .image }?.name
+            let symbol = fields.first { $0.kind == .symbol }?.name
+            let twoLines = texts.count > 1
+            let trailing = (texts.count > 2 ? 84.0 : 0) + (image != nil && symbol != nil ? 46 : 0)
+            settings = ItemSettings(kind: kind, height: twoLines ? 46 : 34, background: "none", cornerRadius: 8, border: "none")
+            let lead = twoLines ? 30.0 : 20
+            parts = []
+            if let image {
+                parts.append(part("ItemFavicon", Placement(left: 8, width: lead, height: lead), field: image))
+            } else if let symbol {
+                parts.append(part("ItemIcon", Placement(left: 8, width: lead, height: lead), field: symbol))
+            }
+            let left = parts.isEmpty ? 12.0 : lead + 18
+            if let title = texts.first {
+                parts.append(part("ItemTitle", twoLines ? Placement(left: left, top: 6, right: trailing + 12, height: 18)
+                                                        : Placement(left: left, right: trailing + 12, height: 16), field: title))
+            }
+            if twoLines {
+                parts.append(part("ItemMessage", Placement(left: left, top: 25, right: trailing + 12, height: 14), field: texts[1]))
+            }
+            if texts.count > 2 {
+                parts.append(part("ItemBadge", Placement(right: (image != nil && symbol != nil ? 46 : 0) + 12, width: 80, height: 16),
+                                  field: texts[2]))
+            }
+            if image != nil, let symbol {
+                parts.append(part("ItemIcon", Placement(right: 8, width: lead, height: lead), field: symbol))
             }
         case .tabs:
             (settings, parts) = row(34, icon: "ItemFavicon", right: 52, extra: [

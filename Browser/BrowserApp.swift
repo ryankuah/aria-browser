@@ -44,6 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !BrowserExternalURLRouter.shared.focusExistingWindow()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        LayoutStore.shared.reloadConfigIfErrored()
+        KeybindStore.shared.reload()
+        DefaultBrowserController.shared.refresh()
+    }
+
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         guard let urlString = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
               let url = URL(string: urlString) else {
@@ -88,10 +94,16 @@ private struct BrowserCommands: Commands {
     @ObservedObject private var keybinds = KeybindStore.shared
     @ObservedObject private var profileStore = ProfileStore.shared
 
-    private func command(_ label: String, _ name: String, requiresPanel: Bool = false, requiresFindQuery: Bool = false) -> some View {
+    private func command(
+        _ label: String,
+        _ name: String,
+        componentBindings: [ComponentShortcutRow],
+        requiresPanel: Bool = false,
+        requiresFindQuery: Bool = false
+    ) -> some View {
         let componentShortcut: KeyShortcut? = AriaSDK.Policy.protectedHostCommands.contains(name)
             ? nil
-            : keybinds.componentBindings(in: store.activeComponents).first {
+            : componentBindings.first {
                 $0.action.kind == .command
                     && $0.action.target == name
                     && $0.action.arg == nil
@@ -105,46 +117,33 @@ private struct BrowserCommands: Commands {
             .disabled(browserCommandActions == nil || !available)
     }
 
-    private func switchProfileFromMenu(to id: String) {
-        guard id != profileStore.activeProfileID else { return }
-        if BrowserWindowCoordinator.shared.hasActiveDownloads(in: profileStore.activeProfileID) {
-            let alert = NSAlert()
-            alert.messageText = "Active Downloads in Progress"
-            alert.informativeText = "Switching profiles will cancel in-progress downloads in the current profile."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Switch Anyway")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
-        profileStore.switchProfile(to: id)
-    }
-
     var body: some Commands {
+        let componentBindings = keybinds.componentBindings(in: store.activeComponents)
         CommandGroup(after: .appInfo) {
             Button("Check for Updates…", action: updater.checkForUpdates)
                 .disabled(!updater.canCheck)
         }
         CommandGroup(replacing: .newItem) {
-            command("New Tab", "newTab")
+            command("New Tab", "newTab", componentBindings: componentBindings)
             Divider()
-            command("Open Location…", "editAddress", requiresPanel: true)
-            command("Reopen Closed Tab", "reopenTab")
-            command("Close Tab", "closeTab")
-            command("Copy Page Link", "copyLink")
-            command("Reload Page", "reload")
-            command("Show History", "history", requiresPanel: true)
+            command("Open Location…", "editAddress", componentBindings: componentBindings, requiresPanel: true)
+            command("Reopen Closed Tab", "reopenTab", componentBindings: componentBindings)
+            command("Close Tab", "closeTab", componentBindings: componentBindings)
+            command("Copy Page Link", "copyLink", componentBindings: componentBindings)
+            command("Reload Page", "reload", componentBindings: componentBindings)
+            command("Show History", "history", componentBindings: componentBindings, requiresPanel: true)
         }
         CommandGroup(replacing: .appSettings) {
-            command("Settings…", "settings")
-            command("Customize Layout…", "customize")
-            command("Reset Layout to Default", "resetLayout")
+            command("Settings…", "settings", componentBindings: componentBindings)
+            command("Customize Layout…", "customize", componentBindings: componentBindings)
+            command("Reset Layout to Default", "resetLayout", componentBindings: componentBindings)
             Divider()
-            command("Keybinds…", "openKeybinds")
+            command("Keybinds…", "openKeybinds", componentBindings: componentBindings)
         }
         CommandMenu("Profiles") {
             ForEach(profileStore.profiles) { profile in
                 Button {
-                    switchProfileFromMenu(to: profile.id)
+                    profileStore.switchProfileConfirmingDownloads(to: profile.id)
                 } label: {
                     if profile.id == profileStore.activeProfileID {
                         Label("\(profile.name) (Active)", systemImage: "checkmark")
@@ -154,7 +153,7 @@ private struct BrowserCommands: Commands {
                 }
             }
             Divider()
-            command("Manage Profiles…", "openProfiles")
+            command("Manage Profiles…", "openProfiles", componentBindings: componentBindings)
         }
     }
 }
@@ -171,9 +170,14 @@ private extension KeyShortcut {
     }
 }
 
-struct BrowserCommandActions {
+struct BrowserCommandActions: Equatable {
+    var id: ObjectIdentifier
     var hasFindQuery: Bool
     var run: (String) -> Void
+
+    static func == (lhs: BrowserCommandActions, rhs: BrowserCommandActions) -> Bool {
+        lhs.id == rhs.id && lhs.hasFindQuery == rhs.hasFindQuery
+    }
 }
 
 private struct BrowserCommandActionsKey: FocusedValueKey {

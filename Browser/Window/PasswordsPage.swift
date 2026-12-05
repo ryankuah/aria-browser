@@ -2,12 +2,12 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Settings › Page Content: what Aria adds to websites — password filling, passkeys and video controls.
-struct SettingsPageContentSection: View {
+/// `browser://passwords`: the logins and passkeys kept in this profile. Whether Aria fills, saves and
+/// uses them is set on the WebView in the layout editor.
+struct PasswordsPage: View {
     @ObservedObject var browser: BrowserState
-    @ObservedObject var layoutStore: LayoutStore
     let profile: BrowserProfile
-    let previewEnvironment: LayoutEnvironment
+    let onOpenSettings: () -> Void
 
     @State private var search = ""
     @State private var editor: LoginEditor?
@@ -18,19 +18,14 @@ struct SettingsPageContentSection: View {
 
     var body: some View {
         SettingsScrollPage(
-            title: "Page Content",
-            subtitle: "What Aria adds to websites: password filling, passkeys and video controls. Passwords and passkeys are encrypted and kept in this profile's database on this Mac."
+            title: "Passwords",
+            subtitle: "Logins and passkeys saved in this profile. They're encrypted and kept in its database on this Mac."
         ) {
-            passwordsCard
-            SettingsCard(title: "Autofill layout", icon: "text.badge.checkmark") {
-                PageControlEditor(store: layoutStore, source: .autofill, environment: previewEnvironment)
-            }
+            Button("Autofill Settings…", action: onOpenSettings)
+                .help("Choose whether Aria fills, saves and suggests passwords, in the layout editor's WebView settings")
+        } content: {
             savedPasswordsCard
             passkeysCard
-            videoCard
-            SettingsCard(title: "Video control layout", icon: "slider.horizontal.3") {
-                PageControlEditor(store: layoutStore, source: .video, environment: previewEnvironment)
-            }
         }
         .onAppear { browser.refreshPageContentData() }
         .onChange(of: profile.id) { _, _ in revealed.removeAll(); editor = nil }
@@ -63,18 +58,6 @@ struct SettingsPageContentSection: View {
     }
 
     // MARK: Passwords
-
-    private var passwordsCard: some View {
-        SettingsCard(title: "Passwords", icon: "key") {
-            VStack(spacing: 12) {
-                toggleRow("Fill passwords", "Show your saved logins when you click a sign-in field.", \.fillsPasswords)
-                Divider().opacity(0.4)
-                toggleRow("Offer to save passwords", "Ask to save or update a password after you sign in.", \.offersToSavePasswords)
-                Divider().opacity(0.4)
-                toggleRow("Suggest strong passwords", "Offer a generated password on sign-up and change-password forms.", \.suggestsStrongPasswords)
-            }
-        }
-    }
 
     private var filteredLogins: [StoredLoginCredential] {
         let query = search.trimmingCharacters(in: .whitespaces).lowercased()
@@ -115,7 +98,7 @@ struct SettingsPageContentSection: View {
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 6)
                 } else {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(logins.enumerated()), id: \.element.id) { index, login in
                             if index > 0 { Divider().opacity(0.4) }
                             loginRow(login)
@@ -239,18 +222,17 @@ struct SettingsPageContentSection: View {
     private var passkeysCard: some View {
         SettingsCard(title: "Passkeys", icon: "person.badge.key") {
             VStack(alignment: .leading, spacing: 12) {
-                toggleRow(
-                    "Use passkeys",
-                    "Sites can save passkeys in Aria and sign in with them. Touch ID or your Mac password confirms each one. They stay on this Mac and don't sync.",
-                    \.passkeysEnabled
-                )
+                if !browser.pageContentSettings.passkeysEnabled {
+                    Label("Passkeys are turned off, so sites can't create or use these.", systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                }
                 if browser.passkeys.isEmpty {
                     Text("No passkeys yet. When a site offers to create one, Aria keeps it here.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
-                    Divider().opacity(0.4)
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(browser.passkeys.enumerated()), id: \.element.id) { index, passkey in
                             if index > 0 { Divider().opacity(0.4) }
                             passkeyRow(passkey)
@@ -298,54 +280,6 @@ struct SettingsPageContentSection: View {
             return "Last used " + used.formatted(.relative(presentation: .named))
         }
         return "Created " + passkey.createdAt.formatted(date: .abbreviated, time: .omitted)
-    }
-
-    // MARK: Video
-
-    private var videoCard: some View {
-        let speeds = Set(PageContentSettings.videoSpeeds + [browser.pageContentSettings.defaultVideoSpeed]).sorted()
-        return SettingsCard(title: "Video", icon: "play.rectangle") {
-            VStack(spacing: 12) {
-                toggleRow("Speed control", "A small control over a video while the pointer is on it.", \.showsVideoController)
-                Divider().opacity(0.4)
-                toggleRow(
-                    "Keyboard shortcuts",
-                    "S slower, D faster, R switches between 1× and your last speed, Z back 10 seconds, X forward 10 seconds. The page still gets these keys, and typing never triggers them.",
-                    \.videoShortcuts
-                )
-                Divider().opacity(0.4)
-                toggleRow("Picture in Picture button", "Adds a button to the speed control that pops the video out.", \.showsPictureInPicture)
-                Divider().opacity(0.4)
-                SettingsRow(title: "Starting speed", detail: "Videos start playing at this speed.") {
-                    Picker("Starting speed", selection: setting(\.defaultVideoSpeed)) {
-                        ForEach(speeds, id: \.self) { speed in
-                            Text(speed.formatted(.number.precision(.fractionLength(0...2))) + "×").tag(speed)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 90)
-                }
-                Divider().opacity(0.4)
-                toggleRow("Remember the last speed", "The speed you pick on a video becomes the starting speed.", \.remembersVideoSpeed)
-            }
-        }
-    }
-
-    // MARK: Helpers
-
-    private func setting<Value>(_ keyPath: WritableKeyPath<PageContentSettings, Value>) -> Binding<Value> {
-        Binding(
-            get: { browser.pageContentSettings[keyPath: keyPath] },
-            set: { value in browser.updatePageContentSettings { $0[keyPath: keyPath] = value } }
-        )
-    }
-
-    private func toggleRow(_ title: String, _ detail: String, _ keyPath: WritableKeyPath<PageContentSettings, Bool>) -> some View {
-        SettingsRow(title: title, detail: detail) {
-            Toggle(title, isOn: setting(keyPath))
-                .labelsHidden()
-                .toggleStyle(.switch)
-        }
     }
 }
 

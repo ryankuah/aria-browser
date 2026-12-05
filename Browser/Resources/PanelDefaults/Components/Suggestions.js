@@ -1,30 +1,26 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Ranks autocomplete suggestions from open tabs, bookmarks, and browsing history
-// while an address is typed. It draws nothing itself: Suggestions lists show what
-// `items` returns, each as the item the layout gives its kind. An address Field
-// links to "list:suggestions" so typing opens the panel around those lists.
+// A list provider: ranks open tabs, bookmarks and history against what's typed into the address.
+// It draws nothing itself. Place a "Suggestions list" in the layout editor and design how each kind
+// of row looks there; this file only decides which rows show and what picking one does.
 
 /**
  * @typedef {{
  *   id: string;
- *   kind: "tab" | "bookmark" | "site" | "page";
+ *   kind: "tab" | "bookmark" | "page" | "search";
  *   title: string;
- *   subtitle: string;
+ *   message: string;
  *   address: string;
  *   tabId?: string;
  *   favicon: FaviconToken;
  *   score: number;
  *   completion?: string;
- * }} SuggestionItem
+ * }} Candidate
  */
 
 /** @param {string} raw */
 const stripScheme = (raw) => raw.replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "");
-
-/** @param {string} raw */
-const normalizeQuery = (raw) => raw.trim().toLowerCase();
 
 /** @param {string} raw */
 const hostOnly = (raw) => {
@@ -33,290 +29,193 @@ const hostOnly = (raw) => {
   return (slash === -1 ? clean : clean.slice(0, slash)).toLowerCase();
 };
 
+/** @param {string} text @param {string} needle */
+const matchScore = (text, needle) => {
+  if (!needle) return 10;
+  const lower = String(text ?? "").toLowerCase();
+  if (lower === needle) return 120;
+  if (lower.startsWith(needle)) return 90;
+  const index = lower.indexOf(needle);
+  if (index !== -1) return Math.max(30, 70 - Math.min(index, 40));
+  return 0;
+};
+
+// The most rows it ranks. The list's own "Most at once" decides how many show.
+const MOST = 20;
+
 /**
- * Computes ranked autocomplete suggestions and optional inline completion from tabs, bookmarks, and history.
+ * Ranks what matches `rawQuery`, and the text Tab completes it to.
  * @param {BrowserState} state
  * @param {string} rawQuery
- * @param {number} limit
- * @returns {{ items: SuggestionItem[]; completion: string | null }}
+ * @param {Readonly<Record<string, JSONValue>>} props
+ * @returns {{ items: Candidate[]; completion: string | null }}
  */
-const computeAutocomplete = (state, rawQuery, limit) => {
-  const q = normalizeQuery(rawQuery);
+const rank = (state, rawQuery, props) => {
+  const q = rawQuery.trim().toLowerCase();
   const qClean = stripScheme(q);
   const isBareQuery = q.length > 0 && !q.includes(" ");
-
-  /** @type {SuggestionItem[]} */
+  /** @type {Candidate[]} */
   const candidates = [];
   /** @type {Set<string>} */
-  const seenAddresses = new Set();
-
+  const seen = new Set();
   /** @param {string} address */
-  const dedupeKey = (address) => stripScheme(address).toLowerCase();
+  const key = (address) => stripScheme(address).toLowerCase();
+  /** @param {string} text */
+  const completes = (text) => (isBareQuery && text.toLowerCase().startsWith(qClean) ? text : undefined);
 
-  /** @param {string} text @param {string} needle */
-  const matchScore = (text, needle) => {
-    if (!needle) return 10;
-    const lower = text.toLowerCase();
-    if (lower === needle) return 120;
-    if (lower.startsWith(needle)) return 90;
-    const idx = lower.indexOf(needle);
-    if (idx !== -1) return Math.max(30, 70 - Math.min(idx, 40));
-    return 0;
-  };
-
-  // 1. Open tabs
-  for (const tab of state.tabs) {
-    if (!tab.url) continue;
-    const cleanUrl = stripScheme(tab.url);
-    const host = (tab.host || hostOnly(tab.url)).replace(/^www\./i, "");
-    const score = q
-      ? Math.max(
-          matchScore(host, qClean) * 1.15,
-          matchScore(cleanUrl, qClean),
-          matchScore(tab.title, q) * 0.95
-        )
-      : tab.isActive
-        ? 10
-        : 40;
-    if (q && score <= 0) continue;
-
-    const key = dedupeKey(tab.url);
-    seenAddresses.add(key);
-    candidates.push({
-      id: "tab:" + tab.id,
-      kind: "tab",
-      title: tab.title || host || tab.url,
-      subtitle: cleanUrl,
-      address: tab.url,
-      tabId: tab.id,
-      favicon: tab.favicon,
-      score: score + 25,
-      completion: isBareQuery && host.toLowerCase().startsWith(qClean) ? host : undefined,
-    });
-  }
-
-  // 2. Bookmarks
-  for (const bm of state.bookmarks) {
-    if (!bm.url) continue;
-    const key = dedupeKey(bm.url);
-    if (seenAddresses.has(key)) continue;
-    const cleanUrl = stripScheme(bm.url);
-    const host = (bm.host || hostOnly(bm.url)).replace(/^www\./i, "");
-    const score = q
-      ? Math.max(
-          matchScore(host, qClean) * 1.15,
-          matchScore(cleanUrl, qClean),
-          matchScore(bm.title, q) * 0.95
-        )
-      : 35;
-    if (q && score <= 0) continue;
-
-    seenAddresses.add(key);
-    candidates.push({
-      id: "bookmark:" + bm.id,
-      kind: "bookmark",
-      title: bm.title || host || bm.url,
-      subtitle: cleanUrl,
-      address: bm.url,
-      favicon: bm.favicon,
-      score: score + 20,
-      completion: isBareQuery && host.toLowerCase().startsWith(qClean) ? host : undefined,
-    });
-  }
-
-  // 3. History sites & pages
-  /** @type {Map<string, { host: string; url: string; title: string; favicon: FaviconToken; count: number; latest: number }>} */
-  const sitesByHost = new Map();
-  const visits = state.history?.visits ?? [];
-
-  for (const visit of visits) {
-    if (!visit.url) continue;
-    const host = (visit.host || hostOnly(visit.url)).replace(/^www\./i, "");
-    if (host) {
-      const existing = sitesByHost.get(host.toLowerCase());
-      if (existing) {
-        existing.count += 1;
-      } else {
-        sitesByHost.set(host.toLowerCase(), {
-          host,
-          url: "https://" + host,
-          title: host,
-          favicon: visit.favicon,
-          count: 1,
-          latest: visit.visitedAt,
-        });
-      }
-    }
-
-    const key = dedupeKey(visit.url);
-    if (seenAddresses.has(key)) continue;
-    const cleanUrl = stripScheme(visit.url);
-    const score = q
-      ? Math.max(
-          matchScore(host, qClean),
-          matchScore(cleanUrl, qClean) * 1.05,
-          matchScore(visit.title, q) * 0.9
-        )
-      : 20;
-    if (q && score <= 0) continue;
-
-    seenAddresses.add(key);
-    candidates.push({
-      id: "page:" + visit.id,
-      kind: "page",
-      title: visit.title || host || visit.url,
-      subtitle: visit.displayUrl || cleanUrl,
-      address: visit.url,
-      favicon: visit.favicon,
-      score,
-      completion: isBareQuery && cleanUrl.toLowerCase().startsWith(qClean) ? cleanUrl : undefined,
-    });
-  }
-
-  // Add top matching hosts as site suggestions for fast domain completion
-  if (qClean.length >= 1) {
-    for (const site of sitesByHost.values()) {
-      const key = site.host.toLowerCase();
-      if (seenAddresses.has(key)) continue;
-      const hostScore = matchScore(site.host, qClean);
-      if (hostScore <= 0) continue;
-      seenAddresses.add(key);
+  if (props.tabs !== false) {
+    for (const tab of state.tabs) {
+      if (!tab.url) continue;
+      const clean = stripScheme(tab.url);
+      const host = (tab.host || hostOnly(tab.url)).replace(/^www\./i, "");
+      const score = q
+        ? Math.max(matchScore(host, qClean) * 1.15, matchScore(clean, qClean), matchScore(tab.title, q) * 0.95)
+        : tab.isActive ? 10 : 40;
+      if (q && score <= 0) continue;
+      seen.add(key(tab.url));
       candidates.push({
-        id: "site:" + key,
-        kind: "site",
-        title: site.host,
-        subtitle: site.count > 1 ? site.count + " visits" : "Visited site",
-        address: site.url,
-        favicon: site.favicon,
-        score: hostScore + Math.min(site.count * 3, 24) + 15,
-        completion: isBareQuery && site.host.toLowerCase().startsWith(qClean) ? site.host : undefined,
+        id: "tab:" + tab.id, kind: "tab", title: tab.title || host || tab.url, message: clean,
+        address: tab.url, tabId: tab.id, favicon: tab.favicon, score: score + 25, completion: completes(host),
       });
     }
   }
 
-  candidates.sort((a, b) => b.score - a.score);
-  const items = candidates.slice(0, Math.max(1, limit));
+  if (props.bookmarks !== false) {
+    for (const bookmark of state.bookmarks) {
+      if (!bookmark.url || seen.has(key(bookmark.url))) continue;
+      const clean = stripScheme(bookmark.url);
+      const host = (bookmark.host || hostOnly(bookmark.url)).replace(/^www\./i, "");
+      const score = q
+        ? Math.max(matchScore(host, qClean) * 1.15, matchScore(clean, qClean), matchScore(bookmark.title, q) * 0.95)
+        : 35;
+      if (q && score <= 0) continue;
+      seen.add(key(bookmark.url));
+      candidates.push({
+        id: "bookmark:" + bookmark.id, kind: "bookmark", title: bookmark.title || host || bookmark.url, message: clean,
+        address: bookmark.url, favicon: bookmark.favicon, score: score + 20, completion: completes(host),
+      });
+    }
+  }
 
-  let completion = null;
-  if (isBareQuery) {
-    for (const item of items) {
-      if (item.completion && item.completion.toLowerCase() !== qClean) {
-        completion = item.completion;
-        break;
+  if (props.history !== false) {
+    /** @type {Map<string, { host: string; favicon: FaviconToken; count: number }>} */
+    const sites = new Map();
+    for (const visit of state.history?.visits ?? []) {
+      if (!visit.url) continue;
+      const host = (visit.host || hostOnly(visit.url)).replace(/^www\./i, "");
+      if (host) {
+        const hostLower = host.toLowerCase();
+        const site = sites.get(hostLower);
+        if (site) site.count += 1;
+        else sites.set(hostLower, { host, favicon: visit.favicon, count: 1 });
+      }
+      const clean = stripScheme(visit.url);
+      const visitKey = clean.toLowerCase();
+      if (seen.has(visitKey)) continue;
+      const score = q
+        ? Math.max(matchScore(host, qClean), matchScore(clean, qClean) * 1.05, matchScore(visit.title, q) * 0.9)
+        : 20;
+      if (q && score <= 0) continue;
+      seen.add(visitKey);
+      candidates.push({
+        id: "page:" + visit.id, kind: "page", title: visit.title || host || visit.url,
+        message: visit.displayUrl || clean, address: visit.url, favicon: visit.favicon, score, completion: completes(clean),
+      });
+    }
+    // Sites visited often, for quick domain completion.
+    if (qClean.length >= 1) {
+      for (const site of sites.values()) {
+        if (seen.has(site.host.toLowerCase())) continue;
+        const hostScore = matchScore(site.host, qClean);
+        if (hostScore <= 0) continue;
+        seen.add(site.host.toLowerCase());
+        candidates.push({
+          id: "site:" + site.host.toLowerCase(), kind: "page", title: site.host,
+          message: site.count > 1 ? site.count + " visits" : "Visited site", address: "https://" + site.host,
+          favicon: site.favicon, score: hostScore + Math.min(site.count * 3, 24) + 15, completion: completes(site.host),
+        });
       }
     }
   }
 
+  candidates.sort((a, b) => b.score - a.score);
+  const items = candidates.slice(0, MOST);
+  const completion = items.find((item) => item.completion && item.completion.toLowerCase() !== qClean)?.completion ?? null;
   return { items, completion };
 };
-
-/** @param {Aria} aria @param {BrowserState} state @param {SuggestionItem} item */
-const openSuggestion = (aria, state, item) => {
-  const navigating = state.address.mode === "navigate";
-  if (item.kind === "tab" && !navigating && item.tabId) {
-    aria.tabs.select(item.tabId);
-  } else if (navigating) {
-    aria.page.navigate(item.address);
-  } else {
-    aria.tabs.open(item.address);
-  }
-  aria.address.end();
-};
-
-/**
- * A suggestion as a Suggestions list draws it: its kind picks the item, and the rest fills its parts.
- * @param {SuggestionItem} item @param {boolean} selected @param {boolean} navigating
- */
-const listItem = (item, selected, navigating) => {
-  const badge = navigating
-    ? "Navigate"
-    : item.kind === "tab"
-      ? "Switch to Tab"
-      : item.kind === "bookmark"
-        ? "Bookmark"
-        : null;
-  const icon = navigating
-    ? "arrow.forward"
-    : item.kind === "tab"
-      ? "arrow.right"
-      : item.kind === "bookmark"
-        ? "bookmark.fill"
-        : item.kind === "site"
-          ? "globe"
-          : "clock.arrow.circlepath";
-  return {
-    id: item.id,
-    kind: item.kind === "site" ? "page" : item.kind,
-    title: item.title,
-    message: item.subtitle,
-    favicon: item.favicon,
-    badge,
-    icon,
-    selected,
-  };
-};
-
-const SEARCH_ID = "search";
 
 export default defineComponent({
   name: "Suggestions",
   group: "Navigation",
   title: "Address suggestions",
   icon: "text.magnifyingglass",
-  summary: "Ranks open tabs, bookmarks, and history against the address being typed, for Suggestions lists to show.",
+  summary: "Ranks open tabs, bookmarks and history against the address being typed.",
   opensAs: "none",
   uses: ["address", "tabs", "bookmarks", "history"],
   props: {
-    limit: prop.number(6, { min: 3, max: 12, step: 1, label: "Max suggestions" }),
+    tabs: prop.toggle(true, { label: "Open tabs" }),
+    bookmarks: prop.toggle(true, { label: "Bookmarks" }),
+    history: prop.toggle(true, { label: "History" }),
   },
-  handles: {
-    addressKey: (aria, state, _local, key, props) => {
-      const limit = Number(props?.limit ?? 6);
-      const { items, completion } = computeAutocomplete(state, state.address.text, limit);
-      if (key === "up" || key === "down") {
-        aria.open("list:suggestions");
-        if (items.length === 0) return;
-        const step = key === "down" ? 1 : -1;
-        const current = state.address.selected;
-        let next = current + step;
-        if (current === -1 && step < 0) next = items.length - 1;
-        if (next >= items.length) next = 0;
-        aria.address.select(next < -1 ? -1 : next);
-        return;
-      }
-      if (key === "tab") {
-        if (completion) aria.address.type(completion);
-        return;
-      }
-      if (key === "submit") {
-        const pick = items[state.address.selected];
-        if (pick) openSuggestion(aria, state, pick);
-        else aria.address.submit();
-      }
-    },
-    // A row clicked in a Suggestions list.
-    openSuggestion: (aria, state, _local, id, props) => {
-      if (id === SEARCH_ID) {
-        aria.address.submit();
-        return;
-      }
-      const limit = Number(props?.limit ?? 6);
-      const pick = computeAutocomplete(state, state.address.text, limit).items.find((item) => item.id === id);
-      if (pick) openSuggestion(aria, state, pick);
+  provides: {
+    title: "Suggestions list",
+    summary: "Tabs, bookmarks and history that match the address being typed.",
+    style: "card",
+    inputs: { query: "address" },
+    kinds: { tab: "Open tab", bookmark: "Bookmark", page: "History", search: "Search" },
+    fields: { title: "text", message: "text", badge: "text", address: "text", icon: "symbol", favicon: "image" },
+    samples: {
+      tab: { title: "Aria — a browser you arrange", message: "github.com/ryankuah/aria", badge: "Switch to Tab", icon: "arrow.right", favicon: "" },
+      bookmark: { title: "Reading list", message: "example.com/reading", badge: "Bookmark", icon: "bookmark.fill", favicon: "" },
+      page: { title: "How browsers paint", message: "web.dev/articles/rendering", icon: "clock.arrow.circlepath", favicon: "" },
+      search: { title: "Search for “aria browser”", icon: "magnifyingglass" },
     },
   },
-  items: (props, state) => {
-    const limit = Number(props.limit ?? 6);
-    const query = state.address.text ?? "";
-    const selected = state.address.selected ?? -1;
-    const navigating = state.address.mode === "navigate";
-    const { items } = computeAutocomplete(state, query, limit);
-    const trimmed = query.trim();
+  items: (props, state, input) => {
+    const query = String(input.query ?? "");
+    const navigating = state.address.editing && state.address.mode === "navigate";
+    const { items } = rank(state, query, props);
     if (items.length === 0) {
-      return trimmed
-        ? [{ id: SEARCH_ID, kind: "search", title: `Search for “${trimmed}”`, icon: "magnifyingglass" }]
-        : [];
+      const trimmed = query.trim();
+      return trimmed ? [{ id: "search", kind: "search", title: `Search for “${trimmed}”`, icon: "magnifyingglass" }] : [];
     }
-    return items.map((item, index) => listItem(item, index === selected, navigating));
+    return items.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      title: item.title,
+      message: item.message,
+      favicon: item.favicon,
+      address: item.address,
+      tabId: item.tabId ?? null,
+      badge: navigating ? "Navigate" : item.kind === "tab" ? "Switch to Tab" : item.kind === "bookmark" ? "Bookmark" : null,
+      icon: navigating
+        ? "arrow.forward"
+        : item.kind === "tab" ? "arrow.right" : item.kind === "bookmark" ? "bookmark.fill" : "clock.arrow.circlepath",
+    }));
+  },
+  // A row was clicked, or Return pressed while the arrow keys were on it.
+  select: (aria, state, _local, item, _props, input) => {
+    const fromAddress = state.address.editing;
+    if (item.kind === "search") {
+      if (fromAddress) {
+        aria.address.submit();
+      } else {
+        const query = String(input.query ?? "").trim();
+        if (query) aria.tabs.open(query);
+      }
+      return;
+    }
+    const navigating = fromAddress && state.address.mode === "navigate";
+    const address = String(item.address ?? "");
+    if (item.kind === "tab" && !navigating && item.tabId) aria.tabs.select(String(item.tabId));
+    else if (navigating) aria.page.navigate(address);
+    else if (address) aria.tabs.open(address);
+    if (fromAddress) aria.address.end();
+  },
+  // Keys the list doesn't use itself: Tab completes the address to the best match's site.
+  key: (aria, state, _local, key, props, input) => {
+    if (key !== "tab" || !state.address.editing) return;
+    const { completion } = rank(state, String(input.query ?? ""), props);
+    if (completion) aria.address.type(completion);
   },
 });

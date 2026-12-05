@@ -4,18 +4,28 @@ import SwiftUI
 /// One built-in keyboard shortcut binding stored in `keybinds.json`.
 struct KeybindEntry: Codable, Equatable, Identifiable, Sendable {
     var id: UUID
-    var keys: String
+    var keys: String {
+        didSet {
+            if keys != oldValue {
+                shortcut = KeyShortcut(keys)
+            }
+        }
+    }
     var command: String
     var arg: AnyJSON?
+    private(set) var shortcut: KeyShortcut?
 
     init(id: UUID = UUID(), keys: String, command: String, arg: AnyJSON? = nil) {
         self.id = id
         self.keys = keys
         self.command = command
         self.arg = arg
+        self.shortcut = KeyShortcut(keys)
     }
 
-    var shortcut: KeyShortcut? { KeyShortcut(keys) }
+    static func == (lhs: KeybindEntry, rhs: KeybindEntry) -> Bool {
+        lhs.id == rhs.id && lhs.keys == rhs.keys && lhs.command == rhs.command && lhs.arg == rhs.arg
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, keys, command, arg
@@ -27,6 +37,7 @@ struct KeybindEntry: Codable, Equatable, Identifiable, Sendable {
         keys = try container.decode(String.self, forKey: .keys)
         command = try container.decode(String.self, forKey: .command)
         arg = try container.decodeIfPresent(AnyJSON.self, forKey: .arg)
+        shortcut = KeyShortcut(keys)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -67,7 +78,6 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "openProfiles", arg: nil, label: "Profiles Settings"),
         .init(command: "console", arg: nil, label: "Show Console"),
         .init(command: "downloads", arg: nil, label: "Toggle Downloads"),
-        .init(command: "quickSettings", arg: nil, label: "Toggle Quick Settings"),
         .init(command: "zoomIn", arg: nil, label: "Zoom In"),
         .init(command: "zoomOut", arg: nil, label: "Zoom Out"),
         .init(command: "resetZoom", arg: nil, label: "Actual Size"),
@@ -75,9 +85,9 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "bookmarkTab", arg: nil, label: "Bookmark Tab"),
     ]
 
-    /// Commands that can't be bound to keys: they're reached from menus instead.
+    /// Commands that can't be bound to keys: they're reached from menus instead, or have been retired.
     static func isRetired(_ command: String) -> Bool {
-        command == "selectItem" || command == "customize"
+        command == "selectItem" || command == "customize" || command == "quickSettings"
     }
 
     static func label(for command: String, arg: AnyJSON?) -> String {
@@ -100,32 +110,41 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
     }
 }
 
-/// An existing profile can keep the original array format until it customizes a component shortcut.
+/// Stored format for `keybinds.json`. Legacy v1 files (bare arrays or objects without `version`) are
+/// migrated once on load so page-tool shortcuts are added once and stay removed if the user deletes them.
 private struct KeybindFile: Codable {
+    static let currentVersion = 2
+
+    var version: Int
     var browser: [KeybindEntry]
     var components: [String: String]
-    private enum CodingKeys: CodingKey { case browser, components }
+    private enum CodingKeys: CodingKey { case version, browser, components }
 
-    init(browser: [KeybindEntry], components: [String: String]) {
+    init(version: Int = Self.currentVersion, browser: [KeybindEntry], components: [String: String]) {
+        self.version = version
         self.browser = browser
         self.components = components
     }
 
     init(from decoder: Decoder) throws {
         if let fields = try? decoder.container(keyedBy: CodingKeys.self) {
+            version = try fields.decodeIfPresent(Int.self, forKey: .version) ?? 1
             browser = try fields.decode([KeybindEntry].self, forKey: .browser)
             components = try fields.decodeIfPresent([String: String].self, forKey: .components) ?? [:]
         } else {
+            version = 1
             browser = try [KeybindEntry](from: decoder)
             components = [:]
         }
     }
 
     func encode(to encoder: Encoder) throws {
-        if components.isEmpty { try browser.encode(to: encoder); return }
         var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(version, forKey: .version)
         try fields.encode(browser, forKey: .browser)
-        try fields.encode(components, forKey: .components)
+        if !components.isEmpty {
+            try fields.encode(components, forKey: .components)
+        }
     }
 }
 
@@ -242,12 +261,17 @@ final class KeybindStore: ObservableObject {
             let data = try Data(contentsOf: fileURL)
             guard data != lastLoadedData || hasReadError else { return }
             let decoded = try JSONDecoder().decode(KeybindFile.self, from: data)
-            let current = Self.addingPageTools(to: decoded.browser.filter { !KeybindCommandOption.isRetired($0.command) })
+            let filtered = decoded.browser.filter { !KeybindCommandOption.isRetired($0.command) }
+            let needsMigration = decoded.version < KeybindFile.currentVersion
+            let current = needsMigration ? Self.addingPageTools(to: filtered) : filtered
             lastLoadedData = data
             keybinds = current
             componentOverrides = decoded.components
             fileError = nil
             hasReadError = false
+            if needsMigration {
+                try? save(current, overrides: decoded.components, allowOverwriteCorrupt: true)
+            }
         } catch {
             fileError = "Couldn’t read keybinds.json: \(error.localizedDescription)"
             hasReadError = true
@@ -373,7 +397,9 @@ final class KeybindStore: ObservableObject {
             validationError = "\(shortcut.display) is already assigned to \(other.label)."
             return
         }
-        if let other = keybinds.first(where: { $0.shortcut == shortcut }) {
+        // Panels can share shortcuts with browser keybinds (the panel opens and the browser keybind runs too).
+        if LayoutDocument.panelID(row.component) == nil,
+           let other = keybinds.first(where: { $0.shortcut == shortcut }) {
             validationError = "\(shortcut.display) is already assigned to \(KeybindCommandOption.label(for: other.command, arg: other.arg))."
             return
         }
@@ -421,7 +447,7 @@ enum ShortcutGroup {
         case "find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom": "Page tools"
         case "downloads": "Downloads"
         case "console": "Developer"
-        case "settings", "quickSettings", "openKeybinds", "openProfiles": "Settings"
+        case "settings", "openKeybinds", "openProfiles": "Settings"
         default: nil
         }
     }
@@ -843,33 +869,5 @@ private struct KeybindActionButton: View {
         }
         .onHover { isHovered = $0 }
         .cursor(.pointingHand)
-    }
-}
-
-/// Modal sheet wrapper so Keybinds can also be edited from Customize Layout.
-struct KeybindsEditorSheet: View {
-    @ObservedObject var store: KeybindStore
-    let onClose: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Label("Keybinds", systemImage: "command")
-                    .font(.headline)
-                Spacer()
-                Button("Done", action: onClose)
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-
-            Divider()
-
-            ScrollView {
-                KeybindsEditorContent(store: store)
-                    .padding(18)
-            }
-        }
-        .frame(width: 520, height: 520)
     }
 }

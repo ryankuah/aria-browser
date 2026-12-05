@@ -29,9 +29,10 @@ private struct LoadingBezelPill: View {
 
     var body: some View {
         Capsule(style: .continuous)
-            .fill(Color.white.opacity(isPulsing ? 0.86 : 0.34))
-            .frame(width: isPulsing ? 46 : 34, height: 3)
-            .shadow(color: Color.white.opacity(isPulsing ? 0.32 : 0.12), radius: 2)
+            .fill(Color.white)
+            .opacity(isPulsing ? 0.86 : 0.34)
+            .frame(width: 46, height: 3)
+            .scaleEffect(x: isPulsing ? 1.0 : 0.74, y: 1.0, anchor: .center)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .animation(.easeInOut(duration: 0.72).repeatForever(autoreverses: true), value: isPulsing)
             .onAppear {
@@ -40,15 +41,37 @@ private struct LoadingBezelPill: View {
     }
 }
 
+@MainActor
+private final class PanelTimerStorage: ObservableObject {
+    nonisolated(unsafe) var pendingHoverClose: [String: DispatchWorkItem] = [:]
+    nonisolated(unsafe) var pendingAutoClose: [String: DispatchWorkItem] = [:]
+
+    func cancelAll() {
+        pendingHoverClose.values.forEach { $0.cancel() }
+        pendingHoverClose.removeAll()
+        pendingAutoClose.values.forEach { $0.cancel() }
+        pendingAutoClose.removeAll()
+    }
+
+    deinit {
+        pendingHoverClose.values.forEach { $0.cancel() }
+        pendingAutoClose.values.forEach { $0.cancel() }
+    }
+}
+
+private struct WindowAppearanceTrigger: Hashable {
+    let bezelStyle: BrowserBezelStyle
+    let accentColorHex: String
+    let hidesStandardWindowButtons: Bool
+}
+
 private struct BrowserSettingsContext {
     let keybindStore: KeybindStore
     let profileStore: ProfileStore
     let defaultBrowser: DefaultBrowserController
-    let layoutDraftStore: LayoutEditorDraftStore
+    let layoutHistory: LayoutEditorHistory
     let windowSize: CGSize
     let contentBounds: CGRect
-    let previewTab: BrowserTab?
-    let previewSnapshot: NSImage?
     let runtimeState: RuntimeState
     let previewEnvironment: LayoutEnvironment
     let windowBackground: AnyView
@@ -60,7 +83,7 @@ private struct BrowserContentView: View {
     @ObservedObject var layoutStore: LayoutStore
 
     let layoutEnvironment: LayoutEnvironment
-    let settingsContext: BrowserSettingsContext
+    let settingsContext: BrowserSettingsContext?
     let shouldMountWebView: Bool
     let webCornerRadius: CGFloat
     let occlusionRects: [CGRect]
@@ -83,6 +106,7 @@ private struct BrowserContentView: View {
                         browser.closeTab(id: tab.id)
                     }
                 )
+                .id(tab.id)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: webCornerRadius, style: .continuous))
@@ -93,7 +117,6 @@ private struct BrowserContentView: View {
                 occlusionRects: occlusionRects,
                 onMount: onWebViewMounted
             )
-            .id(tab.id)
         } else {
             Color.white
                 .clipShape(RoundedRectangle(cornerRadius: webCornerRadius, style: .continuous))
@@ -107,31 +130,36 @@ private struct BrowserInternalPageView: View {
     @ObservedObject var browser: BrowserState
     @ObservedObject var layoutStore: LayoutStore
     let layoutEnvironment: LayoutEnvironment
-    let settingsContext: BrowserSettingsContext
+    let settingsContext: BrowserSettingsContext?
     let onClose: () -> Void
 
     var body: some View {
         switch page {
         case .settings(let section):
-            BrowserSettingsPage(
-                section: section,
-                browser: browser,
-                layoutStore: layoutStore,
-                layoutDraftStore: settingsContext.layoutDraftStore,
-                keybindStore: settingsContext.keybindStore,
-                profileStore: settingsContext.profileStore,
-                defaultBrowser: settingsContext.defaultBrowser,
-                windowSize: settingsContext.windowSize,
-                contentBounds: settingsContext.contentBounds,
-                previewTab: settingsContext.previewTab,
-                previewSnapshot: settingsContext.previewSnapshot,
-                runtimeState: settingsContext.runtimeState,
-                previewEnvironment: settingsContext.previewEnvironment,
-                windowBackground: settingsContext.windowBackground,
-                onSectionChange: { newSection in
-                    browser.openInternalPage(.settings(section: newSection))
-                }
-            )
+            if let settingsContext {
+                BrowserSettingsPage(
+                    section: section,
+                    browser: browser,
+                    layoutStore: layoutStore,
+                    layoutHistory: settingsContext.layoutHistory,
+                    keybindStore: settingsContext.keybindStore,
+                    profileStore: settingsContext.profileStore,
+                    defaultBrowser: settingsContext.defaultBrowser,
+                    windowSize: settingsContext.windowSize,
+                    contentBounds: settingsContext.contentBounds,
+                    runtimeState: settingsContext.runtimeState,
+                    previewEnvironment: settingsContext.previewEnvironment,
+                    windowBackground: settingsContext.windowBackground,
+                    onSectionChange: { newSection in
+                        browser.openInternalPage(.settings(section: newSection))
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .passwords:
+            PasswordsPage(browser: browser, profile: ProfileStore.shared.activeProfile) {
+                browser.openInternalPage(.settings(section: .layout))
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .component(let route):
             ZStack {
@@ -187,13 +215,11 @@ struct BrowserWindowView: View {
     @ObservedObject private var profileStore = ProfileStore.shared
     @ObservedObject private var defaultBrowser = DefaultBrowserController.shared
     @StateObject private var runtime = ComponentRuntime()
-    @StateObject private var layoutDraftStore = LayoutEditorDraftStore()
+    @StateObject private var panelTimers = PanelTimerStorage()
+    @ObservedObject private var layoutHistory = LayoutEditorHistory.shared
     /// Components open because the pointer is over their hover area or over them,
     /// including for a moment after it leaves.
     @State private var hovered: Set<String> = []
-    @State private var pendingHoverClose: [String: DispatchWorkItem] = [:]
-    /// Panels with `closeAfter` waiting to close themselves, by name.
-    @State private var pendingAutoClose: [String: DispatchWorkItem] = [:]
     /// Panels with `closeAfter` the pointer is over, which don't close themselves yet.
     @State private var pointerOverPanels: Set<String> = []
     @State private var commandKeyMonitor: Any?
@@ -244,6 +270,9 @@ struct BrowserWindowView: View {
             || (layoutStore.userComponents + layoutStore.instanceDefinitions).contains {
                 $0.uses.contains("history") && (isPageTabOpen($0) || isOpen($0.type) || $0.activator(.when) != nil)
             }
+            || LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents).contains {
+                $0.provider.uses.contains("history") && isOpen($0.list.name)
+            }
         return browser.addonState(
             isDefaultBrowser: defaultBrowser.isDefaultBrowser,
             uses: uses,
@@ -252,52 +281,104 @@ struct BrowserWindowView: View {
     }
 
     private var componentProps: [String: [String: JSONValue]] {
-        LayoutStore.renderProps(in: renderDocument, components: layoutStore.userComponents)
+        LayoutStore.renderProps(in: layoutStore.document, components: layoutStore.userComponents)
     }
 
-    /// The window's layout with what Aria draws over pages, so components placed in either render.
-    private var renderDocument: LayoutDocument {
-        var merged = layoutStore.document
-        merged.root += layoutStore.renderedPageContent.root
-        return merged
-    }
-
-    /// What the lists in the layout show, by source, as many as the longest list of each takes.
+    /// What the lists Aria fills show, by source, as many as the longest list of each takes.
     private var listRows: [ListSource: [AnyJSON]] {
         var limits: [ListSource: Int] = [:]
-        for list in layoutStore.document.allNodes + layoutStore.pageContent.allNodes where list.isList {
+        for list in layoutStore.document.allNodes
+        where list.isList && list.listSettings.source != .component {
             limits[list.listSettings.source] = max(limits[list.listSettings.source] ?? 0, list.listSettings.limit)
         }
-        let suggestions = runtime.items["Suggestions"] ?? []
         return limits.reduce(into: [:]) { rows, entry in
-            rows[entry.key] = ListRows.rows(entry.key, browser: browser, limit: entry.value, suggestions: suggestions)
+            rows[entry.key] = ListRows.rows(entry.key, browser: browser, limit: entry.value)
         }
     }
 
-    private func renderInput(rows: [ListSource: [AnyJSON]]) -> RenderInput {
-        let document = renderDocument
-        var input = RenderInput(sources: LayoutStore.renderSources(layoutStore.sources, in: document,
-                                                                   components: layoutStore.userComponents),
-                                props: componentProps, state: runtimeState)
+    /// What each provided list shows, by list id: its provider's rows for it, as many as it shows, with the
+    /// one ↑ and ↓ highlighted marked `selected` (matched by row id so async re-ranks never race).
+    private var providedRows: [String: [AnyJSON]] {
+        var result: [String: [AnyJSON]] = [:]
+        for (list, _) in LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents) {
+            let rows = (runtime.items[LayoutStore.providerName(of: list)] ?? []).prefix(max(0, list.listSettings.limit))
+            let selectedID = browser.listSelection[list.id]
+            result[list.id] = rows.map { row in
+                guard case .object(var object) = row else { return row }
+                let rowID = object["id"]?.string
+                object["selected"] = AnyJSON(selectedID != nil && rowID == selectedID)
+                return .object(object)
+            }
+        }
+        return result
+    }
+
+    private func shouldRenderInLiveWindow(_ name: String) -> Bool {
+        if let definition = layoutStore.definition(for: name) {
+            switch definition.opensAs {
+            case .page:
+                return isPageTabOpen(definition)
+            case .overlay:
+                return definition.alwaysOpen
+                    || runtime.toggled.contains(name)
+                    || hovered.contains(name)
+                    || runtime.parents.values.contains(name)
+                    || runtime.holds.values.contains(name)
+                    || definition.activator(.when) != nil
+            case .nowhere, .placed:
+                return true
+            }
+        }
+        return true
+    }
+
+    private func makeRenderInput(state: RuntimeState, rows: [ListSource: [AnyJSON]], provided: [String: [AnyJSON]]) -> RenderInput {
+        let document = layoutStore.document
+        var sources = LayoutStore.renderSources(layoutStore.sources, in: document,
+                                                components: layoutStore.userComponents)
+        // Skip closed overlays, closed page components, and closed list providers to prevent background render fan-out.
+        for name in Array(sources.keys) where !shouldRenderInLiveWindow(name) {
+            sources.removeValue(forKey: name)
+        }
+        let providedListEntries = LayoutStore.providedLists(in: document, components: layoutStore.userComponents)
+        for (list, provider) in providedListEntries {
+            let providerKey = LayoutStore.providerName(of: list)
+            let readsAddress = provider.provider.map { spec in
+                spec.inputs.contains { spec.input($0.name, in: list.listSettings) == "address" }
+            } ?? false
+            if !isOpen(list.name) && !(readsAddress && browser.address.isEditing) {
+                sources.removeValue(forKey: providerKey)
+            }
+        }
+        var input = RenderInput(sources: sources, props: componentProps, state: state)
+        input.inputs = LayoutStore.providerInputs(in: document, components: layoutStore.userComponents) { browser.inputValue($0) }
         LayoutStore.addRows(to: &input, sources: layoutStore.sources, in: document,
                             components: layoutStore.userComponents) { list in
-            Array((rows[list.listSettings.source] ?? []).prefix(max(0, list.listSettings.limit)))
+            if list.listSettings.source == .component { return provided[list.id] ?? [] }
+            return Array((rows[list.listSettings.source] ?? []).prefix(max(0, list.listSettings.limit)))
         }
         return input
     }
 
-    private var renderInput: RenderInput { renderInput(rows: listRows) }
-
     var body: some View {
-        // Built once per update: it encodes the browser state components read.
-        let input = renderInput
+        // Built once per update: avoids recomputing runtimeState, listRows, and providedRows multiple times per body pass.
+        let state = runtimeState
+        let rows = listRows
+        let provided = providedRows
+        let input = makeRenderInput(state: state, rows: rows, provided: provided)
         return GeometryReader { proxy in
-            windowCanvas(size: proxy.size)
+            windowCanvas(size: proxy.size, state: state, rows: rows, provided: provided, input: input)
         }
         .ignoresSafeArea()
         .preferredColorScheme(preferredColorScheme)
         .background(
-            WindowAccessor { window in
+            WindowAccessor(
+                trigger: WindowAppearanceTrigger(
+                    bezelStyle: browser.bezelStyle,
+                    accentColorHex: browser.accentColorHex,
+                    hidesStandardWindowButtons: !showsNativeWindowControls
+                )
+            ) { window in
                 WindowAccessor.configureBrowserWindow(
                     window,
                     bezelStyle: browser.bezelStyle,
@@ -315,16 +396,11 @@ struct BrowserWindowView: View {
         )
         // Menu commands go through components first, so one can take them over.
         .focusedSceneValue(\.browserCommandActions, BrowserCommandActions(
+            id: ObjectIdentifier(browser),
             hasFindQuery: !browser.findQuery.isEmpty,
             run: { runCommand($0, origin: .userAction) }
         ))
         .task(id: input) { await runtime.update(input) }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            layoutStore.reloadConfigIfErrored()
-            layoutStore.reloadComponents()
-            keybindStore.reload()
-            defaultBrowser.refresh()
-        }
         .onChange(of: profileStore.activeProfileID) { _, newID in
             if let profile = profileStore.profile(withID: newID) {
                 clearHover()
@@ -371,13 +447,17 @@ struct BrowserWindowView: View {
             webViewOcclusionRootRects = []
         }
         .onDisappear {
+            browser.onNoticeAction = nil
+            browser.onPageEvent = nil
+            panelTimers.cancelAll()
             externalURLRouter.unregister(id: externalURLRegistrationID)
             externalURLRegistrationID = nil
             removeCommandKeyMonitor()
         }
     }
 
-    private func windowCanvas(size: CGSize) -> some View {
+    private func windowCanvas(size: CGSize, state: RuntimeState, rows: [ListSource: [AnyJSON]],
+                              provided: [String: [AnyJSON]], input: RenderInput) -> some View {
         let isElementFullscreenActive = browser.isElementFullscreenActive
         let topInset = isElementFullscreenActive ? topChromeHeight : effectiveTopChromeHeight
         let bounds = CGRect(
@@ -389,7 +469,12 @@ struct BrowserWindowView: View {
         let document = layoutStore.document
         let hidden = closedViews(in: document)
         let frames = WindowFrames(document, in: bounds, hidden: hidden) { natural($0) }
-        let isShowingInternalPage = BrowserInternalPage.page(for: browser.activeTab?.url) != nil
+        let internalPage = BrowserInternalPage.page(for: browser.activeTab?.url)
+        let isShowingInternalPage = internalPage != nil
+        let isShowingSettings: Bool = {
+            if case .settings = internalPage { return true }
+            return false
+        }()
         let webRect: CGRect
         if isElementFullscreenActive {
             webRect = bounds
@@ -406,27 +491,27 @@ struct BrowserWindowView: View {
         let webSize = webRect.size
         let webRadius = document.props(of: LayoutDocument.webViewType)["cornerRadius"]?.number.map { CGFloat($0) }
             ?? webCornerRadius
-        let liveEnvironment = layoutEnvironment(isPreview: false)
-        let settingsContext = BrowserSettingsContext(
-            keybindStore: keybindStore,
-            profileStore: profileStore,
-            defaultBrowser: defaultBrowser,
-            layoutDraftStore: layoutDraftStore,
-            windowSize: size,
-            contentBounds: bounds,
-            previewTab: browser.tabs.first { BrowserInternalPage.page(for: $0.url) == nil },
-            previewSnapshot: browser.lastWebSnapshot,
-            runtimeState: runtimeState,
-            previewEnvironment: layoutEnvironment(isPreview: true),
-            windowBackground: AnyView(
-                BrowserChromeBackground(
-                    bezelStyle: browser.bezelStyle,
-                    cornerRadius: shellCornerRadius,
-                    effect: .material,
-                    accentColor: browser.accentNSColor
+        let liveEnvironment = layoutEnvironment(isPreview: false, rows: rows, provided: provided, input: input)
+        let settingsContext: BrowserSettingsContext? = isShowingSettings
+            ? BrowserSettingsContext(
+                keybindStore: keybindStore,
+                profileStore: profileStore,
+                defaultBrowser: defaultBrowser,
+                layoutHistory: layoutHistory,
+                windowSize: size,
+                contentBounds: bounds,
+                runtimeState: state,
+                previewEnvironment: layoutEnvironment(isPreview: true, rows: rows, provided: provided, input: input),
+                windowBackground: AnyView(
+                    BrowserChromeBackground(
+                        bezelStyle: browser.bezelStyle,
+                        cornerRadius: shellCornerRadius,
+                        effect: .material,
+                        accentColor: browser.accentNSColor
+                    )
                 )
             )
-        )
+            : nil
         return ZStack(alignment: .topLeading) {
             BrowserChromeBackground(
                 bezelStyle: browser.bezelStyle,
@@ -456,7 +541,6 @@ struct BrowserWindowView: View {
                             browser.webViewDidMount(for: activeTab.id)
                         }
                     )
-                    .id(activeTab.id)
                 } else {
                     Color.white
                 }
@@ -469,7 +553,7 @@ struct BrowserWindowView: View {
             if !isElementFullscreenActive {
                 let webViewOverlays = overlayComponents.filter { $0.overlayScope == "webview" }
                 if !isShowingInternalPage && !webViewOverlays.isEmpty && webSize.width > 0 && webSize.height > 0 {
-                    webViewOverlayLayer(webViewOverlays, size: webSize)
+                    webViewOverlayLayer(webViewOverlays, size: webSize, environment: liveEnvironment)
                         .frame(width: webSize.width, height: webSize.height)
                         .clipShape(RoundedRectangle(cornerRadius: webRadius, style: .continuous))
                         .offset(x: webOrigin.x, y: webOrigin.y)
@@ -498,10 +582,11 @@ struct BrowserWindowView: View {
                 )
                 .zIndex(1)
 
+                let hasPinnedPageOverlay = document.pagePanels.contains { PageContentLayout.anchor(of: $0) == .page }
                 if !isShowingInternalPage && webSize.width > 0 && webSize.height > 0
-                    && (browser.autofillOverlay != nil || browser.videoOverlay != nil) {
+                    && (browser.autofillOverlay != nil || browser.videoOverlay != nil || hasPinnedPageOverlay) {
                     PageContentOverlayLayer(
-                        document: layoutStore.renderedPageContent,
+                        document: document.pageOverlayDocument,
                         autofill: browser.autofillOverlay,
                         video: browser.videoOverlay,
                         tabID: browser.activeTab?.id,
@@ -518,7 +603,7 @@ struct BrowserWindowView: View {
                 let windowOverlays = overlayComponents.filter { $0.overlayScope != "webview" }
                 if !windowOverlays.isEmpty {
                     let topEdgeInset = max(14, webRect.minY + 10)
-                    overlayLayer(windowOverlays, size: size, topEdgeInset: topEdgeInset)
+                    overlayLayer(windowOverlays, size: size, topEdgeInset: topEdgeInset, environment: liveEnvironment)
                         .zIndex(3)
                 }
 
@@ -537,7 +622,7 @@ struct BrowserWindowView: View {
                         onApply: { style in
                             try layoutStore.applyStylePreset(style, allowOverwriteAfterBackup: true)
                             profileStore.setSkipEmptyOnboarding(false, for: profileStore.activeProfileID)
-                            layoutDraftStore.clear(for: profileStore.activeProfileID)
+                            layoutHistory.clear(for: profileStore.activeProfileID)
                         },
                         onStartBlank: {
                             profileStore.setSkipEmptyOnboarding(true, for: profileStore.activeProfileID)
@@ -559,20 +644,21 @@ struct BrowserWindowView: View {
         .frame(width: size.width, height: size.height)
         .coordinateSpace(name: BrowserWindowCoordinateSpace.root)
         .onPreferenceChange(WebViewOcclusionPreferenceKey.self) { rects in
-            webViewOcclusionRootRects = rects
+            if !Self.rectsApproximatelyEqual(webViewOcclusionRootRects, rects) {
+                webViewOcclusionRootRects = rects
+            }
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.16), value: runtime.toggled)
         .animation(.easeInOut(duration: 0.16), value: browser.bezelStyle)
         .animation(.easeInOut(duration: 0.16), value: browser.accentColorHex)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: browser.toasts)
         .animation(.easeInOut(duration: 0.18), value: isOnboardingPresented)
         .onChange(of: openComponents) { before, after in componentsChanged(from: before, to: after) }
     }
 
     /// Open overlay components scoped strictly to the WebView area (e.g. PageFailure)
     /// so they never cover browser chrome, sidebar, or native Settings.
-    private func webViewOverlayLayer(_ overlays: [ComponentDefinition], size: CGSize) -> some View {
+    private func webViewOverlayLayer(_ overlays: [ComponentDefinition], size: CGSize, environment: LayoutEnvironment) -> some View {
         let top = overlays.contains { $0.overlayAlign == "top" }
         return ZStack(alignment: top ? .top : .center) {
             Color(nsColor: .windowBackgroundColor).opacity(0.94)
@@ -580,7 +666,7 @@ struct BrowserWindowView: View {
                 .webViewOcclusionRegion()
             VStack(spacing: 12) {
                 ForEach(overlays) { definition in
-                    sizedComponent(definition)
+                    sizedComponent(definition, environment: environment)
                         .allowsHitTesting(!definition.clickThrough)
                         .modifier(OcclusionModifier(enabled: !definition.clickThrough))
                         .shadow(color: .black.opacity(0.18), radius: 14, y: 7)
@@ -594,7 +680,8 @@ struct BrowserWindowView: View {
     }
 
     /// Open overlay components over the window, each positioned according to its `align` setting.
-    private func overlayLayer(_ overlays: [ComponentDefinition], size: CGSize, topEdgeInset: CGFloat) -> some View {
+    private func overlayLayer(_ overlays: [ComponentDefinition], size: CGSize, topEdgeInset: CGFloat,
+                              environment: LayoutEnvironment) -> some View {
         let scrimOverlays = overlays.filter { !$0.clickThrough && $0.scrim != "none" }
         let scrim = scrimOverlays.last?.scrim ?? "none"
         let buckets: [(key: String, alignment: Alignment, edges: EdgeInsets)] = [
@@ -618,7 +705,7 @@ struct BrowserWindowView: View {
                 if !items.isEmpty {
                     VStack(alignment: horizontalAlignment(for: bucket.key), spacing: 10) {
                         ForEach(items) { definition in
-                            sizedComponent(definition)
+                            sizedComponent(definition, environment: environment)
                                 .allowsHitTesting(!definition.clickThrough)
                                 .modifier(OcclusionModifier(enabled: !definition.clickThrough))
                                 .shadow(color: .black.opacity(0.22), radius: 14, y: 7)
@@ -665,9 +752,14 @@ struct BrowserWindowView: View {
 
             let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
             if isLayoutEditorActive {
-                // Route layout editing and native text shortcuts before browser keybinds.
-                if modifiers == [.command], let key = event.charactersIgnoringModifiers?.lowercased(), ["c", "v", "z", "s"].contains(key) {
-                    return event
+                // Route layout editing (copy/paste/undo/redo) and native text shortcuts before browser keybinds.
+                if let key = event.charactersIgnoringModifiers?.lowercased() {
+                    if modifiers == [.command], ["c", "v", "x", "a", "z"].contains(key) {
+                        return event
+                    }
+                    if modifiers == [.command, .shift], key == "z" {
+                        return event
+                    }
                 }
                 if modifiers.isEmpty && event.keyCode == 53 && runtime.toggled.isEmpty {
                     return event
@@ -675,10 +767,17 @@ struct BrowserWindowView: View {
             }
 
             // Esc closes components opened by a button, shortcut or command, and stops address editing.
+            // Let a focused text field handle its own Esc (e.g. Find or History search) when not editing the address bar.
             if modifiers.isEmpty && event.keyCode == 53 && (!runtime.toggled.isEmpty || browser.address.isEditing) {
-                if browser.address.isEditing { finishAddress(focusPage: true) }
-                runtime.closeAll()
-                return nil
+                if browser.address.isEditing {
+                    finishAddress(focusPage: true)
+                    runtime.closeAll()
+                    return nil
+                }
+                if !(windowReference.window?.firstResponder is NSTextView) {
+                    runtime.closeAll()
+                    return nil
+                }
             }
 
             guard !modifiers.isDisjoint(with: [.command, .control, .option]) else { return event }
@@ -728,9 +827,6 @@ struct BrowserWindowView: View {
     }
 
     private func openInternalPage(_ page: BrowserInternalPage) {
-        if case .settings = page {
-            browser.captureLastWebSnapshotIfPossible()
-        }
         runtime.closeAll()
         browser.openInternalPage(page)
     }
@@ -798,14 +894,15 @@ struct BrowserWindowView: View {
     /// Starts, or starts over, the count after which a panel with `closeAfter` closes itself.
     /// While the pointer is over the panel, it waits another round.
     private func restartAutoClose(_ name: String) {
-        pendingAutoClose.removeValue(forKey: name)?.cancel()
+        panelTimers.pendingAutoClose.removeValue(forKey: name)?.cancel()
         guard let id = LayoutDocument.panelID(name), let settings = layoutStore.document.node(id)?.settings,
               !settings.alwaysShowing, let delay = settings.closeAfter else { return }
+        let timers = panelTimers
         let work = DispatchWorkItem {
-            pendingAutoClose[name] = nil
+            timers.pendingAutoClose[name] = nil
             if pointerOverPanels.contains(name) { restartAutoClose(name) } else { forceClose(name) }
         }
-        pendingAutoClose[name] = work
+        panelTimers.pendingAutoClose[name] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + min(3600, max(0.1, delay)), execute: work)
     }
 
@@ -841,6 +938,8 @@ struct BrowserWindowView: View {
 
     /// Runs components' onOpen and onClose, and puts closed components back to their starting state.
     private func componentsChanged(from before: Set<String>, to after: Set<String>) {
+        browser.isConsoleVisible = after.contains { layoutStore.definition(for: $0)?.uses.contains("console") == true }
+        browser.isHistoryVisible = after.contains { layoutStore.definition(for: $0)?.uses.contains("history") == true }
         for name in after.subtracting(before) {
             restartAutoClose(name)
             let definition = layoutStore.definition(for: name)
@@ -858,7 +957,7 @@ struct BrowserWindowView: View {
             }
         }
         for name in before.subtracting(after) {
-            pendingAutoClose.removeValue(forKey: name)?.cancel()
+            panelTimers.pendingAutoClose.removeValue(forKey: name)?.cancel()
             runtime.resetLocal(name)
             if let hook = layoutStore.definition(for: name)?.onClose {
                 perform(hook, in: name, host: name, origin: .lifecycle, event: nil)
@@ -888,9 +987,9 @@ struct BrowserWindowView: View {
         layoutStore.userComponents.filter { $0.opensAs == .overlay && isOpen($0.type) }
     }
 
-    private func sizedComponent(_ definition: ComponentDefinition) -> some View {
+    private func sizedComponent(_ definition: ComponentDefinition, environment: LayoutEnvironment) -> some View {
         ComponentView(node: LayoutNode(id: "overlay-\(definition.type)", type: definition.type), host: definition.type,
-                      axis: .vertical, fills: definition.height != nil, environment: layoutEnvironment(isPreview: false))
+                      axis: .vertical, fills: definition.height != nil, environment: environment)
             .frame(width: definition.width, height: definition.height)
             .fixedSize(horizontal: definition.width == nil, vertical: definition.height == nil)
     }
@@ -936,7 +1035,7 @@ struct BrowserWindowView: View {
                 return isOpen(handler.type)
             }
             if action.target == "downloads" {
-                return layoutStore.nodes(showing: "downloads").contains { isOpen($0.name) }
+                return layoutStore.nodes(withRole: "downloads").contains { isOpen($0.name) }
                     || (!layoutStore.lists(of: .downloads).isEmpty && isOpen(ListSource.downloads.name))
             }
         }
@@ -993,7 +1092,13 @@ struct BrowserWindowView: View {
                 else { for panel in panels { runtime.close(panel.name) } }
             }
         case .command:
-            runCommand(action.target, action.arg ?? event, from: component, host: ownerHost, origin: origin, handled: handled)
+            var arg = action.arg ?? event
+            // An input set as it's typed takes what was typed.
+            if action.target == "setInput", case .object(var object)? = action.arg, object["text"] == nil, let text = event?.string {
+                object["text"] = AnyJSON(text)
+                arg = .object(object)
+            }
+            runCommand(action.target, arg, from: component, host: ownerHost, origin: origin, handled: handled)
         case .openTab:
             _ = browser.openNewTab(from: action.target.isEmpty ? event?.string ?? "" : action.target)
         case .navigate:
@@ -1014,7 +1119,9 @@ struct BrowserWindowView: View {
     /// (unless host-protected or the component itself is calling through to Aria's SDK).
     private func runCommand(_ command: String, _ arg: AnyJSON? = nil, from component: String = "",
                             host: String = "", origin: ActionOrigin = .userAction, handled: Set<String> = []) {
-        guard AriaSDK.Policy.isAllowed(command, origin: origin) else {
+        let callerUses = layoutStore.definition(for: component)?.uses ?? []
+        if let denial = AriaSDK.Policy.denialReason(command, origin: origin, callerComponent: component, callerUses: callerUses) {
+            if !component.isEmpty { runtime.report(component, denial) }
             return
         }
         if AriaSDK.Policy.allowsAddonOverride(command, from: component),
@@ -1042,15 +1149,15 @@ struct BrowserWindowView: View {
             openInternalPage(.settings(section: .profiles))
         case "resetLayout":
             try? layoutStore.resetToDefaultLayout()
-            layoutDraftStore.clear(for: profileStore.activeProfileID)
-        case "editAddress" where !layoutStore.nodes(showing: "address").isEmpty:
+            layoutHistory.clear(for: profileStore.activeProfileID)
+        case "editAddress" where !layoutStore.nodes(withRole: "address").isEmpty:
             beginAddress(.navigate, text: arg?.string ?? browser.activeTab?.addressText ?? "")
         case "newTab" where (arg?.string ?? "").trimmingCharacters(in: .whitespaces).isEmpty
-            && !layoutStore.nodes(showing: "address").isEmpty:
+            && !layoutStore.nodes(withRole: "address").isEmpty:
             // A field that's always showing edits in place on a blank tab; one in a panel opens it, and
             // what's typed opens in a new tab. The layout editor covers the window's panels, so from it
             // the new tab opens first and its address is edited there.
-            if isLayoutEditorActive || layoutStore.nodes(showing: "address").contains(where: { panelsOpening($0.name).isEmpty }) {
+            if isLayoutEditorActive || layoutStore.nodes(withRole: "address").contains(where: { panelsOpening($0.name).isEmpty }) {
                 browser.newTab()
                 beginAddress(.navigate, text: "")
             } else {
@@ -1058,19 +1165,34 @@ struct BrowserWindowView: View {
             }
         case "typeAddress":
             browser.typeAddress(arg?.string ?? "")
-            // A field's linked component, like its suggestions, opens once something is typed.
-            // Never close a panel that also holds the field itself (like an Arc-style centered prompt).
-            let typed = !browser.address.text.trimmingCharacters(in: .whitespaces).isEmpty
-            for field in layoutStore.nodes(showing: "address") {
-                guard let linked = field.props?["linked"]?.string, !linked.isEmpty else { continue }
-                if !typed {
-                    let ancestors = Set(layoutStore.document.ancestors(of: field.id).map(\.id))
-                    let linkedPanels = panelsOpening(linked)
-                    if linkedPanels.contains(where: { ancestors.contains($0.id) }) { continue }
-                }
-                perform(PieceAction(kind: typed ? .open : .close, target: linked), in: field.name, host: field.name,
-                        origin: .userAction, event: nil)
+            openLinked(by: layoutStore.nodes(withRole: "address"), typed: browser.address.text)
+        case "setInput":
+            guard let name = arg?["name"]?.string, !name.isEmpty else { return }
+            let text = arg?["text"]?.string ?? ""
+            browser.setInput(name, text)
+            openLinked(by: layoutStore.nodes(withRole: "input").filter { $0.props?["input"]?.string == name }, typed: text)
+        case "blurInput":
+            guard let name = arg?.string, !name.isEmpty else { return }
+            blurInput(name)
+        case "moveSelection":
+            guard let list = arg?["list"]?.string, let by = arg?["by"]?.number else { return }
+            moveSelection(in: list, by: Int(by), host: component)
+        case "chooseSelection":
+            guard let list = arg?["list"]?.string, !chooseSelection(in: list, origin: origin) else { return }
+            // Nothing highlighted: the field's own action, like opening the address typed, or the first row.
+            if let otherwise = arg?["otherwise"]?.string, !otherwise.isEmpty, otherwise != "chooseSelection" {
+                runCommand(otherwise, nil, from: component, host: host, origin: origin, handled: handled)
+            } else if let shown = providedList(named: list), let id = shown.rows.first?["id"]?.string {
+                chooseRow(id, inList: shown.list.id, origin: origin)
             }
+        case "chooseRow":
+            guard let list = arg?["list"]?.string, let id = arg?["id"]?.string else { return }
+            chooseRow(id, inList: list, action: arg?["action"]?.string, origin: origin)
+        case "listKey":
+            guard let list = arg?["list"]?.string, let key = arg?["key"]?.string,
+                  let shown = providedList(named: list), let action = shown.provider.onKey else { return }
+            let name = LayoutStore.providerName(of: shown.list)
+            perform(action, in: name, host: name, origin: origin, event: AnyJSON(key))
         case "submitAddress":
             browser.submitAddress(arg?.string)
             finishAddress(focusPage: true)
@@ -1078,19 +1200,19 @@ struct BrowserWindowView: View {
             finishAddress(focusPage: true)
         case "blurAddress":
             blurAddress()
-        case "find" where arg == nil && !layoutStore.nodes(showing: "find").isEmpty:
-            for field in layoutStore.nodes(showing: "find") where !panelsOpening(field.name).isEmpty {
+        case "find" where arg == nil && !layoutStore.nodes(withRole: "find").isEmpty:
+            for field in layoutStore.nodes(withRole: "find") where !panelsOpening(field.name).isEmpty {
                 perform(PieceAction(kind: .open, target: field.name), in: field.name, host: field.name, origin: origin, event: nil)
             }
+            FocusKeyBuffer.start(in: windowReference.window)
             browser.focusFind()
-        case "downloads" where !layoutStore.nodes(showing: "downloads").isEmpty || !layoutStore.lists(of: .downloads).isEmpty:
-            let names = layoutStore.nodes(showing: "downloads").map(\.name)
+        case "downloads" where !layoutStore.nodes(withRole: "downloads").isEmpty || !layoutStore.lists(of: .downloads).isEmpty:
+            let names = layoutStore.nodes(withRole: "downloads").map(\.name)
                 + (layoutStore.lists(of: .downloads).isEmpty ? [] : [ListSource.downloads.name])
             for name in names {
                 perform(PieceAction(kind: .toggle, target: name), in: name, host: name, origin: origin, event: nil)
             }
         default:
-            let callerUses = layoutStore.definition(for: component)?.uses ?? []
             if !browser.runAddonCommand(
                 command,
                 arg,
@@ -1103,21 +1225,92 @@ struct BrowserWindowView: View {
         }
     }
 
-    // MARK: Address
+    // MARK: Provided lists
+
+    /// A field's linked list, like its suggestions, opens once something is typed, and closes when it's
+    /// cleared, unless a panel the field itself sits in opens with it (like an Arc-style centered prompt).
+    private func openLinked(by fields: [LayoutNode], typed text: String) {
+        let typed = !text.trimmingCharacters(in: .whitespaces).isEmpty
+        for field in fields {
+            guard let linked = field.props?["linked"]?.string, !linked.isEmpty else { continue }
+            if !typed {
+                let ancestors = Set(layoutStore.document.ancestors(of: field.id).map(\.id))
+                if panelsOpening(linked).contains(where: { ancestors.contains($0.id) }) { continue }
+            }
+            perform(PieceAction(kind: typed ? .open : .close, target: linked), in: field.name, host: field.name,
+                    origin: .userAction, event: nil)
+        }
+    }
+
+    /// The first list matching `name` (by node id or list name) showing rows, else the first matching, with its provider.
+    private func providedList(named name: String) -> (list: LayoutNode, provider: ComponentDefinition, rows: [AnyJSON])? {
+        let rows = providedRows
+        let lists = LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents)
+            .filter { $0.list.id == name || $0.list.name == name }
+        guard let shown = lists.first(where: { !(rows[$0.list.id] ?? []).isEmpty }) ?? lists.first else { return nil }
+        return (shown.list, shown.provider, rows[shown.list.id] ?? [])
+    }
+
+    /// Moves the highlighted row of the list `name` by `by`, wrapping cleanly through no row, and opens it.
+    /// Stores the highlighted row's `id` keyed by `shown.list.id` so async provider re-ranks never pick a stale row.
+    private func moveSelection(in name: String, by: Int, host: String) {
+        guard let shown = providedList(named: name), by != 0 else { return }
+        perform(PieceAction(kind: .open, target: name), in: host, host: host, origin: .userKey, event: nil)
+        let count = shown.rows.count
+        guard count > 0 else { return }
+        let currentID = browser.listSelection[shown.list.id]
+        let current = currentID.flatMap { id in shown.rows.firstIndex { $0["id"]?.string == id } } ?? -1
+        let next: Int
+        if by > 0 {
+            let candidate = current + by
+            next = candidate >= count ? -1 : candidate
+        } else {
+            let candidate = current == -1 ? count - 1 : current + by
+            next = candidate < 0 ? -1 : candidate
+        }
+        let targetID = next >= 0 && next < count ? shown.rows[next]["id"]?.string : nil
+        browser.selectListRow(shown.list.id, targetID)
+    }
+
+    /// Picks the highlighted row of the list `name`. Returns false when no row is currently highlighted.
+    private func chooseSelection(in name: String, origin: ActionOrigin) -> Bool {
+        guard let shown = providedList(named: name),
+              let id = browser.listSelection[shown.list.id],
+              shown.rows.contains(where: { $0["id"]?.string == id }) else { return false }
+        chooseRow(id, inList: shown.list.id, origin: origin)
+        return true
+    }
+
+    /// Runs a provider's `select` for one of the rows it gave a list. When triggered by an item's
+    /// declarative action or dismiss button, passes `row["action"]`.
+    private func chooseRow(_ id: String, inList listID: String, action actionID: String? = nil, origin: ActionOrigin) {
+        guard let shown = LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents)
+                .first(where: { $0.list.id == listID }),
+              let action = shown.provider.onSelect,
+              case .object(var row)? = providedRows[listID]?.first(where: { $0["id"]?.string == id }) else { return }
+        row["selected"] = nil
+        if let actionID { row["action"] = AnyJSON(actionID) }
+        let name = LayoutStore.providerName(of: shown.list)
+        perform(action, in: name, host: name, origin: origin, event: .object(row))
+    }
+
+    // MARK: Address & Inputs
 
     /// Starts typing an address, opening the panels around the address fields.
     private func beginAddress(_ mode: AddressEditing.Mode, text: String) {
+        FocusKeyBuffer.start(in: windowReference.window)
         browser.beginAddress(mode, text: text)
         browser.refreshHistoryEntries()
-        for field in layoutStore.nodes(showing: "address") where !panelsOpening(field.name).isEmpty {
+        for field in layoutStore.nodes(withRole: "address") where !panelsOpening(field.name).isEmpty {
             perform(PieceAction(kind: .open, target: field.name), in: field.name, host: field.name, origin: .userAction, event: nil)
         }
     }
 
     /// Stops typing an address: closes what the address fields opened, and the panels around them.
     private func finishAddress(focusPage: Bool) {
+        FocusKeyBuffer.cancel()
         browser.endAddress()
-        for field in layoutStore.nodes(showing: "address") {
+        for field in layoutStore.nodes(withRole: "address") {
             if let linked = field.props?["linked"]?.string, !linked.isEmpty {
                 perform(PieceAction(kind: .close, target: linked), in: field.name, host: field.name, origin: .userAction, event: nil)
             }
@@ -1128,24 +1321,41 @@ struct BrowserWindowView: View {
         if focusPage { browser.focusActivePage() }
     }
 
+    /// Runs `action` after a short delay once any in-progress mouse click ends, cleaning up if the app resigns
+    /// active or times out so local monitors never leak when clicking outside Aria.
+    private func afterMouseUp(delay: TimeInterval = 0.15, _ action: @escaping @MainActor () -> Void) {
+        let schedule: @MainActor () -> Void = {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                action()
+            }
+        }
+        guard NSEvent.pressedMouseButtons & 1 != 0 else { schedule(); return }
+        whenMouseUp(schedule)
+    }
+
     /// An address field lost the keyboard. Editing stops once a click in progress, like one on a
     /// suggestion, has finished, unless editing started again meanwhile.
     private func blurAddress() {
         let focus = browser.address.focus
-        let finish = {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard browser.address.isEditing, browser.address.focus == focus else { return }
-                finishAddress(focusPage: false)
-            }
+        afterMouseUp {
+            guard browser.address.isEditing, browser.address.focus == focus else { return }
+            finishAddress(focusPage: false)
         }
-        guard NSEvent.pressedMouseButtons & 1 != 0 else { finish(); return }
-        final class Box { var monitor: Any? }
-        let box = Box()
-        box.monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
-            if let monitor = box.monitor { NSEvent.removeMonitor(monitor) }
-            box.monitor = nil
-            finish()
-            return event
+    }
+
+    /// A named input field lost the keyboard: close its linked panel once any click in progress finishes.
+    private func blurInput(_ name: String) {
+        let snapshot = browser.inputValue(name)
+        afterMouseUp {
+            guard browser.inputValue(name) == snapshot else { return }
+            for field in layoutStore.nodes(withRole: "input") where field.props?["input"]?.string == name {
+                guard let linked = field.props?["linked"]?.string, !linked.isEmpty else { continue }
+                let ancestors = Set(layoutStore.document.ancestors(of: field.id).map(\.id))
+                if panelsOpening(linked).contains(where: { ancestors.contains($0.id) }) { continue }
+                perform(PieceAction(kind: .close, target: linked), in: field.name, host: field.name,
+                        origin: .userAction, event: nil)
+            }
         }
     }
 
@@ -1170,9 +1380,8 @@ struct BrowserWindowView: View {
         }
     }
 
-    private func layoutEnvironment(isPreview: Bool) -> LayoutEnvironment {
-        let rows = listRows
-        let input = renderInput(rows: rows)
+    private func layoutEnvironment(isPreview: Bool, rows: [ListSource: [AnyJSON]],
+                                   provided: [String: [AnyJSON]], input: RenderInput) -> LayoutEnvironment {
         return LayoutEnvironment(
             definition: { layoutStore.definition(for: $0) },
             props: input.props,
@@ -1193,7 +1402,8 @@ struct BrowserWindowView: View {
             setLocal: { name, key, value in runtime.setLocal(name, key, value) },
             favicon: { browser.addonFavicon($0) },
             accent: Color(nsColor: browser.accentNSColor),
-            listItems: rows
+            listItems: rows,
+            providedItems: provided
         )
     }
 
@@ -1228,7 +1438,7 @@ struct BrowserWindowView: View {
         case "right": [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
         case "top": [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         case "bottom": [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        default: [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        default: .all
         }
     }
 
@@ -1239,21 +1449,22 @@ struct BrowserWindowView: View {
         var inside = Set<String>()
         var over = Set<String>()
         if let point {
-            for node in layoutStore.document.allNodes {
+            let document = layoutStore.document
+            for node in document.allNodes {
                 guard var rect = frames.frames[node.id] else { continue }
                 switch node.role {
                 case .hover:
-                    guard layoutStore.document.triggerIsEnabled(node) else { continue }
                     if rect.minX <= bounds.minX + 0.5 { rect = CGRect(x: 0, y: rect.minY, width: rect.maxX, height: rect.height) }
                     if rect.maxX >= bounds.maxX - 0.5 { rect.size.width = size.width - rect.minX }
                     if rect.minY <= bounds.minY + 0.5 { rect = CGRect(x: rect.minX, y: 0, width: rect.width, height: rect.maxY) }
                     if rect.maxY >= bounds.maxY - 0.5 { rect.size.height = size.height - rect.minY }
-                    if rect.contains(point) { inside.insert(node.type) }
+                    if rect.contains(point), document.triggerIsEnabled(node) { inside.insert(node.type) }
                 // A closed component still has a frame, but the pointer can't be inside it.
                 case .view:
+                    guard rect.contains(point) else { continue }
                     let name = node.name
-                    if node.isPanel, node.settings.closeAfter != nil, rect.contains(point) { over.insert(name) }
-                    if rect.contains(point), layoutStore.definition(for: name)?.activator(.hover) != nil, isOpen(name) {
+                    if node.isPanel, node.settings.closeAfter != nil, isOpen(name) { over.insert(name) }
+                    if layoutStore.definition(for: name)?.activator(.hover) != nil, isOpen(name) {
                         inside.insert(name)
                     }
                 default:
@@ -1262,32 +1473,46 @@ struct BrowserWindowView: View {
             }
         }
         if over != pointerOverPanels { pointerOverPanels = over }
+        let timers = panelTimers
         for name in inside {
-            pendingHoverClose.removeValue(forKey: name)?.cancel()
+            timers.pendingHoverClose.removeValue(forKey: name)?.cancel()
             if !hovered.contains(name) { hovered.insert(name) }
         }
-        for name in hovered.subtracting(inside) where pendingHoverClose[name] == nil {
+        for name in hovered.subtracting(inside) where timers.pendingHoverClose[name] == nil {
             let delay = layoutStore.definition(for: name)?.activator(.hover)?.closeDelay ?? 0.1
             let work = DispatchWorkItem {
-                pendingHoverClose[name] = nil
+                timers.pendingHoverClose[name] = nil
                 hovered.remove(name)
             }
-            pendingHoverClose[name] = work
+            timers.pendingHoverClose[name] = work
             DispatchQueue.main.asyncAfter(deadline: .now() + min(3600, max(0, delay)), execute: work)
         }
     }
 
     private func forceClose(_ name: String) {
         runtime.close(name)
-        pendingAutoClose.removeValue(forKey: name)?.cancel()
-        pendingHoverClose.removeValue(forKey: name)?.cancel()
+        panelTimers.pendingAutoClose.removeValue(forKey: name)?.cancel()
+        panelTimers.pendingHoverClose.removeValue(forKey: name)?.cancel()
         hovered.remove(name)
     }
 
     private func clearHover() {
-        pendingHoverClose.values.forEach { $0.cancel() }
-        pendingHoverClose = [:]
+        panelTimers.pendingHoverClose.values.forEach { $0.cancel() }
+        panelTimers.pendingHoverClose.removeAll()
         hovered = []
+    }
+
+    private static func rectsApproximatelyEqual(_ lhs: [CGRect], _ rhs: [CGRect]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            if abs(a.origin.x - b.origin.x) > 0.5
+                || abs(a.origin.y - b.origin.y) > 0.5
+                || abs(a.size.width - b.size.width) > 0.5
+                || abs(a.size.height - b.size.height) > 0.5 {
+                return false
+            }
+        }
+        return true
     }
 
     private func webViewOcclusionRects(rootRects: [CGRect], webOrigin: CGPoint, webSize: CGSize) -> [CGRect] {

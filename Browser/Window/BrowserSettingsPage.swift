@@ -8,15 +8,13 @@ struct BrowserSettingsPage: View {
     let section: BrowserSettingsSection
     @ObservedObject var browser: BrowserState
     @ObservedObject var layoutStore: LayoutStore
-    @ObservedObject var layoutDraftStore: LayoutEditorDraftStore
+    let layoutHistory: LayoutEditorHistory
     @ObservedObject var keybindStore: KeybindStore
     @ObservedObject var profileStore: ProfileStore
     @ObservedObject var defaultBrowser: DefaultBrowserController
 
     let windowSize: CGSize
     let contentBounds: CGRect
-    let previewTab: BrowserTab?
-    let previewSnapshot: NSImage?
     let runtimeState: RuntimeState
     let previewEnvironment: LayoutEnvironment
     let windowBackground: AnyView
@@ -99,8 +97,6 @@ struct BrowserSettingsPage: View {
 
     private func sidebarRow(for section: BrowserSettingsSection) -> some View {
         let isSelected = self.section == section
-        let profileID = profileStore.activeProfileID
-        let hasUnsavedLayout = section == .layout && layoutDraftStore.hasUnsavedChanges(for: profileID)
         return Button {
             selectSection(section)
         } label: {
@@ -116,12 +112,7 @@ struct BrowserSettingsPage: View {
 
                 Spacer()
 
-                if hasUnsavedLayout {
-                    Circle()
-                        .fill(isSelected ? Color.white : Color.orange)
-                        .frame(width: 7, height: 7)
-                        .help("Unsaved layout changes")
-                } else if section == .layout && layoutStore.hasConfigReadError {
+                if section == .layout && layoutStore.hasConfigReadError {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(isSelected ? .white : .orange)
@@ -168,22 +159,14 @@ struct BrowserSettingsPage: View {
                 store: layoutStore,
                 windowSize: windowSize,
                 contentBounds: contentBounds,
-                tab: previewTab,
-                initialSnapshot: previewSnapshot,
                 profile: profileStore.activeProfile,
-                draftStore: layoutDraftStore,
+                history: layoutHistory,
                 state: runtimeState,
-                bookmarks: browser.bookmarks,
                 environment: previewEnvironment,
                 windowBackground: windowBackground,
+                onOpenPasswords: { browser.openInternalPage(.passwords) },
+                onOpenGeneralSettings: { selectSection(.general) },
                 onBackToSettings: showsPageListInLayout ? nil : { showsPageListInLayout = true }
-            )
-        case .content:
-            SettingsPageContentSection(
-                browser: browser,
-                layoutStore: layoutStore,
-                profile: profileStore.activeProfile,
-                previewEnvironment: previewEnvironment
             )
         case .pages:
             pagesSection
@@ -199,10 +182,12 @@ struct BrowserSettingsPage: View {
             .filter { $0.opensAs == .page }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
 
-        return SettingsScrollPage(title: "Pages", subtitle: "Settings and the pages your components add. Open one in a tab.") {
+        return SettingsScrollPage(title: "Pages", subtitle: "Built-in pages and the pages your components add. Open one in a tab.") {
         } content: {
             VStack(spacing: 0) {
                 pageLink(.settings)
+                Divider()
+                pageLink(.passwords)
                 ForEach(pageComponents) { component in
                     Divider()
                     HStack(spacing: 0) {
@@ -276,6 +261,7 @@ private struct SettingsGeneralSection: View {
                     Button("Reset Layout") {
                         do {
                             try layoutStore.resetToDefaultLayout()
+                            LayoutEditorHistory.shared.clear(for: profileStore.activeProfileID)
                             resetError = nil
                         } catch {
                             resetError = error.localizedDescription
@@ -286,6 +272,23 @@ private struct SettingsGeneralSection: View {
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
+            }
+
+            if let notice = layoutStore.migrationNotice {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.blue)
+                    Text(notice)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button("Open Folder") { NSWorkspace.shared.open(layoutStore.directory) }
+                        .controlSize(.small)
+                    Button("Dismiss") { layoutStore.migrationNotice = nil }
+                        .controlSize(.small)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color.blue.opacity(0.1)))
             }
 
             if let resetError {
@@ -343,6 +346,62 @@ private struct SettingsGeneralSection: View {
                             .labelsHidden()
                             .frame(width: 160)
                         }
+                    }
+                }
+            }
+
+            SettingsCard(title: "Passwords & Page Controls", icon: "key") {
+                let speeds = Set(PageContentSettings.videoSpeeds + [browser.pageContentSettings.defaultVideoSpeed]).sorted()
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Fill saved passwords under sign-in fields", isOn: Binding(
+                        get: { browser.pageContentSettings.fillsPasswords },
+                        set: { on in browser.updatePageContentSettings { $0.fillsPasswords = on } }
+                    ))
+                    Toggle("Offer to save or update passwords after signing in", isOn: Binding(
+                        get: { browser.pageContentSettings.offersToSavePasswords },
+                        set: { on in browser.updatePageContentSettings { $0.offersToSavePasswords = on } }
+                    ))
+                    Toggle("Suggest strong passwords on sign-up forms", isOn: Binding(
+                        get: { browser.pageContentSettings.suggestsStrongPasswords },
+                        set: { on in browser.updatePageContentSettings { $0.suggestsStrongPasswords = on } }
+                    ))
+                    Toggle("Use profile-local passkeys", isOn: Binding(
+                        get: { browser.pageContentSettings.passkeysEnabled },
+                        set: { on in browser.updatePageContentSettings { $0.passkeysEnabled = on } }
+                    ))
+                    Divider().opacity(0.4)
+                    Toggle("Show video speed control on hover", isOn: Binding(
+                        get: { browser.pageContentSettings.showsVideoController },
+                        set: { on in browser.updatePageContentSettings { $0.showsVideoController = on } }
+                    ))
+                    Toggle("Video keyboard shortcuts (S/D speed, R toggle 1×, Z/X skip 10s)", isOn: Binding(
+                        get: { browser.pageContentSettings.videoShortcuts },
+                        set: { on in browser.updatePageContentSettings { $0.videoShortcuts = on } }
+                    ))
+                    Toggle("Show Picture in Picture button on video control", isOn: Binding(
+                        get: { browser.pageContentSettings.showsPictureInPicture },
+                        set: { on in browser.updatePageContentSettings { $0.showsPictureInPicture = on } }
+                    ))
+                    SettingsRow(title: "Starting video speed", detail: "Applied automatically when videos start playing.") {
+                        Picker("Starting video speed", selection: Binding(
+                            get: { browser.pageContentSettings.defaultVideoSpeed },
+                            set: { speed in browser.updatePageContentSettings { $0.defaultVideoSpeed = speed } }
+                        )) {
+                            ForEach(speeds, id: \.self) { speed in
+                                Text(speed.formatted(.number.precision(.fractionLength(0...2))) + "×").tag(speed)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 100)
+                    }
+                    Toggle("Remember last video speed as starting speed", isOn: Binding(
+                        get: { browser.pageContentSettings.remembersVideoSpeed },
+                        set: { on in browser.updatePageContentSettings { $0.remembersVideoSpeed = on } }
+                    ))
+                    Divider().opacity(0.4)
+                    HStack(spacing: 10) {
+                        Button("Saved Passwords…") { browser.openInternalPage(.passwords) }
+                        Button("Customize Page Overlays…") { onSelectSection(.layout) }
                     }
                 }
             }

@@ -44,6 +44,7 @@ actor BrowserPersistenceStore {
     private var didRunDownloadRecovery = false
     private var didPruneSessions = false
     private var didMigratePlaintextPasswords = false
+    private var didMigrateKeychainPasswords = false
 
     init(profileID: String = BrowserProfile.defaultID, databaseURL: URL? = nil) {
         self.profileID = profileID
@@ -55,6 +56,8 @@ actor BrowserPersistenceStore {
         database = nil
         didAttemptOpen = false
         didRunDownloadRecovery = false
+        didMigratePlaintextPasswords = false
+        didMigrateKeychainPasswords = false
     }
 
     func loadStartupData(
@@ -89,14 +92,6 @@ actor BrowserPersistenceStore {
         data.neverSaveOrigins = load(default: []) { try $0.loadNeverSaveOrigins() }
         data.passkeys = load(default: []) { try $0.loadPasskeys() }
         data.session = load(default: StoredBrowserSession?.none) { try $0.loadSession(sessionID: sessionID) }
-        data.databaseOverview = load(default: StoredDatabaseOverview?.none) { database in
-            StoredDatabaseOverview(
-                path: database.url.path,
-                tables: try database.listTables(),
-                kv: try database.loadAddonKV(),
-                settings: data.settings
-            )
-        }
         return data
     }
 
@@ -138,16 +133,39 @@ actor BrowserPersistenceStore {
         }
     }
 
+    func loadLoginCredentials(forOrigin origin: String) -> [StoredLoginCredential] {
+        load(default: []) { database in
+            migratePlaintextPasswordsIfNeeded(database: database)
+            let credentials = try database.loadLoginCredentials(forOrigin: origin)
+            if !didMigrateKeychainPasswords {
+                let all = try database.loadLoginCredentials()
+                migrateKeychainPasswordsIfNeeded(all, database: database)
+            }
+            return credentials
+        }
+    }
+
+    func saveLoginCredentialsBatch(_ entries: [(credential: StoredLoginCredential, password: String)]) -> Int {
+        guard !entries.isEmpty, let database = databaseIfAvailable() else { return 0 }
+        do {
+            var sealedEntries: [(credential: StoredLoginCredential, sealed: Data)] = []
+            sealedEntries.reserveCapacity(entries.count)
+            for entry in entries {
+                let sealed = try BrowserSecretBox.seal(entry.password, profileID: profileID)
+                sealedEntries.append((entry.credential, sealed))
+            }
+            return try database.saveLoginCredentialsBatch(sealedEntries)
+        } catch {
+            NSLog("Browser login credential batch save failed: \(error.localizedDescription)")
+            return 0
+        }
+    }
+
     /// Saves a login and its sealed password. Returns why it failed, or nil.
     func saveLoginCredential(_ credential: StoredLoginCredential, password: String, replacing staleIDs: Set<UUID> = []) -> String? {
-        guard let database = databaseIfAvailable() else { return "The profile's database isn't available." }
-        do {
-            let sealed = try BrowserSecretBox.seal(password, profileID: profileID)
-            try database.saveLoginCredential(credential, sealed: sealed, replacing: staleIDs)
-            return nil
-        } catch {
-            NSLog("Browser login credential save failed: \(error.localizedDescription)")
-            return error.localizedDescription
+        save("Browser login credential save failed") {
+            try $0.saveLoginCredential(credential, sealed: try BrowserSecretBox.seal(password, profileID: profileID),
+                                       replacing: staleIDs)
         }
     }
 
@@ -184,13 +202,8 @@ actor BrowserPersistenceStore {
 
     /// Saves a passkey with its sealed private key. Returns why it failed, or nil.
     func savePasskey(_ passkey: StoredPasskey, privateKey: Data) -> String? {
-        guard let database = databaseIfAvailable() else { return "The profile's database isn't available." }
-        do {
-            try database.savePasskey(passkey, sealedPrivateKey: try BrowserSecretBox.seal(privateKey, profileID: profileID))
-            return nil
-        } catch {
-            NSLog("Browser passkey save failed: \(error.localizedDescription)")
-            return error.localizedDescription
+        save("Browser passkey save failed") {
+            try $0.savePasskey(passkey, sealedPrivateKey: try BrowserSecretBox.seal(privateKey, profileID: profileID))
         }
     }
 
@@ -221,28 +234,14 @@ actor BrowserPersistenceStore {
     }
 
     func queryDatabase(sql: String, params: [AnyJSON] = [], limit: Int = 500) -> StoredDatabaseQueryResult {
-        guard let database = databaseIfAvailable() else {
-            return StoredDatabaseQueryResult(
-                sql: sql,
-                columns: [],
-                rows: [],
-                rowCount: 0,
-                truncated: false,
-                error: "Browser database is unavailable."
-            )
+        func failed(_ error: String) -> StoredDatabaseQueryResult {
+            StoredDatabaseQueryResult(sql: sql, columns: [], rows: [], rowCount: 0, truncated: false, error: error)
         }
-
+        guard let database = databaseIfAvailable() else { return failed("Browser database is unavailable.") }
         do {
             return try database.runQuery(sql: sql, params: params, limit: limit)
         } catch {
-            return StoredDatabaseQueryResult(
-                sql: sql,
-                columns: [],
-                rows: [],
-                rowCount: 0,
-                truncated: false,
-                error: error.localizedDescription
-            )
+            return failed(error.localizedDescription)
         }
     }
 
@@ -298,10 +297,7 @@ actor BrowserPersistenceStore {
 
     func deleteBookmarkAndReindex(id: UUID, remainingBookmarks: [StoredBrowserBookmark]) {
         save("Browser bookmark delete failed") { database in
-            try database.deleteBookmark(id: id)
-            for bookmark in remainingBookmarks {
-                try database.saveBookmark(bookmark)
-            }
+            try database.deleteBookmarkAndReindex(id: id, remainingBookmarks: remainingBookmarks)
         }
     }
 
@@ -329,28 +325,33 @@ actor BrowserPersistenceStore {
         }
     }
 
-    func loadHistoryVisits(limit: Int) -> [StoredHistoryVisit] {
-        load(default: []) { try $0.loadRecentHistoryVisits(limit: limit) }
-    }
-
-    func loadHistoryTreeNodes(limit: Int) -> [StoredHistoryTreeNode] {
-        load(default: []) { try $0.loadRecentHistoryTreeNodes(limit: limit) }
+    func loadHistorySnapshot(limit: Int) -> StoredHistorySnapshot {
+        load(default: StoredHistorySnapshot(visits: [], treeNodes: [], faviconsByOrigin: [:])) {
+            try $0.loadRecentHistorySnapshot(limit: limit)
+        }
     }
 
     /// Copy older Keychain credentials. Keep the originals for people returning to 1.5.4.
     private func migrateKeychainPasswordsIfNeeded(_ credentials: [StoredLoginCredential], database: BrowserDatabase) {
+        guard !didMigrateKeychainPasswords else { return }
+        didMigrateKeychainPasswords = true
         guard let missing = try? database.credentialIDsWithoutSecret(), !missing.isEmpty else { return }
+        var secretsToSave: [(id: UUID, sealed: Data)] = []
         for credential in credentials where missing.contains(credential.id) {
             guard let password = try? BrowserCredentialKeychain.password(for: credential, profileID: profileID) else {
                 continue
             }
             do {
-                try database.savePasswordSecret(
-                    try BrowserSecretBox.seal(password, profileID: profileID),
-                    credentialID: credential.id
-                )
+                secretsToSave.append((credential.id, try BrowserSecretBox.seal(password, profileID: profileID)))
             } catch {
                 NSLog("Failed to move a Keychain password into the database: \(error.localizedDescription)")
+            }
+        }
+        if !secretsToSave.isEmpty {
+            do {
+                try database.savePasswordSecretsBatch(secretsToSave)
+            } catch {
+                NSLog("Failed to save migrated Keychain passwords: \(error.localizedDescription)")
             }
         }
     }
@@ -359,10 +360,9 @@ actor BrowserPersistenceStore {
     /// `login_credentials`, sealed, and scrubs the plaintext rows from SQLite.
     private func migratePlaintextPasswordsIfNeeded(database: BrowserDatabase) {
         guard !didMigratePlaintextPasswords else { return }
-        guard let allKV = try? database.loadAddonKV() else { return }
-        let legacyBucket = allKV["passwords"] ?? [:]
+        didMigratePlaintextPasswords = true
+        guard let legacyBucket = try? database.loadAddonKV(namespace: "passwords"), !legacyBucket.isEmpty else { return }
 
-        var allSucceeded = true
         for (key, raw) in legacyBucket {
             guard let password = raw["password"]?.string, !password.isEmpty else {
                 continue
@@ -395,11 +395,9 @@ actor BrowserPersistenceStore {
                 let sealed = try BrowserSecretBox.seal(password, profileID: profileID)
                 try database.migrateLegacyLogin(credential, sealed: sealed, sourceKey: key)
             } catch {
-                allSucceeded = false
                 NSLog("Failed to migrate a legacy password: \(error.localizedDescription)")
             }
         }
-        didMigratePlaintextPasswords = allSucceeded
     }
 
     private func databaseIfAvailable() -> BrowserDatabase? {
@@ -434,30 +432,21 @@ actor BrowserPersistenceStore {
         }
     }
 
-    private func save(_ failureMessage: String, operation: (BrowserDatabase) throws -> Void) {
-        guard let database = databaseIfAvailable() else {
-            return
-        }
-
+    /// Runs a write, logging it if it fails. Returns why it failed, or nil.
+    @discardableResult
+    private func save(_ failureMessage: String, operation: (BrowserDatabase) throws -> Void) -> String? {
+        guard let database = databaseIfAvailable() else { return "The profile's database isn't available." }
         do {
             try operation(database)
+            return nil
         } catch {
             NSLog("\(failureMessage): \(error.localizedDescription)")
+            return error.localizedDescription
         }
     }
 
     private func saveReturningBool(_ failureMessage: String, operation: (BrowserDatabase) throws -> Void) -> Bool {
-        guard let database = databaseIfAvailable() else {
-            return false
-        }
-
-        do {
-            try operation(database)
-            return true
-        } catch {
-            NSLog("\(failureMessage): \(error.localizedDescription)")
-            return false
-        }
+        save(failureMessage, operation: operation) == nil
     }
 
     private static func interruptActiveDownloads(
@@ -465,7 +454,8 @@ actor BrowserPersistenceStore {
         excluding liveDownloadIDs: Set<UUID>,
         database: BrowserDatabase
     ) throws -> [BrowserDownload] {
-        try downloads.map { download in
+        var interruptedToSave: [BrowserDownload] = []
+        let updated = downloads.map { download -> BrowserDownload in
             guard download.status == .inProgress,
                   !liveDownloadIDs.contains(download.id) else {
                 return download
@@ -475,8 +465,12 @@ actor BrowserPersistenceStore {
             interruptedDownload.status = .failed
             interruptedDownload.finishedAt = Date()
             interruptedDownload.errorMessage = "Interrupted. Start the download again from the website."
-            try database.saveDownload(interruptedDownload)
+            interruptedToSave.append(interruptedDownload)
             return interruptedDownload
         }
+        if !interruptedToSave.isEmpty {
+            try database.saveDownloadsBatch(interruptedToSave)
+        }
+        return updated
     }
 }

@@ -65,7 +65,7 @@ private final class CursorRegionView: NSView {
 
         let trackingArea = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self
         )
         addTrackingArea(trackingArea)
@@ -74,10 +74,6 @@ private final class CursorRegionView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovering = true
-        setCursor()
-    }
-
-    override func mouseMoved(with event: NSEvent) {
         setCursor()
     }
 
@@ -102,13 +98,6 @@ private final class CursorRegionView: NSView {
 
     private func setCursor() {
         cursor.set()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isHovering else {
-                return
-            }
-
-            self.cursor.set()
-        }
     }
 }
 

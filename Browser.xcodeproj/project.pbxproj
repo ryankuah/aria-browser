@@ -46,10 +46,9 @@
 		F1EB0000000000000000000E /* PageContentScripts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000000E /* PageContentScripts.swift */; };
 		F1EB0000000000000000000F /* WebAuthn.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000000F /* WebAuthn.swift */; };
 		F1EB00000000000000000010 /* PageContentController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000010 /* PageContentController.swift */; };
-		F1EB00000000000000000011 /* SettingsPageContentSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000011 /* SettingsPageContentSection.swift */; };
+		F1EB00000000000000000011 /* PasswordsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000011 /* PasswordsPage.swift */; };
 		F1EB00000000000000000012 /* PageContentLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000012 /* PageContentLayout.swift */; };
 		F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000013 /* PageContentOverlay.swift */; };
-		F1EB000000000000000000B3 /* PageControlEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA000000000000000000B3 /* PageControlEditor.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -94,10 +93,9 @@
 		F1EA0000000000000000000E /* PageContentScripts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentScripts.swift; sourceTree = "<group>"; };
 		F1EA0000000000000000000F /* WebAuthn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebAuthn.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000010 /* PageContentController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentController.swift; sourceTree = "<group>"; };
-		F1EA00000000000000000011 /* SettingsPageContentSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsPageContentSection.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000011 /* PasswordsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasswordsPage.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000012 /* PageContentLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentLayout.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000013 /* PageContentOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentOverlay.swift; sourceTree = "<group>"; };
-		F1EA000000000000000000B3 /* PageControlEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageControlEditor.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -179,9 +177,8 @@
 				2B80BA7A6CEBF38327BFC67D /* BrowserWindowOcclusion.swift */,
 				F1EA0000000000000000000A /* BrowserSettingsPage.swift */,
 				F1EA0000000000000000000B /* BrowserOnboardingView.swift */,
-				F1EA00000000000000000011 /* SettingsPageContentSection.swift */,
+				F1EA00000000000000000011 /* PasswordsPage.swift */,
 				F1EA00000000000000000013 /* PageContentOverlay.swift */,
-				F1EA000000000000000000B3 /* PageControlEditor.swift */,
 			);
 			path = Window;
 			sourceTree = "<group>";
@@ -306,10 +303,9 @@
 				F1EB0000000000000000000E /* PageContentScripts.swift in Sources */,
 				F1EB0000000000000000000F /* WebAuthn.swift in Sources */,
 				F1EB00000000000000000010 /* PageContentController.swift in Sources */,
-				F1EB00000000000000000011 /* SettingsPageContentSection.swift in Sources */,
+				F1EB00000000000000000011 /* PasswordsPage.swift in Sources */,
 				F1EB00000000000000000012 /* PageContentLayout.swift in Sources */,
 				F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */,
-				F1EB000000000000000000B3 /* PageControlEditor.swift in Sources */,
 					2B336D852C3D4C8700B63C2B /* BrowserModels.swift in Sources */,
 					2B336D892C3D4C8700B63C2B /* BrowserNavigation.swift in Sources */,
 					2BC100112D1D000100000001 /* BrowserInternalPage.swift in Sources */,
@@ -473,7 +469,7 @@
 				CODE_SIGN_ENTITLEMENTS = Browser/Browser.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 45;
+				CURRENT_PROJECT_VERSION = 46;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -483,7 +479,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.6.3;
+				MARKETING_VERSION = 1.7.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",
@@ -503,7 +499,7 @@
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 45;
+				CURRENT_PROJECT_VERSION = 46;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -514,7 +510,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.6.3;
+				MARKETING_VERSION = 1.7.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",

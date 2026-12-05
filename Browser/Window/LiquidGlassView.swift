@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+extension CACornerMask {
+    static let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+}
+
 enum BrowserChromeGlassStyle {
     case clear
     case regular
@@ -8,61 +12,53 @@ enum BrowserChromeGlassStyle {
     @available(macOS 26.0, *)
     var nsGlassEffectStyle: NSGlassEffectView.Style {
         switch self {
-        case .clear:
-            return .clear
-        case .regular:
-            return .regular
+        case .clear: .clear
+        case .regular: .regular
         }
     }
 }
 
 @available(macOS 26.0, *)
 struct LiquidGlassView: NSViewRepresentable {
-    let style: BrowserChromeGlassStyle
+    var style: BrowserChromeGlassStyle = .clear
     let cornerRadius: CGFloat
-    let maskedCorners: CACornerMask
-    let tintColor: NSColor?
+    var maskedCorners: CACornerMask = .all
+    var tintColor: NSColor?
 
-    private var usesAllCorners: Bool {
-        maskedCorners == [
-            .layerMinXMinYCorner,
-            .layerMaxXMinYCorner,
-            .layerMinXMaxYCorner,
-            .layerMaxXMaxYCorner
-        ]
+    final class Coordinator {
+        var style: BrowserChromeGlassStyle?
+        var cornerRadius: CGFloat?
+        var maskedCorners: CACornerMask?
+        var tintColor: NSColor?
     }
 
-    init(
-        style: BrowserChromeGlassStyle = .clear,
-        cornerRadius: CGFloat,
-        maskedCorners: CACornerMask = [
-            .layerMinXMinYCorner,
-            .layerMaxXMinYCorner,
-            .layerMinXMaxYCorner,
-            .layerMaxXMaxYCorner
-        ],
-        tintColor: NSColor? = nil
-    ) {
-        self.style = style
-        self.cornerRadius = cornerRadius
-        self.maskedCorners = maskedCorners
-        self.tintColor = tintColor
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
     }
 
     func makeNSView(context: Context) -> NSGlassEffectView {
         let view = NSGlassEffectView()
-        configure(view)
+        configure(view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ nsView: NSGlassEffectView, context: Context) {
-        configure(nsView)
+        configure(nsView, coordinator: context.coordinator)
     }
 
-    private func configure(_ view: NSGlassEffectView) {
+    private func configure(_ view: NSGlassEffectView, coordinator: Coordinator) {
+        if coordinator.style == style, coordinator.cornerRadius == cornerRadius,
+           coordinator.maskedCorners == maskedCorners, coordinator.tintColor == tintColor {
+            return
+        }
+        coordinator.style = style
+        coordinator.cornerRadius = cornerRadius
+        coordinator.maskedCorners = maskedCorners
+        coordinator.tintColor = tintColor
+
         view.wantsLayer = true
         view.style = style.nsGlassEffectStyle
-        view.cornerRadius = usesAllCorners ? cornerRadius : 0
+        view.cornerRadius = maskedCorners == .all ? cornerRadius : 0
         view.tintColor = tintColor
         view.layer?.cornerRadius = cornerRadius
         view.layer?.cornerCurve = .continuous
@@ -79,31 +75,10 @@ struct BrowserChromeBackground: View {
 
     let bezelStyle: BrowserBezelStyle
     let cornerRadius: CGFloat
-    let maskedCorners: CACornerMask
+    var maskedCorners: CACornerMask = .all
     let effect: Effect
-    let accentColor: NSColor?
-    let accentTintAlpha: CGFloat
-
-    init(
-        bezelStyle: BrowserBezelStyle,
-        cornerRadius: CGFloat,
-        maskedCorners: CACornerMask = [
-            .layerMinXMinYCorner,
-            .layerMaxXMinYCorner,
-            .layerMinXMaxYCorner,
-            .layerMaxXMaxYCorner
-        ],
-        effect: Effect,
-        accentColor: NSColor? = nil,
-        accentTintAlpha: CGFloat = 0.44
-    ) {
-        self.bezelStyle = bezelStyle
-        self.cornerRadius = cornerRadius
-        self.maskedCorners = maskedCorners
-        self.effect = effect
-        self.accentColor = accentColor
-        self.accentTintAlpha = accentTintAlpha
-    }
+    var accentColor: NSColor?
+    var accentTintAlpha: CGFloat = 0.44
 
     var body: some View {
         if bezelStyle.resolvedForCurrentOS == .simple {
@@ -128,12 +103,14 @@ struct BrowserChromeBackground: View {
         }
     }
 
+    @ViewBuilder
     private var materialFallback: some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(Color(nsColor: accentColor ?? .windowBackgroundColor))
-            .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.regularMaterial)
-            }
+        let fill = accentColor ?? .windowBackgroundColor
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if fill.alphaComponent >= 0.999 {
+            shape.fill(Color(nsColor: fill))
+        } else {
+            shape.fill(Color(nsColor: fill)).background { shape.fill(.regularMaterial) }
+        }
     }
 }

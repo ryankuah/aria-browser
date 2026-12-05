@@ -2,6 +2,7 @@ import Foundation
 import SQLite3
 
 final class SQLiteStatement {
+    private static let jsonEncoder = JSONEncoder()
     private let db: OpaquePointer?
     private var statement: OpaquePointer?
 
@@ -19,6 +20,11 @@ final class SQLiteStatement {
 
     deinit {
         _ = sqlite3_finalize(statement)
+    }
+
+    func reset() throws {
+        try check(sqlite3_reset(statement))
+        try check(sqlite3_clear_bindings(statement))
     }
 
     func bind(_ value: String?, at index: Int32) throws {
@@ -89,7 +95,7 @@ final class SQLiteStatement {
         case .string(let text):
             try bind(text, at: index)
         case .array, .object:
-            let data = try JSONEncoder().encode(value)
+            let data = try Self.jsonEncoder.encode(value)
             let encoded = String(data: data, encoding: .utf8) ?? "null"
             try bind(encoded, at: index)
         }

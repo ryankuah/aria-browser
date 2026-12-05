@@ -11,6 +11,9 @@ export default defineComponent({
   summary: "Shows a label or a live browser value, like the zoom level, page title or profile.",
   instanced: true,
   uses: ["page", "downloads", "profiles"],
+  preview: [
+    { when: { prop: "content", equals: "zoom" }, kind: "zoom" },
+  ],
   width: 140,
   height: 22,
   props: {

@@ -131,7 +131,28 @@ export default defineComponent({
         }
 
         if (typeof win.MutationObserver === "function" && doc.head) {
-          const observer = new win.MutationObserver(schedule);
+          const isThemeColorMeta = (node) =>
+            node &&
+            node.nodeType === 1 &&
+            node.tagName === "META" &&
+            String(node.getAttribute("name") || "").toLowerCase() === "theme-color";
+          const observer = new win.MutationObserver((records) => {
+            for (const record of records) {
+              if (record.type === "attributes") {
+                if (isThemeColorMeta(record.target)) {
+                  schedule();
+                  return;
+                }
+              } else {
+                for (const node of record.addedNodes) {
+                  if (isThemeColorMeta(node)) { schedule(); return; }
+                }
+                for (const node of record.removedNodes) {
+                  if (isThemeColorMeta(node)) { schedule(); return; }
+                }
+              }
+            }
+          });
           observer.observe(doc.head, { childList: true, subtree: true, attributes: true, attributeFilter: ["content", "media"] });
         }
       },

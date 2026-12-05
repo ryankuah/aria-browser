@@ -1,64 +1,67 @@
 import SwiftUI
 
-/// Preserves unsaved Layout Editor drafts per profile across Settings section switches and tab changes.
+/// The layout editor's undo and redo, per profile, kept across Settings section switches and tab changes.
+/// Each step is a whole editor document: the window layout with the page content layout in its WebView.
 @MainActor
-final class LayoutEditorDraftStore: ObservableObject {
+final class LayoutEditorHistory: ObservableObject {
+    static let shared = LayoutEditorHistory()
+
     struct Entry {
-        var draft: LayoutDocument
-        var original: LayoutDocument
-        var undoStack: [LayoutDocument] = []
+        var undo: [LayoutDocument] = []
+        var redo: [LayoutDocument] = []
     }
+
+    /// The most steps kept each way.
+    static let limit = 100
 
     @Published private var entries: [String: Entry] = [:]
 
-    func entry(for profileID: String, store: LayoutStore) -> Entry {
-        entries[profileID] ?? Entry(draft: store.document, original: store.document)
+    func entry(for profileID: String) -> Entry {
+        entries[profileID] ?? Entry()
     }
 
-    func update(for profileID: String, draft: LayoutDocument, original: LayoutDocument, undoStack: [LayoutDocument]) {
-        if draft != original {
-            entries[profileID] = Entry(draft: draft, original: original, undoStack: undoStack)
-        } else {
-            entries.removeValue(forKey: profileID)
-        }
+    func update(_ entry: Entry, for profileID: String) {
+        var entry = entry
+        entry.undo = Array(entry.undo.suffix(Self.limit))
+        entry.redo = Array(entry.redo.suffix(Self.limit))
+        entries[profileID] = entry.undo.isEmpty && entry.redo.isEmpty ? nil : entry
     }
 
     func clear(for profileID: String) {
         entries.removeValue(forKey: profileID)
-    }
-
-    func hasUnsavedChanges(for profileID: String) -> Bool {
-        entries[profileID] != nil
     }
 }
 
 /// The layout editor. Everything is placed freely: the WebView, the traffic lights,
 /// components and panels in the window, and components inside panels. Double-clicking
 /// a panel zooms in on it, so things can be placed inside it.
+///
+/// It edits one unified document: the window layout, with page overlay panels (such as the autofill list
+/// and the video control) held directly in its WebView over an example page. Every change applies live
+/// to `ui-config.json` and can be undone.
 struct LayoutEditor: View {
     @ObservedObject var store: LayoutStore
     let windowSize: CGSize
     /// The part of the window the layout can use.
     let contentBounds: CGRect
-    let tab: BrowserTab?
-    let initialSnapshot: NSImage?
     let profile: BrowserProfile
     private var profileID: String { profile.id }
-    let draftStore: LayoutEditorDraftStore
+    @ObservedObject var history: LayoutEditorHistory
     /// The browser state component files render with.
     let state: RuntimeState
-    let bookmarks: [BrowserBookmark]
     let environment: LayoutEnvironment
     let windowBackground: AnyView
+    let onOpenPasswords: () -> Void
+    let onOpenGeneralSettings: () -> Void
     let onBackToSettings: (() -> Void)?
 
     /// Renders component files with the props being edited.
     @StateObject private var runtime = ComponentRuntime()
     @State private var draft: LayoutDocument
-    @State private var undoStack: [LayoutDocument]
+    /// The draft as of the last recorded step, which undo returns to.
     @State private var historyBase: LayoutDocument
+    @State private var lastUndoPushTime: Date = .distantPast
     @State private var lastPaste: (id: String, changeCount: Int)?
-    @State private var original: LayoutDocument
     @State private var showsStyles = false
     @State private var libraryTab = ComponentGroup.generic
     /// The editor's download items show a finished download, with its buttons, instead of one in progress.
@@ -86,40 +89,97 @@ struct LayoutEditor: View {
     @State private var target: DropTarget?
     @State private var pointer: CGPoint?
     @State private var regions: [EditorRegion: CGRect] = [:]
-    @State private var snapshot: NSImage?
     @State private var saveError: String?
-    @State private var saveConfirmation: String?
     @State private var lastTap: (id: String?, time: Date)?
 
-    init(store: LayoutStore, windowSize: CGSize, contentBounds: CGRect, tab: BrowserTab?, initialSnapshot: NSImage?,
-         profile: BrowserProfile, draftStore: LayoutEditorDraftStore, state: RuntimeState, bookmarks: [BrowserBookmark],
+    init(store: LayoutStore, windowSize: CGSize, contentBounds: CGRect, profile: BrowserProfile,
+         history: LayoutEditorHistory, state: RuntimeState,
          environment: LayoutEnvironment, windowBackground: AnyView,
+         onOpenPasswords: @escaping () -> Void,
+         onOpenGeneralSettings: @escaping () -> Void,
          onBackToSettings: (() -> Void)?) {
         self.store = store
         self.windowSize = windowSize
         self.contentBounds = contentBounds
-        self.tab = tab
-        self.initialSnapshot = initialSnapshot
         self.profile = profile
-        self.draftStore = draftStore
+        self.history = history
         self.state = state
-        self.bookmarks = bookmarks
         self.environment = environment
         self.windowBackground = windowBackground
+        self.onOpenPasswords = onOpenPasswords
+        self.onOpenGeneralSettings = onOpenGeneralSettings
         self.onBackToSettings = onBackToSettings
-        let initial = draftStore.entry(for: profile.id, store: store)
-        _draft = State(initialValue: initial.draft)
-        _original = State(initialValue: initial.original)
-        _historyBase = State(initialValue: initial.draft)
-        _undoStack = State(initialValue: initial.undoStack)
-        _snapshot = State(initialValue: initialSnapshot)
+        let initial = store.document
+        _draft = State(initialValue: initial)
+        _historyBase = State(initialValue: initial)
     }
 
-    private var hasUnsavedChanges: Bool { draft != original }
+    // MARK: Page overlays inside WebView
+
+    /// The WebView and everything in it: the page panels, their lists, rows and parts.
+    private var pageContentIDs: Set<String> {
+        Set(draft.webView?.flattened.map(\.id) ?? [])
+    }
+
+    private func isWebView(_ node: LayoutNode) -> Bool {
+        node.type == LayoutDocument.webViewType
+    }
+
+    /// An anchored overlay panel inside the WebView.
+    private func isPagePanel(_ node: LayoutNode) -> Bool {
+        node.isPanel && draft.parent(of: node.id).map(isWebView) == true
+    }
+
+    /// Whether a node sits inside the WebView's page overlay tree.
+    private func isInPage(_ node: LayoutNode) -> Bool {
+        !isWebView(node) && pageContentIDs.contains(node.id)
+    }
+
+    /// Double-clicking zooms in on it: a panel, list, row or section, or the WebView to reach page overlays.
+    private func canEditInside(_ node: LayoutNode) -> Bool {
+        if isWebView(node) { return !node.children.isEmpty }
+        return node.holdsChildren
+    }
+
+    private func pagePanelTitle(_ node: LayoutNode) -> String {
+        if !node.settings.title.isEmpty && node.settings.title != "Panel" { return node.settings.title }
+        switch PageContentLayout.anchor(of: node) {
+        case .field: return "Autofill"
+        case .video: return "Video Control"
+        case .page: return "Page Overlay"
+        }
+    }
+
+    private func pagePanelIcon(_ node: LayoutNode) -> String {
+        switch PageContentLayout.anchor(of: node) {
+        case .field: return "key"
+        case .video: return "play.rectangle"
+        case .page: return "rectangle.on.rectangle"
+        }
+    }
 
     private var editorContent: some View {
         VStack(spacing: 0) {
             topBar
+            if let notice = store.migrationNotice {
+                Divider()
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.blue)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Open Folder") { NSWorkspace.shared.open(store.directory) }
+                        .controlSize(.small)
+                    Button("Dismiss") { store.migrationNotice = nil }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.blue.opacity(0.1))
+            }
             if store.hasConfigReadError {
                 Divider()
                 HStack(spacing: 10) {
@@ -135,7 +195,7 @@ struct LayoutEditor: View {
                     }
                     .controlSize(.small)
                     Button("Back Up & Replace") {
-                        save(allowOverwriteAfterBackup: true)
+                        apply(allowOverwriteAfterBackup: true)
                     }
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
@@ -202,95 +262,105 @@ struct LayoutEditor: View {
         .simultaneousGesture(editorGesture)
         .overlay(alignment: .topLeading) { dragChip }
         .task(id: renderInput) { [input = renderInput] in await runtime.update(input) }
-        .task {
-            if let tab,
-               BrowserInternalPage.page(for: tab.url) == nil,
-               tab.webView.superview != nil,
-               tab.webView.bounds.width > 10,
-               let live = await tab.takeSnapshot() {
-                snapshot = live
-            } else if snapshot == nil {
-                snapshot = initialSnapshot
-            }
-        }
-        .onChange(of: initialSnapshot) { _, next in
-            if snapshot == nil, let next {
-                snapshot = next
-            }
-        }
         .onChange(of: draft) { _, _ in
-            if interaction == nil { recordDraftChange() }
+            if interaction == nil { recordDraftChange(coalesce: true) }
             // Something removed, or replaced by a preset, can't stay selected or zoomed into.
-            if let focus, draft.node(focus)?.holdsChildren != true { self.focus = nil }
+            if let focus, draft.node(focus).map(canEditInside) != true { self.focus = nil }
             if let selection, draft.node(selection) == nil { select(nil) }
         }
+        .onDisappear { store.flushPendingSave() }
         .onChange(of: store.directory) { _, _ in
-            load(draftStore.entry(for: profileID, store: store))
+            loadFromStore()
             resetLayerState()
             focus = nil
             select(nil)
             saveError = nil
-            saveConfirmation = nil
         }
-        .onChange(of: store.document) { _, updated in
-            if !hasUnsavedChanges && draft != updated {
-                load(.init(draft: updated, original: updated))
-                draftStore.clear(for: profileID)
-            }
-        }
+        .onChange(of: store.document) { _, _ in reloadIfChangedElsewhere() }
     }
 
-    /// Replaces the draft and its history without recording an undo step.
-    private func load(_ entry: LayoutEditorDraftStore.Entry) {
-        historyBase = entry.draft
-        undoStack = entry.undoStack
-        draft = entry.draft
-        original = entry.original
+    /// Replaces the draft with what's saved, without recording an undo step.
+    private func loadFromStore() {
+        let saved = store.document
+        historyBase = saved
+        draft = saved
+    }
+
+    /// Another window, a layout style or a reset changed what's saved: show that instead.
+    private func reloadIfChangedElsewhere() {
+        guard interaction == nil else { return }
+        guard draft != store.document else { return }
+        loadFromStore()
+        saveError = nil
     }
 
     private var renderInput: RenderInput {
+        let key = EditorCache.RenderInputKey(
+            draft: draft,
+            sourcesRevision: store.sourcesRevision,
+            state: state,
+            showsFinishedDownload: showsFinishedDownload,
+            focus: focus,
+            selection: selection
+        )
+        if let cached = cache.renderInput, cache.renderInputKey == key { return cached }
         var input = RenderInput(sources: LayoutStore.renderSources(store.sources, in: draft, components: store.userComponents),
                                 props: LayoutStore.renderProps(in: draft, components: store.userComponents),
                                 state: previewState)
         // Components inside items show the example row the editor draws.
         let finished = showsFinishedDownload
-        LayoutStore.addRows(to: &input, sources: store.sources, in: draft, components: store.userComponents) { list in
-            list.children.filter(\.isItem).map { ListSamples.item(list.listSettings.source, kind: $0.itemSettings.kind, finished: finished) }
+        let components = store.userComponents
+        LayoutStore.addRows(to: &input, sources: store.sources, in: draft, components: components) { list in
+            let provider = list.listSettings.provider.flatMap { name in components.first { $0.type == name }?.provider }
+            return list.children.filter(\.isItem).map {
+                ListSamples.item(list.listSettings.source, kind: $0.itemSettings.kind, finished: finished, provider: provider)
+            }
         }
+        cache.renderInputKey = key
+        cache.renderInput = input
         return input
     }
 
-    /// Examples belong to this editor's renderer. The live window keeps its own state and actions.
+    /// Examples belong to this editor's renderer. Driven by components' declared `preview` rules.
     private var previewState: RuntimeState {
         var preview = state
-        // The page tools show an example while they, or the panel holding them, are selected.
-        if isPreviewingZoom || isPreviewingFind {
-            var page = preview.sections["page"]?.object ?? [:]
-            if isPreviewingZoom {
+        let rules = activePreviewRules
+        guard !rules.isEmpty else { return preview }
+        for rule in rules {
+            if let overrides = rule.state {
+                for (section, patch) in overrides {
+                    if case .object(let patchObj) = patch {
+                        var current = preview.sections[section]?.object ?? [:]
+                        for (k, v) in patchObj { current[k] = v }
+                        preview.sections[section] = .object(current)
+                    } else {
+                        preview.sections[section] = patch
+                    }
+                }
+            }
+            if rule.kind == "zoom" {
+                var page = preview.sections["page"]?.object ?? [:]
                 let percent: AnyJSON = previewZoomIn ? "110%" : "90%"
                 page["zoom"] = previewZoomIn ? 1.1 : 0.9
                 page["zoomText"] = percent
                 page["zoomFlash"] = percent
+                preview.sections["page"] = .object(page)
             }
-            if isPreviewingFind { page["find"] = ["query": "", "matched": nil, "focus": 0] }
-            preview.sections["page"] = .object(page)
         }
         return preview
     }
 
-    /// Whether a zoom text instance is selected, or placed inside what is selected.
+    private var activePreviewRules: [ComponentPreviewRule] {
+        guard let selection, let node = draft.node(selection) else { return [] }
+        return node.flattened.flatMap { sub -> [ComponentPreviewRule] in
+            guard sub.role == .view, !LayoutDocument.builtInTypes.contains(sub.type),
+                  let def = store.userComponents.first(where: { $0.type == sub.type }) else { return [] }
+            return def.matchingPreviews(props: sub.props ?? draft.props(of: sub.type))
+        }
+    }
+
     private var isPreviewingZoom: Bool {
-        isPreviewing { $0.role == .view && $0.type == "Text" && $0.props?["content"]?.string == "zoom" }
-    }
-
-    /// Whether a find field instance is selected, or placed inside what is selected.
-    private var isPreviewingFind: Bool {
-        isPreviewing { $0.role == .view && $0.type == "Field" && $0.props?["content"]?.string == "find" }
-    }
-
-    private func isPreviewing(_ predicate: (LayoutNode) -> Bool) -> Bool {
-        guard let selection, let node = draft.node(selection) else { return false }
-        return node.flattened.contains(where: predicate)
+        activePreviewRules.contains { $0.kind == "zoom" }
     }
 
     // MARK: Top bar
@@ -305,13 +375,19 @@ struct LayoutEditor: View {
             }
             Spacer()
             if draft.webView == nil {
-                Label("Add a WebView to save", systemImage: "exclamationmark.triangle")
+                Label("Add a WebView to apply changes", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
-            } else if let saveConfirmation {
-                Label(saveConfirmation, systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
             }
+            let steps = history.entry(for: profileID)
+            ControlGroup {
+                Button { undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                    .disabled(steps.undo.isEmpty && draft == historyBase)
+                    .help("Undo (⌘Z)")
+                Button { redo() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                    .disabled(steps.redo.isEmpty)
+                    .help("Redo (⇧⌘Z)")
+            }
+            .fixedSize()
             Button("Layout Style…") { showsStyles = true }
             Menu {
                 Button("Start From Empty") {
@@ -325,7 +401,7 @@ struct LayoutEditor: View {
                     store.reloadConfigIfErrored()
                     store.reloadComponents()
                 }
-                let missing = store.bundledFiles.filter { !FileManager.default.fileExists(atPath: store.componentsURL.appendingPathComponent($0).path) }
+                let missing = store.missingBundledFiles
                 if !missing.isEmpty {
                     Menu("Restore Bundled File") {
                         ForEach(missing, id: \.self) { file in
@@ -351,20 +427,6 @@ struct LayoutEditor: View {
             .menuStyle(.borderlessButton)
             .accessibilityLabel("Layout options")
             .fixedSize()
-            Button("Revert") {
-                draft = store.document
-                original = store.document
-                draftStore.clear(for: profileID)
-                focus = nil
-                select(nil)
-                saveError = nil
-                saveConfirmation = nil
-            }
-            .disabled(!hasUnsavedChanges)
-            Button("Save") { save() }
-                .keyboardShortcut("s")
-                .buttonStyle(.borderedProminent)
-                .disabled(draft.webView == nil || (!hasUnsavedChanges && !store.hasConfigReadError))
             // Esc clears the selection first, then zooms out of a panel.
             Button("") {
                 if let selection, selection != focus { select(nil) }
@@ -403,15 +465,19 @@ struct LayoutEditor: View {
         // Inside a list only sections go: its items are fixed by what it shows. Inside an item go its
         // kind's parts and components; inside a section, components.
         if let focused = focus.flatMap(draft.node) {
+            // The page panels and their lists are fixed; only their rows' parts change.
+            let inPage = isWebView(focused) || isInPage(focused)
+            if inPage && !focused.isItem { return [] }
             if focused.isList { return [PlaceItem(type: LayoutDocument.sectionType, role: .view)] }
             if focused.isItem, let list = draft.parent(of: focused.id) {
-                return list.listSettings.source.parts(for: focused.itemSettings.kind).map { PlaceItem(type: $0, role: .view) }
-                    + componentItems(hoverAreas: false)
+                return list.listSettings.source.parts(for: focused.itemSettings.kind, provider: provider(of: list)).map { PlaceItem(type: $0, role: .view) }
+                    + (inPage ? [] : componentItems(hoverAreas: false))
             }
             if focused.isSection { return componentItems(hoverAreas: false) }
         }
         var items = [PlaceItem(type: LayoutDocument.panelType, role: .view)]
-            + ComponentCatalog.listPresets.filter { $0.source?.isPageContent != true }
+            + (ComponentCatalog.listPresets.filter { $0.source?.isPageContent != true }
+                + ComponentCatalog.providerPresets(store.userComponents))
                 .map { PlaceItem(type: LayoutDocument.listType, role: .view, preset: $0) }
         if focus == nil && draft.webView == nil { items.append(.init(type: LayoutDocument.webViewType, role: .view)) }
         if draft.trafficLights == nil { items.append(.init(type: LayoutDocument.trafficLightsType, role: .view)) }
@@ -455,6 +521,10 @@ struct LayoutEditor: View {
                 }
             }
             .scrollIndicators(.hidden)
+            if tabs.isEmpty {
+                Text("Nothing else goes here. Double-click the autofill list or the video control to change its rows.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             FlowLayout(spacing: 6) {
                 ForEach(items[active] ?? [], id: \.self) { item in
                     if let preset = item.preset {
@@ -499,7 +569,8 @@ struct LayoutEditor: View {
 
     private func layerRows(_ node: LayoutNode, depth: Int, hidden: Set<String>) -> AnyView {
         let isNested = draft.parent(of: node.id) != nil
-        let hasParts = node.isPanel
+        // A panel's row stands for it with its buttons and hover zones; the page panels have none.
+        let hasParts = node.isPanel && !isPagePanel(node)
         let expanded = expandedLayers.contains(node.id)
         let dimmed = hidden.contains(node.id)
         return AnyView(VStack(alignment: .leading, spacing: 2) {
@@ -512,8 +583,9 @@ struct LayoutEditor: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    if node.holdsChildren {
-                        Button(node.isList ? "Edit Items" : node.isItem ? "Edit Parts" : "Edit Contents") {
+                    if canEditInside(node) {
+                        Button(isWebView(node) ? "Edit Page Controls" : node.isList ? "Edit Items"
+                               : node.isItem ? "Edit Parts" : "Edit Contents") {
                             zoom(to: node.id); select(nil)
                         }
                         Divider()
@@ -533,7 +605,7 @@ struct LayoutEditor: View {
                             if let rect = frame(of: node.id) { draft.update(node.id) { $0.layout.place(rect, in: contentBounds) } }
                         }
                     }
-                    if !node.isItem {
+                    if canDelete(node) {
                         Divider()
                         Button("Delete", role: .destructive) { delete(node.id) }
                     }
@@ -541,7 +613,7 @@ struct LayoutEditor: View {
                 .help(isNested ? "In \(draft.parent(of: node.id).map(panelTitle) ?? "a panel")" : "")
             }
             if expanded {
-                if node.isPanel {
+                if hasParts {
                     ForEach(draft.triggers(of: node).filter(draft.triggerIsEnabled)) { trigger in
                         layerLine(trigger.id, depth: depth + 1, collapsible: false, dimmed: hidden.contains(trigger.id)) {
                             Button { reveal(trigger.id) } label: {
@@ -562,7 +634,7 @@ struct LayoutEditor: View {
                 }
                 // A list's rows read top to bottom, as they stack; elsewhere the frontmost comes first.
                 ForEach(node.isList ? node.children : node.children.reversed()) { child in
-                    let childDepth = depth + (node.isPanel ? 2 : 1)
+                    let childDepth = depth + (hasParts ? 2 : 1)
                     if child.triggerOwnerID == nil {
                         layerRows(child, depth: childDepth, hidden: hidden)
                     } else if let owner = child.triggerOwnerID.flatMap(draft.node),
@@ -698,8 +770,12 @@ struct LayoutEditor: View {
         if let ownerID = node.triggerOwnerID, let owner = draft.node(ownerID) {
             return title(of: owner) + (node.role == .button ? " button" : " hover zone")
         }
+        if isPagePanel(node) { return pagePanelTitle(node) }
         if node.isPanel { return panelTitle(node) }
-        if node.isItem, let list = draft.parent(of: node.id) { return list.listSettings.source.title(of: node.itemSettings.kind) }
+        if node.isItem, let list = draft.parent(of: node.id) {
+            if let provider = provider(of: list) { return provider.title(of: node.itemSettings.kind) }
+            return list.listSettings.source.title(of: node.itemSettings.kind)
+        }
         if node.isSection { return node.sectionSettings.title }
         if node.isInstance, let custom = node.title?.trimmingCharacters(in: .whitespaces), !custom.isEmpty {
             return custom
@@ -709,7 +785,7 @@ struct LayoutEditor: View {
     }
 
     private func panelTitle(_ node: LayoutNode) -> String {
-        guard node.isPanel else { return title(of: node) }
+        guard node.isPanel, !isPagePanel(node) else { return title(of: node) }
         let title = node.settings.title.trimmingCharacters(in: .whitespaces)
         return title.isEmpty ? "Panel" : title
     }
@@ -770,6 +846,16 @@ struct LayoutEditor: View {
     }
 
     private var canvasHint: String {
+        if let focus, let node = draft.node(focus), isWebView(node) {
+            return "What Aria shows over pages, on an example page. Drag to place them; double-click one to change its rows."
+        }
+        if let focus, let node = draft.node(focus), isPagePanel(node) {
+            switch PageContentLayout.anchor(of: node) {
+            case .video: return "It keeps to the video’s nearest corner. Double-click a row to move its parts."
+            case .field: return "It hangs under the field being typed in. Double-click a row to move its parts."
+            case .page: return "It stays pinned over web pages. Drag components from above into it."
+            }
+        }
         if let focus, let panel = draft.node(focus), panel.isList {
             return "Rows stack in order. Drag a row’s edge to change its height, or add a section from above."
         }
@@ -783,6 +869,9 @@ struct LayoutEditor: View {
         case .place, .move:
             return "Drop it anywhere, or beside the WebView to fill the gap. Hold ⌥ to place freely, ⇧ to snap."
         default:
+            if let selection, let node = draft.node(selection), isWebView(node), !node.children.isEmpty {
+                return "Double-click the WebView to edit the autofill list and video control shown over pages."
+            }
             if let selection, let node = draft.node(selection), node.role == .hover {
                 return node.triggerOwnerID != nil
                     ? "Hovering here opens the panel. Drag it anywhere inside the panel, or drag the handles to resize."
@@ -859,16 +948,21 @@ struct LayoutEditor: View {
     }
 
     private func preview(_ windowFrames: WindowFrames) -> some View {
-        ZStack(alignment: .topLeading) {
+        let env = previewEnvironment
+        let hidden = hiddenViews
+        return ZStack(alignment: .topLeading) {
             windowBackground.frame(width: windowSize.width, height: windowSize.height)
             if let web = draft.webView, !hiddenLayers.contains(web.id), let rect = windowFrames.frames[web.id] {
                 let radius = CGFloat(draft.props(of: LayoutDocument.webViewType)["cornerRadius"]?.number ?? 14)
-                ZStack {
-                    Color.white
-                    if let snapshot { Image(nsImage: snapshot).resizable().scaledToFill() }
-                    else { Label("WebView", systemImage: "globe").font(.title3).foregroundStyle(.secondary) }
+                ZStack(alignment: .topLeading) {
+                    ExamplePage()
+                    // The autofill list and video control, over the example page as over a real one.
+                    LayoutWindowView(document: LayoutDocument(root: web.children, props: draft.props),
+                                     frames: windowFrames, size: windowSize, environment: env,
+                                     hidden: hidden)
+                        .offset(x: -rect.minX, y: -rect.minY)
                 }
-                .frame(width: rect.width, height: rect.height)
+                .frame(width: rect.width, height: rect.height, alignment: .topLeading)
                 .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                 .position(x: rect.midX, y: rect.midY)
             } else if draft.root.isEmpty {
@@ -884,8 +978,8 @@ struct LayoutEditor: View {
                     .frame(width: contentBounds.width, height: contentBounds.height)
                     .position(x: contentBounds.midX, y: contentBounds.midY)
             }
-            LayoutWindowView(document: draft, frames: windowFrames, size: windowSize, environment: previewEnvironment,
-                             hidden: hiddenViews)
+            LayoutWindowView(document: draft, frames: windowFrames, size: windowSize, environment: env,
+                             hidden: hidden)
         }
     }
 
@@ -999,7 +1093,10 @@ struct LayoutEditor: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let selection, let node = draft.node(selection) {
-                    if node.isPanel {
+                    if isPagePanel(node) {
+                        Label(pagePanelTitle(node), systemImage: pagePanelIcon(node))
+                            .font(.headline)
+                    } else if node.isPanel {
                         TextField("Panel name", text: Binding(
                             get: { node.settings.title },
                             set: { title in updatePanel(node.id) { $0.title = title } }))
@@ -1022,7 +1119,8 @@ struct LayoutEditor: View {
                         Label(inspectorTitle(node), systemImage: icon(of: node))
                             .font(.headline)
                     }
-                    if node.isPanel { panelControls(node) }
+                    if isPagePanel(node) { pagePanelInspector(node) }
+                    else if node.isPanel { panelControls(node) }
                     if isPreviewingZoom { zoomPreviewPicker }
                     if node.triggerOwnerID != nil { triggerInspector(node) }
                     if node.isList { listInspector(node) }
@@ -1030,6 +1128,7 @@ struct LayoutEditor: View {
                     else if node.isSection { sectionInspector(node) }
                     else if node.isItemPart { partInspector(node) }
                     else if node.role == .view && !node.isPanel { componentInspector(node) }
+                    if isWebView(node) { webViewInspector(node) }
                 } else if let component, let definition = definition(for: component) {
                     Label(definition.title, systemImage: definition.icon).font(.headline)
                     if definition.instanced {
@@ -1064,11 +1163,6 @@ struct LayoutEditor: View {
                     value: Binding(get: { .number(value) }, set: { set($0.number ?? value) }))
     }
 
-    private func choice(_ label: String, _ value: String, _ options: [String], _ set: @escaping (String) -> Void) -> some View {
-        PropControl(spec: PropSpec(name: label, label: label, kind: .choice(options), defaultValue: .string(value)),
-                    value: Binding(get: { .string(value) }, set: { set($0.string ?? value) }))
-    }
-
     /// Whether the editor shows a list with items, or as it looks empty.
     private func examplePicker(_ list: LayoutNode) -> some View {
         Picker("Example", selection: Binding(
@@ -1088,12 +1182,113 @@ struct LayoutEditor: View {
         .labelsHidden().pickerStyle(.segmented)
     }
 
-    /// How a list stacks and grows, and its rows. How it looks belongs to styling, not here.
+    /// A source or provider script a window list can draw from.
+    private enum ListSourceChoice: Hashable {
+        case builtIn(ListSource)
+        case provider(String)
+    }
+
+    /// An input field (or fallback virtual input) a provided list can read from.
+    private enum InputFieldChoice: Hashable {
+        case none
+        case field(String)
+        case virtual(String)
+    }
+
+    /// How a list attaches to a source/script, wires to an input field, and lays out its rows.
     @ViewBuilder
     private func listInspector(_ node: LayoutNode) -> some View {
         let settings = node.listSettings
         let source = settings.source
-        Text(source.summary).font(.callout).foregroundStyle(.secondary)
+        let provider = provider(of: node)
+        if !isInPage(node) && !source.isPageContent {
+            let currentChoice: ListSourceChoice = source == .component
+                ? .provider(settings.provider ?? "")
+                : .builtIn(source)
+            let builtIns: [ListSource] = [.tabs, .bookmarks, .history, .downloads, .notices, .profiles]
+            let providers = store.userComponents
+                .filter { $0.provider != nil }
+                .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            section("Source") {
+                Picker("Script or source", selection: Binding(
+                    get: { currentChoice },
+                    set: { choice in changeListSource(of: node.id, to: choice) })) {
+                    Section("Built-in") {
+                        ForEach(builtIns, id: \.self) { src in
+                            Text(src.title).tag(ListSourceChoice.builtIn(src))
+                        }
+                    }
+                    if !providers.isEmpty || (source == .component && provider == nil) {
+                        Section("Scripts") {
+                            ForEach(providers) { comp in
+                                Text(comp.provider?.title ?? comp.title).tag(ListSourceChoice.provider(comp.type))
+                            }
+                            if source == .component, let missing = settings.provider,
+                               !providers.contains(where: { $0.type == missing }) {
+                                Text("\(missing) (missing)").tag(ListSourceChoice.provider(missing))
+                            }
+                        }
+                    }
+                }
+                .labelsHidden()
+            }
+        }
+        if source == .component {
+            if let provider {
+                Text(provider.summary).font(.callout).foregroundStyle(.secondary)
+            } else {
+                Label("No component called \(settings.provider ?? "") provides lists. Add its file to the Components folder.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+        } else {
+            Text(source.summary).font(.callout).foregroundStyle(.secondary)
+        }
+        if let name = settings.provider, let providerDef = definition(for: name), let provider {
+            if !provider.inputs.isEmpty {
+                let fields = placedInputFields
+                section("Input Field") {
+                    ForEach(provider.inputs.map(\.name), id: \.self) { input in
+                        let current = selectedInputChoice(for: input, in: node, provider: provider, fields: fields)
+                        Picker(provider.inputs.count == 1 ? "Input field" : input.capitalized, selection: Binding(
+                            get: { current },
+                            set: { chosen in bindInput(input, of: node.id, to: chosen, provider: provider) })) {
+                            Text("None").tag(InputFieldChoice.none)
+                            if !fields.isEmpty {
+                                Divider()
+                                ForEach(fields) { field in
+                                    Text(fieldLabel(field)).tag(InputFieldChoice.field(field.id))
+                                }
+                            }
+                            if case .virtual(let key) = current {
+                                Divider()
+                                Text(inputTitle(key)).tag(InputFieldChoice.virtual(key))
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    if fields.isEmpty, definition(for: "Field") != nil {
+                        Button("Add Input Field") { addInputField(for: node.id, provider: provider) }
+                            .controlSize(.small)
+                    } else {
+                        Text("Typing in this field opens this list; ↑, ↓ and Return pick a row.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            let props = providerDef.props.filter(\.isComponentSetting)
+            if !props.isEmpty {
+                section("Shows") {
+                    ForEach(props) { prop in
+                        PropControl(spec: prop, value: propBinding(prop, of: node, keepsInstance: false))
+                    }
+                }
+            }
+            if let error = runtime.errors[LayoutStore.providerName(of: node)] {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
+        }
         if node.children.contains(where: { $0.isSection && $0.sectionSettings.show != .always }) {
             section("Preview") { examplePicker(node) }
         }
@@ -1104,32 +1299,11 @@ struct LayoutEditor: View {
                 Text("Right").tag(ListSettings.Grow.right)
             }
             .pickerStyle(.segmented)
-            if !settings.isRow && [.tabs, .bookmarks, .history, .profiles].contains(source) {
+            if !settings.isRow && [.tabs, .bookmarks, .history, .profiles, .component].contains(source) {
                 Stepper(value: Binding(get: { settings.columns }, set: { value in updateList(node.id) { $0.columns = value } }),
                         in: 1...6) {
                     Text(settings.columns == 1 ? "One column" : "\(settings.columns) columns")
                 }
-            }
-            if source.isTimeline {
-                Picker("Newest", selection: Binding(get: { settings.newestFirst },
-                                                     set: { first in updateList(node.id) { $0.newestFirst = first } })) {
-                    Text("First").tag(true)
-                    Text("Last").tag(false)
-                }
-                .pickerStyle(.segmented)
-            }
-            number("Space between", settings.spacing, in: 0...32) { value in updateList(node.id) { $0.spacing = value } }
-            if source == .notices || source == .downloads || source == .suggestions || source == .history {
-                number("Most at once", Double(settings.limit), in: 1...50) { value in updateList(node.id) { $0.limit = Int(value) } }
-            }
-            Toggle("Animate changes", isOn: Binding(
-                get: { settings.animation == .slide },
-                set: { on in updateList(node.id) { $0.animation = on ? .slide : .none } }))
-                .toggleStyle(.checkbox)
-        }
-        if source == .suggestions, let ranking = definition(for: "Suggestions") {
-            section("Ranking") {
-                componentSettings(ranking.type)
             }
         }
         section("Rows") {
@@ -1140,13 +1314,207 @@ struct LayoutEditor: View {
                     Button("Edit") { zoom(to: row.id); select(nil) }.controlSize(.small)
                 }
             }
-            Menu("Add Section") {
-                Button(settings.isRow ? "Before Items" : "Header") { addSection(SectionSettings(show: .always, position: .above), to: node.id) }
-                Button(settings.isRow ? "After Items" : "Footer") { addSection(SectionSettings(show: .always, position: .below), to: node.id) }
-                Button("Empty State") { addSection(SectionSettings(show: .empty, position: .below, height: 44), to: node.id) }
+            // Page overlay lists show only their rows.
+            if !isInPage(node) {
+                Menu("Add Section") {
+                    Button(settings.isRow ? "Before Items" : "Header") { addSection(SectionSettings(show: .always, position: .above), to: node.id) }
+                    Button(settings.isRow ? "After Items" : "Footer") { addSection(SectionSettings(show: .always, position: .below), to: node.id) }
+                    Button("Empty State") { addSection(SectionSettings(show: .empty, position: .below, height: 44), to: node.id) }
+                }
+                .controlSize(.small).fixedSize()
             }
-            .controlSize(.small).fixedSize()
         }
+        DisclosureGroup("More") {
+            VStack(alignment: .leading, spacing: 10) {
+                if source.isTimeline || provider?.timeline == true {
+                    Picker("Newest", selection: Binding(get: { settings.newestFirst },
+                                                         set: { first in updateList(node.id) { $0.newestFirst = first } })) {
+                        Text("First").tag(true)
+                        Text("Last").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                number("Space between", settings.spacing, in: 0...32) { value in updateList(node.id) { $0.spacing = value } }
+                if source == .notices || source == .downloads || source == .component || source == .history {
+                    number("Most at once", Double(settings.limit), in: 1...50) { value in updateList(node.id) { $0.limit = Int(value) } }
+                }
+                Toggle("Animate changes", isOn: Binding(
+                    get: { settings.animation == .slide },
+                    set: { on in updateList(node.id) { $0.animation = on ? .slide : .none } }))
+                    .toggleStyle(.checkbox)
+                if let name = settings.provider, let file = definition(for: name)?.source {
+                    ComponentFileMenu(store: store, source: file)
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.subheadline.weight(.semibold))
+    }
+
+    /// Switches a window list to a different built-in source or JS provider script, preserving its sections,
+    /// regenerating default item templates for the new source, and updating linked fields cleanly.
+    private func changeListSource(of listID: String, to choice: ListSourceChoice) {
+        guard let node = draft.node(listID), node.isList else { return }
+        let oldName = node.listSettings.name
+        let newSource: ListSource
+        let newProvider: (name: String, spec: ProviderSpec)?
+        switch choice {
+        case .builtIn(let src):
+            newSource = src
+            newProvider = nil
+        case .provider(let name):
+            newSource = .component
+            guard let spec = definition(for: name)?.provider else { return }
+            newProvider = (name, spec)
+        }
+        guard node.listSettings.source != newSource || node.listSettings.provider != newProvider?.name else { return }
+        let template = LayoutNode.list(newSource, provider: newProvider, id: node.id, layout: node.layout)
+        let newItems = template.children.filter(\.isItem)
+        let sections = node.children.filter(\.isSection)
+        let above = sections.filter { $0.sectionSettings.position == .above }
+        let below = sections.filter { $0.sectionSettings.position == .below }
+        let newName = template.listSettings.name
+        draft.update(listID) { target in
+            var settings = target.listSettings
+            settings.source = newSource
+            settings.provider = newProvider?.name
+            settings.inputs = [:]
+            if newSource == .component { settings.limit = min(max(settings.limit, 1), 20) }
+            target.list = settings
+            target.props = nil
+            target.children = above + newItems + below
+        }
+        // Keep any linked Field pointed at this list when nothing else still uses the old list name.
+        if oldName != newName, !draft.allNodes.contains(where: { $0.isList && $0.listSettings.name == oldName }) {
+            for field in draft.allNodes where field.props?["linked"]?.string == oldName {
+                draft.update(field.id) { target in
+                    var props = target.props ?? [:]
+                    props["linked"] = newSource == .component ? .string(newName) : nil
+                    target.props = props
+                }
+            }
+        }
+        // If the newly chosen script expects a default input (like "address") and a matching Field isn't steering anything yet, link it.
+        if let spec = newProvider?.spec, let firstInput = spec.inputs.first, !firstInput.input.isEmpty,
+           let matchingField = placedInputFields.first(where: {
+               fieldInputKey($0) == firstInput.input && ($0.props?["linked"]?.string?.nonEmpty == nil)
+           }),
+           definition(for: matchingField.type)?.prop("linked") != nil {
+            draft.update(matchingField.id) { target in
+                var props = target.props ?? [:]
+                props["linked"] = .string(newName)
+                target.props = props
+            }
+        }
+        recordDraftChange(coalesce: false)
+    }
+
+    /// All placed components in the draft that fulfill an input role (`address`, `find`, or `input`).
+    private var placedInputFields: [LayoutNode] {
+        draft.allNodes.filter { fieldInputRole($0) != nil }
+    }
+
+    private func fieldInputRole(_ node: LayoutNode) -> String? {
+        guard node.role == .view, !LayoutDocument.builtInTypes.contains(node.type),
+              let def = store.userComponents.first(where: { $0.type == node.type }) else { return nil }
+        let props = node.props ?? draft.props(of: node.type)
+        if def.hasRole("address", props: props) { return "address" }
+        if def.hasRole("find", props: props) { return "find" }
+        if def.hasRole("input", props: props) { return "input" }
+        return nil
+    }
+
+    private func fieldInputKey(_ node: LayoutNode) -> String? {
+        guard let role = fieldInputRole(node) else { return nil }
+        if role == "address" || role == "find" { return role }
+        return node.props?["input"]?.string?.nonEmpty
+    }
+
+    private func fieldLabel(_ node: LayoutNode) -> String {
+        let base = title(of: node)
+        if let panel = draft.ancestors(of: node.id).last(where: \.isPanel) {
+            return "\(base) (in \(panelTitle(panel)))"
+        }
+        return base
+    }
+
+    private func selectedInputChoice(for inputName: String, in list: LayoutNode,
+                                     provider: ProviderSpec, fields: [LayoutNode]) -> InputFieldChoice {
+        let current = provider.input(inputName, in: list.listSettings)
+        guard !current.isEmpty else { return .none }
+        let listName = list.listSettings.name
+        if let linked = fields.first(where: { fieldInputKey($0) == current && $0.props?["linked"]?.string == listName }) {
+            return .field(linked.id)
+        }
+        if let match = fields.first(where: { fieldInputKey($0) == current }) {
+            return .field(match.id)
+        }
+        return .virtual(current)
+    }
+
+    /// Wires a provided list's input parameter to a placed Field (or unbinds it), updating both sides.
+    private func bindInput(_ inputName: String, of listID: String, to choice: InputFieldChoice, provider: ProviderSpec) {
+        guard let list = draft.node(listID), list.isList else { return }
+        let listName = list.listSettings.name
+        let defaultInput = provider.inputs.first { $0.name == inputName }?.input
+        let previous = selectedInputChoice(for: inputName, in: list, provider: provider, fields: placedInputFields)
+
+        // Unlink the previously wired field if we're moving away from it.
+        if case .field(let oldID) = previous, choice != previous,
+           let oldField = draft.node(oldID), oldField.props?["linked"]?.string == listName {
+            draft.update(oldID) { target in
+                var props = target.props ?? [:]
+                props["linked"] = nil
+                target.props = props
+            }
+        }
+
+        switch choice {
+        case .none:
+            updateList(listID) { $0.inputs[inputName] = "" }
+        case .virtual(let key):
+            updateList(listID) { $0.inputs[inputName] = key == defaultInput ? nil : key }
+        case .field(let fieldID):
+            guard let field = draft.node(fieldID) else { return }
+            let key: String
+            if let existing = fieldInputKey(field) {
+                key = existing
+            } else {
+                // Auto-assign a clean input name on a generic input Field that doesn't have one yet.
+                let used = Set(placedInputFields.compactMap(fieldInputKey))
+                let candidate = used.contains(inputName) ? "\(inputName)-\(field.id.prefix(4))" : inputName
+                key = candidate
+                draft.update(fieldID) { target in
+                    var props = target.props ?? [:]
+                    props["input"] = .string(candidate)
+                    target.props = props
+                }
+            }
+            updateList(listID) { $0.inputs[inputName] = key == defaultInput ? nil : key }
+            if definition(for: field.type)?.prop("linked") != nil {
+                draft.update(fieldID) { target in
+                    var props = target.props ?? [:]
+                    props["linked"] = .string(listName)
+                    target.props = props
+                }
+            }
+        }
+        recordDraftChange(coalesce: false)
+    }
+
+    /// Creates a new input Field inside a header section of `listID` and wires it to the list's first input.
+    private func addInputField(for listID: String, provider: ProviderSpec) {
+        guard let list = draft.node(listID), list.isList, let first = provider.inputs.first else { return }
+        let isAddress = first.input == "address"
+        let inputName = isAddress ? "" : first.input
+        let fieldProps: [String: JSONValue] = isAddress
+            ? ["content": "address", "linked": .string(list.listSettings.name), "style": "bar", "size": .number(14)]
+            : ["content": "input", "input": .string(inputName), "linked": .string(list.listSettings.name), "style": "bar", "size": .number(13)]
+        let field = LayoutNode(type: "Field", layout: Placement(left: 4, top: 4, right: 4, height: 32),
+                               props: fieldProps, title: isAddress ? "Address field" : "Search field")
+        let section = LayoutNode.section(SectionSettings(show: .always, position: .above, height: 42), children: [field])
+        draft.insert(section, into: listID, at: 0)
+        bindInput(first.name, of: listID, to: .field(field.id), provider: provider)
     }
 
     /// Whether `id`'s list runs left to right, so its rows' size is a width.
@@ -1186,10 +1554,41 @@ struct LayoutEditor: View {
         number(row ? "Width" : "Height", settings.height, in: 8...320) { value in updateSection(node.id) { $0.height = max(8, value) } }
     }
 
+    /// The provider a provided list shows, from its file.
+    private func provider(of list: LayoutNode) -> ProviderSpec? {
+        list.listSettings.provider.flatMap { definition(for: $0)?.provider }
+    }
+
+    private func inputTitle(_ input: String) -> String {
+        switch input {
+        case "address": "The address"
+        case "find": "Find in Page"
+        default: "Input “\(input)”"
+        }
+    }
+
     @ViewBuilder
     private func partInspector(_ node: LayoutNode) -> some View {
         if let definition = definition(for: node.type) {
             Text(definition.summary).font(.callout).foregroundStyle(.secondary)
+        }
+        if let binding = ItemPartField.binding(of: node.type),
+           let item = draft.parent(of: node.id), let list = draft.parent(of: item.id) {
+            let fields = (provider(of: list)?.fields ?? list.listSettings.source.fields).filter { $0.kind == binding.kind }.map(\.name)
+            let current = ItemPartField.field(of: node) ?? binding.field
+            if !fields.isEmpty {
+                Picker("Shows", selection: Binding(
+                    get: { current },
+                    set: { field in
+                        draft.update(node.id) { target in
+                            var props = target.props ?? [:]
+                            props["field"] = field == binding.field ? nil : .string(field)
+                            target.props = props.isEmpty ? nil : props
+                        }
+                    })) {
+                    ForEach(fields.contains(current) ? fields : fields + [current], id: \.self) { Text($0).tag($0) }
+                }
+            }
         }
         if let item = draft.parent(of: node.id), item.itemSettings.kind == "download",
            node.type == "ItemActions" || node.type == "ItemProgress" {
@@ -1239,27 +1638,37 @@ struct LayoutEditor: View {
         if node.sectionSettings.show == .empty { emptyListExamples.insert(list.id) } else { emptyListExamples.remove(list.id) }
     }
 
-    /// How a panel appears, and what opens it.
+    /// Basic surface appearance for both window panels and WebView overlay panels.
+    @ViewBuilder
+    private func panelAppearanceControls(_ node: LayoutNode) -> some View {
+        let settings = node.settings
+        section("Appearance") {
+            Picker("Background", selection: Binding(
+                get: { settings.background },
+                set: { value in updatePanel(node.id) { $0.background = value } })) {
+                Text("Glass").tag("glass")
+                Text("Solid").tag("solid")
+                Text("None").tag("none")
+            }
+            .pickerStyle(.segmented)
+            Picker("Border", selection: Binding(
+                get: { settings.border },
+                set: { value in updatePanel(node.id) { $0.border = value } })) {
+                Text("None").tag("none")
+                Text("Outline").tag("outline")
+                Text("Left").tag("left")
+                Text("Right").tag("right")
+                Text("Top").tag("top")
+                Text("Bottom").tag("bottom")
+            }
+        }
+    }
+
+    /// How a panel looks, appears, and what opens it — keeping basic controls upfront and fine-grained sliders under More.
     @ViewBuilder
     private func panelControls(_ node: LayoutNode) -> some View {
         let settings = node.settings
-        section("Animation") {
-            Picker("Animation", selection: Binding(
-                get: { settings.animation },
-                set: { value in updatePanel(node.id) { $0.animation = value } })) {
-                Text("None").tag(PanelSettings.Animation.none)
-                Text("Slide").tag(PanelSettings.Animation.slide)
-            }
-            .labelsHidden().pickerStyle(.segmented)
-            if settings.animation == .slide {
-                Picker("Slide from", selection: Binding(
-                    get: { settings.slideFrom },
-                    set: { edge in updatePanel(node.id) { $0.slideFrom = edge } })) {
-                    Text("Nearest edge (\(slideEdge(of: node).rawValue))").tag(PanelEdge?.none)
-                    ForEach(PanelEdge.allCases, id: \.self) { Text($0.rawValue.capitalized).tag(PanelEdge?.some($0)) }
-                }
-            }
-        }
+        panelAppearanceControls(node)
         section("Opens") {
             Toggle("Always showing", isOn: Binding(
                 get: { settings.alwaysShowing },
@@ -1282,12 +1691,6 @@ struct LayoutEditor: View {
                         }
                     }
                     .padding(.leading, 20)
-                    PropControl(spec: PropSpec(name: "closeDelay", label: "Stays open after the pointer leaves (s)",
-                                               kind: .number(min: 0, max: 2, step: 0.05), defaultValue: .number(0.1)),
-                                value: Binding(
-                                    get: { .number(settings.closeDelay ?? 0.1) },
-                                    set: { value in updatePanel(node.id) { $0.closeDelay = value.number } }))
-                        .padding(.leading, 20)
                 }
                 triggerToggle(node, .button, "Button")
                 if settings.triggers.contains(.button) {
@@ -1310,24 +1713,173 @@ struct LayoutEditor: View {
                 if settings.triggers.isEmpty {
                     Text("Only a component or command opens it.").font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("Close by itself", isOn: Binding(
-                    get: { settings.closeAfter != nil },
-                    set: { on in updatePanel(node.id) { $0.closeAfter = on ? 1.5 : nil } }))
-                    .toggleStyle(.checkbox)
-                if let closeAfter = settings.closeAfter {
-                    PropControl(spec: PropSpec(name: "closeAfter", label: "After this long without the pointer over it (s)",
-                                               kind: .number(min: 0.2, max: 10, step: 0.1), defaultValue: .number(1.5)),
-                                value: Binding(
-                                    get: { .number(closeAfter) },
-                                    set: { value in updatePanel(node.id) { $0.closeAfter = value.number } }))
-                        .padding(.leading, 20)
+            }
+        }
+        section("Animation") {
+            Picker("Animation", selection: Binding(
+                get: { settings.animation },
+                set: { value in updatePanel(node.id) { $0.animation = value } })) {
+                Text("None").tag(PanelSettings.Animation.none)
+                Text("Slide").tag(PanelSettings.Animation.slide)
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            if settings.animation == .slide {
+                Picker("Slide from", selection: Binding(
+                    get: { settings.slideFrom },
+                    set: { edge in updatePanel(node.id) { $0.slideFrom = edge } })) {
+                    Text("Nearest edge (\(slideEdge(of: node).rawValue))").tag(PanelEdge?.none)
+                    ForEach(PanelEdge.allCases, id: \.self) { Text($0.rawValue.capitalized).tag(PanelEdge?.some($0)) }
                 }
             }
-            Toggle("Clicks go through it", isOn: Binding(
-                get: { settings.clickThrough },
-                set: { on in updatePanel(node.id) { $0.clickThrough = on } }))
-                .toggleStyle(.checkbox)
         }
+        DisclosureGroup("More") {
+            VStack(alignment: .leading, spacing: 10) {
+                number("Corner radius", settings.cornerRadius, in: 0...32) { value in
+                    updatePanel(node.id) { $0.cornerRadius = value }
+                }
+                if !settings.alwaysShowing && settings.triggers.contains(.hover) {
+                    PropControl(spec: PropSpec(name: "closeDelay", label: "Stays open after leaving (s)",
+                                               kind: .number(min: 0, max: 2, step: 0.05), defaultValue: .number(0.1)),
+                                value: Binding(
+                                    get: { .number(settings.closeDelay ?? 0.1) },
+                                    set: { value in updatePanel(node.id) { $0.closeDelay = value.number } }))
+                }
+                if !settings.alwaysShowing {
+                    Toggle("Close by itself", isOn: Binding(
+                        get: { settings.closeAfter != nil },
+                        set: { on in updatePanel(node.id) { $0.closeAfter = on ? 1.5 : nil } }))
+                        .toggleStyle(.checkbox)
+                    if let closeAfter = settings.closeAfter {
+                        PropControl(spec: PropSpec(name: "closeAfter", label: "After inactivity (s)",
+                                                   kind: .number(min: 0.2, max: 10, step: 0.1), defaultValue: .number(1.5)),
+                                    value: Binding(
+                                        get: { .number(closeAfter) },
+                                        set: { value in updatePanel(node.id) { $0.closeAfter = value.number } }))
+                    }
+                }
+                Toggle("Clicks go through it", isOn: Binding(
+                    get: { settings.clickThrough },
+                    set: { on in updatePanel(node.id) { $0.clickThrough = on } }))
+                    .toggleStyle(.checkbox)
+            }
+            .padding(.top, 6)
+        }
+        .font(.subheadline.weight(.semibold))
+    }
+
+    // MARK: Page content
+
+    /// Where a page overlay panel sits, its basic appearance, and a way back to the standard layout.
+    @ViewBuilder
+    private func pagePanelInspector(_ node: LayoutNode) -> some View {
+        let anchor = PageContentLayout.anchor(of: node)
+        let isVideo = anchor == .video
+        Text(anchor == .video
+             ? "Shows over a video while the pointer is on it, as far from the video’s nearest corner as here."
+             : anchor == .field
+                ? "Shows under a sign-in field while it’s being typed in, with saved logins and passkeys for the site."
+                : "Pinned over web pages inside the WebView.")
+            .font(.callout).foregroundStyle(.secondary)
+        if anchor != .page, let rect = pageRect(of: node.id) {
+            let positions = pagePositions(for: node)
+            Picker("Position", selection: Binding(
+                get: { pageAnchor(of: rect, video: isVideo) },
+                set: { pos in setPageAnchor(pos, of: node.id, rect: rect, video: isVideo) })) {
+                ForEach(positions, id: \.self) { Text($0).tag($0) }
+            }
+        }
+        panelAppearanceControls(node)
+        DisclosureGroup("More") {
+            VStack(alignment: .leading, spacing: 10) {
+                number("Corner radius", node.settings.cornerRadius, in: 0...32) { value in
+                    updatePanel(node.id) { $0.cornerRadius = value }
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.subheadline.weight(.semibold))
+        HStack(spacing: 8) {
+            Button("Behavior Settings…", action: onOpenGeneralSettings).controlSize(.small)
+            if anchor == .field {
+                Button("Saved Passwords…", action: onOpenPasswords).controlSize(.small)
+            }
+        }
+        if let standard = PageContentLayout.defaultDocument.node(node.id) {
+            Button("Reset to Standard Layout") { resetPagePanel(node.id) }
+                .disabled(normalizedPagePanel(standard) == node)
+                .help("Go back to the standard " + pagePanelTitle(node).lowercased() + " layout")
+        }
+    }
+
+    /// The WebView's layout controls: jump into page overlays, or open General settings for password/video behavior.
+    @ViewBuilder
+    private func webViewInspector(_ node: LayoutNode) -> some View {
+        if !node.children.isEmpty {
+            section("Over Pages") {
+                HStack {
+                    ForEach(node.children.filter(\.isPanel)) { panel in
+                        Button(pagePanelTitle(panel)) { reveal(panel.id) }
+                    }
+                }
+                .controlSize(.small)
+            }
+        }
+        section("Page Behavior") {
+            Text("Password autofill, passkeys, and video speed preferences live in General Settings.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button("Open General Settings…", action: onOpenGeneralSettings).controlSize(.small)
+                Button("Saved Passwords…", action: onOpenPasswords).controlSize(.small)
+            }
+        }
+    }
+
+    /// A page panel's frame on the reference page: inside the WebView, from its top left.
+    private func pageRect(of id: String) -> CGRect? {
+        guard let web = draft.webView.flatMap({ frame(of: $0.id) }), let rect = frame(of: id) else { return nil }
+        return rect.offsetBy(dx: -web.minX, dy: -web.minY)
+    }
+
+    private func pagePositions(for node: LayoutNode) -> [String] {
+        PageContentLayout.anchor(of: node) == .video
+            ? ["Top left", "Top right", "Bottom left", "Bottom right"]
+            : ["Below field", "Above field"]
+    }
+
+    private func pageAnchor(of rect: CGRect, video: Bool) -> String {
+        if !video { return rect.maxY <= PageContentLayout.field.minY ? "Above field" : "Below field" }
+        let reference = PageContentLayout.video
+        let vertical = rect.midY < reference.midY ? "Top" : "Bottom"
+        let horizontal = rect.midX < reference.midX ? "left" : "right"
+        return vertical + " " + horizontal
+    }
+
+    private func setPageAnchor(_ anchor: String, of id: String, rect: CGRect, video: Bool) {
+        var target = rect
+        if video {
+            let reference = PageContentLayout.video
+            target.origin.x = anchor.hasSuffix("left") ? reference.minX + 10 : reference.maxX - rect.width - 10
+            target.origin.y = anchor.hasPrefix("Top") ? reference.minY + 10 : reference.maxY - rect.height - 10
+        } else {
+            let field = PageContentLayout.field
+            target.origin.y = anchor == "Above field" ? field.minY - 4 - rect.height : field.maxY + 4
+        }
+        draft.update(id) { $0.layout = Placement(left: target.minX, top: target.minY, width: target.width, height: target.height) }
+    }
+
+    /// A page panel as the editor holds it: pinned to the WebView's top left.
+    private func normalizedPagePanel(_ panel: LayoutNode) -> LayoutNode {
+        let reference = CGRect(origin: .zero, size: PageContentLayout.canvasSize)
+        let rect = panel.layout.rect(in: reference, natural: natural(panel))
+        var panel = panel
+        panel.layout = Placement(left: rect.minX, top: rect.minY, width: rect.width, height: rect.height)
+        return panel
+    }
+
+    private func resetPagePanel(_ id: String) {
+        guard let standard = PageContentLayout.defaultDocument.node(id) else { return }
+        draft.update(id) { $0 = normalizedPagePanel(standard) }
+        if let selection, draft.node(selection) == nil { select(id) }
     }
 
     private var zoomPreviewPicker: some View {
@@ -1440,17 +1992,69 @@ struct LayoutEditor: View {
     @ViewBuilder
     private func instanceSettings(_ node: LayoutNode) -> some View {
         if let definition = definition(for: node.type) {
+            let resolved = definition.resolved(node.props ?? [:])
+            let isInputField = fieldInputRole(node) != nil
             ForEach(definition.props.filter(\.isComponentSetting)) { prop in
-                PropControl(spec: prop, value: Binding(
-                    get: { node.props?[prop.name] ?? prop.defaultValue },
-                    set: { value in
-                        draft.update(node.id) { target in
-                            var props = target.props ?? [:]
-                            props[prop.name] = value == prop.defaultValue ? nil : value
-                            // Keep props non-nil so the node stays an instance.
-                            target.props = props
-                        }
-                    }))
+                if isInputField && prop.name == "input" && resolved["content"]?.string != "input" {
+                    EmptyView()
+                } else if isInputField && prop.name == "linked" && resolved["content"]?.string == "find" {
+                    EmptyView()
+                } else if isInputField && prop.name == "linked" {
+                    linkedListPicker(for: node, prop: prop)
+                } else {
+                    PropControl(spec: prop, value: propBinding(prop, of: node, keepsInstance: true))
+                }
+            }
+        }
+    }
+
+    /// Picker for a Field's `linked` prop: lets the user pick a placed provided list instead of typing `list:...`.
+    @ViewBuilder
+    private func linkedListPicker(for field: LayoutNode, prop: PropSpec) -> some View {
+        let current = field.props?[prop.name]?.string ?? prop.defaultValue.string ?? ""
+        let providedLists = draft.allNodes.filter { $0.isList && $0.listSettings.source == .component }
+        let uniqueByName: [(name: String, label: String, list: LayoutNode)] = {
+            var seen = Set<String>()
+            var result: [(String, String, LayoutNode)] = []
+            for list in providedLists {
+                let name = list.listSettings.name
+                guard seen.insert(name).inserted else { continue }
+                let base = title(of: list)
+                let label = draft.ancestors(of: list.id).last(where: \.isPanel).map { "\(base) (in \(panelTitle($0)))" } ?? base
+                result.append((name, label, list))
+            }
+            return result
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("Steers list", selection: Binding(
+                get: { current },
+                set: { chosen in
+                    draft.update(field.id) { target in
+                        var props = target.props ?? [:]
+                        props[prop.name] = chosen.isEmpty ? nil : .string(chosen)
+                        target.props = props
+                    }
+                    // Also bind the chosen list's first input to this field when wiring from the Field side.
+                    if !chosen.isEmpty,
+                       let match = providedLists.first(where: { $0.listSettings.name == chosen }),
+                       let spec = provider(of: match),
+                       let firstInput = spec.inputs.first {
+                        bindInput(firstInput.name, of: match.id, to: .field(field.id), provider: spec)
+                    } else {
+                        recordDraftChange(coalesce: false)
+                    }
+                })) {
+                Text("None").tag("")
+                if !uniqueByName.isEmpty {
+                    Divider()
+                    ForEach(uniqueByName, id: \.name) { entry in
+                        Text(entry.label).tag(entry.name)
+                    }
+                }
+                if !current.isEmpty, !uniqueByName.contains(where: { $0.name == current }) {
+                    Divider()
+                    Text(current).tag(current)
+                }
             }
         }
     }
@@ -1471,6 +2075,20 @@ struct LayoutEditor: View {
         }
     }
 
+    /// A node's own value for `prop`, which goes back to the default by removing it. With
+    /// `keepsInstance`, its props stay non-nil when emptied, so the node stays an instance.
+    private func propBinding(_ prop: PropSpec, of node: LayoutNode, keepsInstance: Bool) -> Binding<JSONValue> {
+        Binding(
+            get: { node.props?[prop.name] ?? prop.defaultValue },
+            set: { value in
+                draft.update(node.id) { target in
+                    var props = target.props ?? [:]
+                    props[prop.name] = value == prop.defaultValue ? nil : value
+                    target.props = props.isEmpty && !keepsInstance ? nil : props
+                }
+            })
+    }
+
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.subheadline.weight(.semibold))
@@ -1481,8 +2099,13 @@ struct LayoutEditor: View {
     /// Whether a node can go into a panel or back out to the window.
     private func canMove(_ node: LayoutNode) -> Bool {
         node.role != .hover && !(node.isPanel && !node.settings.alwaysShowing) && node.type != LayoutDocument.webViewType
-            && !node.isStacked && !node.isItemPart
+            && !node.isStacked && !node.isItemPart && !isInPage(node)
             && (draft.parent(of: node.id) != nil || !panels(accepting: node).isEmpty)
+    }
+
+    /// The page panels and their lists stay; items are one per kind and stay too.
+    private func canDelete(_ node: LayoutNode) -> Bool {
+        !node.isItem && node.triggerOwnerID == nil && !(isInPage(node) && (node.isPanel || node.isList))
     }
 
     /// Panels a node could move into: not itself, nor one inside it, nor the one it's in.
@@ -1490,8 +2113,9 @@ struct LayoutEditor: View {
         let inside = Set(node.flattened.map(\.id))
         let parent = draft.parent(of: node.id)?.id
         let owners = Set(node.flattened.compactMap(\.triggerOwnerID))
+        let page = pageContentIDs
         return draft.panels.filter { panel in
-            !inside.contains(panel.id) && panel.id != parent && !owners.contains(panel.id)
+            !page.contains(panel.id) && !inside.contains(panel.id) && panel.id != parent && !owners.contains(panel.id)
                 && !draft.ancestors(of: panel.id).contains { owners.contains($0.id) }
         }
     }
@@ -1515,7 +2139,7 @@ struct LayoutEditor: View {
     }
 
     private var windowFrames: WindowFrames {
-        let key = EditorCache.FramesKey(draft: draft, sources: store.sources, bounds: contentBounds, hidden: hiddenViews,
+        let key = EditorCache.FramesKey(draft: draft, sourcesRevision: store.sourcesRevision, bounds: contentBounds, hidden: hiddenViews,
                                         emptyLists: emptyListExamples, soloItems: soloItems)
         if let cached = cache.frames, cache.framesKey == key { return cached }
         let frames = WindowFrames(draft, in: contentBounds, hidden: key.hidden, emptyLists: emptyListExamples,
@@ -1546,13 +2170,14 @@ struct LayoutEditor: View {
 
     /// The renderer's settings for the preview: the draft's props and panels, and buttons that do nothing.
     private var previewEnvironment: LayoutEnvironment {
+        let input = renderInput
         var environment = self.environment
         let draft = self.draft
         let components = store.userComponents
         environment.definition = { LayoutStore.definition(for: $0, in: draft, components: components) }
-        environment.props = renderInput.props
+        environment.props = input.props
         environment.trees = runtime.trees
-        environment.local = Dictionary(uniqueKeysWithValues: renderInput.sources.keys.map { ($0, runtime.localState($0)) })
+        environment.local = Dictionary(uniqueKeysWithValues: input.sources.keys.map { ($0, runtime.localState($0)) })
         environment.errors = runtime.errors
         environment.perform = { _, _, _, _, _ in }
         environment.setLocal = { _, _, _ in }
@@ -1565,7 +2190,7 @@ struct LayoutEditor: View {
     /// Selection reveals the physical containers of a layer. A popup's button may live in a
     /// different panel from its body, even though Layers groups the two together.
     private var hiddenViews: Set<String> {
-        let key = EditorCache.HiddenKey(draft: draft, sources: store.sources, selection: selection, focus: focus,
+        let key = EditorCache.HiddenKey(draft: draft, sourcesRevision: store.sourcesRevision, selection: selection, focus: focus,
                                         shown: shownLayers, hidden: hiddenLayers, emptyLists: emptyListExamples)
         if let cached = cache.hidden, cache.hiddenKey == key { return cached }
         let active = Set((path(to: selection) + path(to: focus)).map(\.id))
@@ -1839,12 +2464,16 @@ struct LayoutEditor: View {
             }
             if item.type == LayoutDocument.webViewType {
                 node.layout = Placement(left: 0, top: 0, right: 0, bottom: 0)
+                node.children = store.document.pagePanels.isEmpty ? PageContentLayout.defaultPanels : store.document.pagePanels
                 draft.insert(node, at: 0)
             } else {
                 if node.isPanel { node.panel = PanelSettings(title: newPanelTitle()) }
                 if node.isList {
                     let source = item.preset?.props["source"]?.string.flatMap(ListSource.init) ?? .notices
-                    node = .list(source, id: node.id, layout: Placement())
+                    let provider = item.preset?.props["provider"]?.string.flatMap { name in
+                        definition(for: name)?.provider.map { (name: name, spec: $0) }
+                    }
+                    node = .list(source, provider: provider, id: node.id, layout: Placement())
                 }
                 if node.isSection {
                     // A section takes its place in the list's stack, so where it was dropped doesn't matter.
@@ -1921,7 +2550,7 @@ struct LayoutEditor: View {
             else if hit.role == .hover {
                 // Show what a hover area opens.
                 if let view = draft.view(of: hit.type) { reveal(view.id) } else { select(nil, component: hit.type) }
-            } else if hit.holdsChildren {
+            } else if canEditInside(hit) {
                 zoom(to: hit.id)
                 select(nil)
             } else if let source = definition(for: hit.name)?.source {
@@ -1935,7 +2564,7 @@ struct LayoutEditor: View {
     /// Lines up a rectangle with the edges of the area it's in and everything else placed there.
     private func snap(_ rect: CGRect, edges: Set<PanelEdge>, id: String, tolerance: CGFloat, moving: Bool) -> CGRect {
         let parent = draft.parent(of: id)?.id
-        let slot = area(of: parent)
+        let slot = videoBounds(for: id) ?? area(of: parent)
         guard tolerance > 0 else {
             if moving {
                 return CGRect(x: min(max(slot.minX, rect.minX), slot.maxX - rect.width),
@@ -1970,6 +2599,13 @@ struct LayoutEditor: View {
         return rect
     }
 
+    /// The example video, in window points, when `id` is a video-anchored overlay panel: it stays over the video.
+    private func videoBounds(for id: String) -> CGRect? {
+        guard let node = draft.node(id), isPagePanel(node), PageContentLayout.anchor(of: node) == .video,
+              let web = draft.webView.flatMap({ frame(of: $0.id) }) else { return nil }
+        return PageContentLayout.video.offsetBy(dx: web.minX, dy: web.minY)
+    }
+
     /// Places a node at a window rectangle, keeping which edges of its panel or the window it's pinned to.
     private func setFrame(_ id: String, _ rect: CGRect) {
         let area = area(of: draft.parent(of: id)?.id)
@@ -1984,11 +2620,63 @@ struct LayoutEditor: View {
 
     private static let pasteboardType = NSPasteboard.PasteboardType("com.ryankuah.aria.layout-component")
 
-    private func recordDraftChange() {
+    /// Makes the change since the last step a step of its own, and applies it.
+    /// Continuous inspector edits (typing, slider drags) coalesce within 0.45 s so they don't burn undo steps or hammer disk.
+    private func recordDraftChange(coalesce: Bool = false) {
         guard draft != historyBase else { return }
-        undoStack.append(historyBase)
+        let now = Date()
+        var steps = history.entry(for: profileID)
+        let shouldCoalesce = coalesce && !steps.undo.isEmpty && now.timeIntervalSince(lastUndoPushTime) < 0.45
+        if !shouldCoalesce {
+            steps.undo.append(historyBase)
+            steps.redo.removeAll()
+            history.update(steps, for: profileID)
+        }
+        lastUndoPushTime = now
         historyBase = draft
-        draftStore.update(for: profileID, draft: draft, original: original, undoStack: undoStack)
+        apply(debounceDisk: coalesce)
+    }
+
+    private func undo() {
+        recordDraftChange(coalesce: false)
+        var steps = history.entry(for: profileID)
+        guard let previous = steps.undo.popLast() else { return }
+        steps.redo.append(draft)
+        history.update(steps, for: profileID)
+        lastUndoPushTime = .distantPast
+        historyBase = previous
+        draft = previous
+        apply(debounceDisk: false)
+    }
+
+    private func redo() {
+        var steps = history.entry(for: profileID)
+        guard let next = steps.redo.popLast() else { return }
+        steps.undo.append(draft)
+        history.update(steps, for: profileID)
+        lastUndoPushTime = .distantPast
+        historyBase = next
+        draft = next
+        apply(debounceDisk: false)
+    }
+
+    /// Saves the unified layout document (`ui-config.json`, including WebView page overlay panels).
+    /// Without a WebView there's no page to show, so nothing applies until one is placed.
+    private func apply(allowOverwriteAfterBackup: Bool = false, debounceDisk: Bool = false) {
+        guard draft.webView != nil else {
+            if allowOverwriteAfterBackup { saveError = "Add a WebView so pages and Settings stay visible." }
+            return
+        }
+        do {
+            try draft.validate()
+            if draft != store.document || allowOverwriteAfterBackup {
+                try store.save(draft, allowOverwriteAfterBackup: allowOverwriteAfterBackup,
+                               debounceDisk: debounceDisk && !allowOverwriteAfterBackup)
+            }
+            saveError = nil
+        } catch {
+            saveError = error.localizedDescription
+        }
     }
 
     private func handleShortcut(_ key: String) -> Bool {
@@ -1996,7 +2684,10 @@ struct LayoutEditor: View {
         let board = NSPasteboard.general
         switch key {
         case "c":
-            guard let selection, let layer = draft.node(selection), let size = frame(of: selection)?.size else { return false }
+            guard let selection, var layer = draft.node(selection), let size = frame(of: selection)?.size else { return false }
+            // The page panels belong to the one WebView. Parts in their rows can still be copied.
+            if isInPage(layer) && !layer.isItemPart { NSSound.beep(); return true }
+            if isWebView(layer) { layer.children = [] }
             let item = LayoutClipboardItem(layer: layer, document: draft, profileID: profileID, size: size)
             guard let data = try? JSONEncoder().encode(item) else { return false }
             board.clearContents()
@@ -2008,6 +2699,15 @@ struct LayoutEditor: View {
             let needsWindow = layer.type == LayoutDocument.webViewType || layer.role == .hover
                 || (layer.isPanel && !layer.settings.alwaysShowing)
             let parent = needsWindow ? nil : focus
+            // Only a row's parts go into the page panels, and only into a row that shows them.
+            if let parent, let host = draft.node(parent), isWebView(host) || isInPage(host) {
+                let list = draft.parent(of: parent)
+                guard host.isItem, layer.isItemPart,
+                      list?.listSettings.source.parts(for: host.itemSettings.kind, provider: list.flatMap(provider(of:))).contains(layer.type) == true else {
+                    NSSound.beep()
+                    return true
+                }
+            }
             let bounds = area(of: parent)
             var placement = layer.layout
             if layer.type != LayoutDocument.webViewType {
@@ -2026,12 +2726,10 @@ struct LayoutEditor: View {
             recordDraftChange()
             return true
         case "z":
-            recordDraftChange()
-            guard let previous = undoStack.popLast() else { return false }
-            historyBase = previous
-            draft = previous
-            draftStore.update(for: profileID, draft: draft, original: original, undoStack: undoStack)
-            saveConfirmation = nil
+            undo()
+            return true
+        case "⇧z":
+            redo()
             return true
         default:
             return false
@@ -2095,7 +2793,7 @@ struct LayoutEditor: View {
     private func delete(_ id: String) {
         guard let node = draft.node(id) else { return }
         // A list has one item for each kind it shows; they can be changed, but not taken out.
-        guard node.triggerOwnerID == nil, !node.isItem else { return }
+        guard canDelete(node) else { return }
         let owners = Set(node.flattened.filter(\.isPanel).map(\.id))
         // Keep buttons owned by other panels reachable if their physical host is removed.
         for trigger in node.flattened where trigger.triggerOwnerID.map({ !owners.contains($0) }) == true {
@@ -2110,42 +2808,20 @@ struct LayoutEditor: View {
     }
 
     private func chooseStyle(_ style: BrowserStylePreset) throws {
-        let preset = try store.layout(style)
+        var preset = try store.layout(style)
+        if let web = preset.webView, !draft.pagePanels.isEmpty {
+            preset.update(web.id) { $0.children = draft.pagePanels }
+        }
         try store.installComponents(for: preset)
         if preset != store.document { store.backupConfigIfPresent() }
         store.reloadComponents()
         draft = preset
+        recordDraftChange(coalesce: false)
         resetLayerState()
         focus = nil
         select(nil)
         saveError = nil
-        saveConfirmation = nil
         showsStyles = false
-    }
-
-    private func save(allowOverwriteAfterBackup: Bool = false) {
-        if draft.webView == nil {
-            saveError = "Add a WebView before saving so pages and Settings remain visible."
-            return
-        }
-        guard store.document == original else {
-            saveError = "The layout changed in another window. Revert to load the latest layout."
-            return
-        }
-        do {
-            try draft.validate()
-            try store.save(draft, allowOverwriteAfterBackup: allowOverwriteAfterBackup)
-            original = draft
-            draftStore.clear(for: profileID)
-            saveError = nil
-            saveConfirmation = "Saved"
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(2))
-                if saveConfirmation == "Saved" { saveConfirmation = nil }
-            }
-        } catch {
-            saveError = error.localizedDescription
-        }
     }
 }
 
@@ -2291,7 +2967,7 @@ private struct FlowLayout: Layout {
 private final class EditorCache {
     struct FramesKey: Equatable {
         var draft: LayoutDocument
-        var sources: [String: String]
+        var sourcesRevision: UInt64
         var bounds: CGRect
         var hidden: Set<String>
         var emptyLists: Set<String>
@@ -2300,7 +2976,7 @@ private final class EditorCache {
 
     struct HiddenKey: Equatable {
         var draft: LayoutDocument
-        var sources: [String: String]
+        var sourcesRevision: UInt64
         var selection: String?
         var focus: String?
         var shown: Set<String>
@@ -2308,10 +2984,21 @@ private final class EditorCache {
         var emptyLists: Set<String>
     }
 
+    struct RenderInputKey: Equatable {
+        var draft: LayoutDocument
+        var sourcesRevision: UInt64
+        var state: RuntimeState
+        var showsFinishedDownload: Bool
+        var focus: String?
+        var selection: String?
+    }
+
     var framesKey: FramesKey?
     var frames: WindowFrames?
     var hiddenKey: HiddenKey?
     var hidden: Set<String>?
+    var renderInputKey: RenderInputKey?
+    var renderInput: RenderInput?
 }
 
 /// Something that can be dragged from the strip: the WebView, the traffic lights, a panel,
@@ -2393,11 +3080,14 @@ private struct LayoutEditorShortcuts: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                // ⌘ alone, or ⇧⌘, which the handler sees as "⇧" before the key.
                 guard let self, let window = self.window, window.isKeyWindow, event.window === window,
                       !self.isHiddenOrHasHiddenAncestor, !(window.firstResponder is NSText),
-                      event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-                      let key = event.charactersIgnoringModifiers?.lowercased(), self.handle?(key) == true else { return event }
-                return nil
+                      modifiers == .command || modifiers == [.command, .shift],
+                      let character = event.charactersIgnoringModifiers?.lowercased() else { return event }
+                let key = (modifiers.contains(.shift) ? "⇧" : "") + character
+                return self.handle?(key) == true ? nil : event
             }
         }
     }
@@ -2407,5 +3097,90 @@ private struct LayoutEditorShortcuts: NSViewRepresentable {
     static func dismantleNSView(_ view: KeyView, coordinator: ()) {
         if let monitor = view.monitor { NSEvent.removeMonitor(monitor); view.monitor = nil }
         view.handle = nil
+    }
+}
+
+/// The page the editor shows in the WebView: a sign-in form and a video, where the reference layout has
+/// them, so the autofill list and the video control can be placed against them.
+private struct ExamplePage: View {
+    private let ink = Color(white: 0.12)
+    private let muted = Color(white: 0.45)
+    private let line = Color(white: 0.8)
+
+    var body: some View {
+        let field = PageContentLayout.field
+        let video = PageContentLayout.video
+        ZStack(alignment: .topLeading) {
+            Color.white
+            Text("Sign in")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(ink)
+                .offset(x: field.minX, y: field.minY - 72)
+            label("Email or username").offset(x: field.minX, y: field.minY - 20)
+            input("name@example.com", focused: true, frame: field)
+            label("Password").offset(x: field.minX, y: field.maxY + 14)
+            input("••••••••••", focused: false, frame: field.offsetBy(dx: 0, dy: field.height + 34))
+            Text("Sign in")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: field.width, height: 32)
+                .background(Color(red: 0.16, green: 0.38, blue: 0.86), in: RoundedRectangle(cornerRadius: 6))
+                .offset(x: field.minX, y: field.maxY + 2 * field.height + 50)
+            sampleVideo
+                .frame(width: video.width, height: video.height)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .offset(x: video.minX, y: video.minY)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("How browsers paint").font(.system(size: 15, weight: .semibold)).foregroundStyle(ink)
+                ForEach([1.0, 0.92, 0.66], id: \.self) { width in
+                    Capsule().fill(line).frame(width: video.width * width, height: 6)
+                }
+            }
+            .offset(x: video.minX, y: video.maxY + 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Example page with a sign-in form and a video")
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .medium)).foregroundStyle(muted)
+    }
+
+    private func input(_ text: String, focused: Bool, frame: CGRect) -> some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(focused ? ink : muted)
+            .padding(.horizontal, 9)
+            .frame(width: frame.width, height: frame.height, alignment: .leading)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 5))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(focused ? Color(red: 0.16, green: 0.38, blue: 0.86) : line, lineWidth: focused ? 2 : 1)
+            }
+            .offset(x: frame.minX, y: frame.minY)
+    }
+
+    private var sampleVideo: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.10, green: 0.17, blue: 0.24),
+                                    Color(red: 0.28, green: 0.30, blue: 0.47),
+                                    Color(red: 0.65, green: 0.40, blue: 0.34)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Image(systemName: "play.fill").font(.system(size: 19, weight: .medium))
+                .frame(width: 44, height: 44).background(.white.opacity(0.16), in: Circle())
+            VStack {
+                Spacer()
+                HStack(spacing: 9) {
+                    Image(systemName: "play.fill")
+                    Capsule().fill(.white.opacity(0.35)).frame(height: 3)
+                        .overlay(alignment: .leading) { Capsule().fill(.white).frame(width: 48, height: 3) }
+                    Image(systemName: "speaker.wave.2.fill")
+                }
+                .font(.caption2).padding(11)
+                .background(LinearGradient(colors: [.clear, .black.opacity(0.5)], startPoint: .top, endPoint: .bottom))
+            }
+        }
+        .foregroundStyle(.white)
     }
 }

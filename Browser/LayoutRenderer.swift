@@ -7,13 +7,6 @@ enum LayoutSpace {
     static let name = "AriaLayoutWindow"
 }
 
-struct NodeFramesKey: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue()) { _, next in next }
-    }
-}
-
 /// Everything the renderer needs from the browser.
 struct LayoutEnvironment {
     var definition: (String) -> ComponentDefinition?
@@ -48,6 +41,8 @@ struct LayoutEnvironment {
     var accent: Color = .accentColor
     /// What each kind of list shows, newest first where that matters, as `ListRows` makes them.
     var listItems: [ListSource: [AnyJSON]] = [:]
+    /// What each provided list shows, by the list's id: its provider's rows, the highlighted one `selected`.
+    var providedItems: [String: [AnyJSON]] = [:]
     /// The editor's download items show a finished download, rather than one in progress.
     var showsFinishedDownload = false
 }
@@ -313,6 +308,8 @@ struct ItemListView: View {
     /// Rows and parts the editor leaves out. The window stacks real items itself, so it ignores this.
     var hidden: Set<String> = []
     var occludes = false
+    /// Where a tab dragged over a tab list would land: before the row at this index, or at the end.
+    @State private var dropGap: Int?
 
     private struct Row: Identifiable {
         let id: String
@@ -322,6 +319,12 @@ struct ItemListView: View {
 
     private var settings: ListSettings { node.listSettings }
 
+    /// What it needs to tell its items: for a provided list, what its provider declares.
+    private var context: ItemListContext {
+        ItemListContext(source: settings.source, listID: node.id,
+                        provider: settings.provider.flatMap { environment.definition($0)?.provider })
+    }
+
     var body: some View {
         let frame = frames.frames[node.id] ?? .zero
         if environment.isPreview { preview(in: frame) } else { live(in: frame) }
@@ -330,12 +333,15 @@ struct ItemListView: View {
     private var style: String { settings.background }
     private var shape: ComponentShape { ComponentShape(radius: CGFloat(settings.cornerRadius), corners: "all") }
 
-    /// What it shows, in order, each with the item that draws it.
+    /// What it shows, in order, each with the item that draws it. Duplicate row IDs from untrusted providers are dropped.
     private var rows: [Row] {
-        let shown = Array((environment.listItems[settings.source] ?? []).prefix(max(0, settings.limit)))
-        let ordered = settings.source.isTimeline && !settings.newestFirst ? shown.reversed() : shown
+        let all = settings.source == .component ? environment.providedItems[node.id] : environment.listItems[settings.source]
+        let shown = Array((all ?? []).prefix(max(0, settings.limit)))
+        let isTimeline = settings.source.isTimeline || context.provider?.timeline == true
+        let ordered = isTimeline && !settings.newestFirst ? shown.reversed() : shown
+        var seen = Set<String>()
         return ordered.compactMap { data in
-            guard let id = data["id"]?.string, let item = node.item(for: data) else { return nil }
+            guard let id = data["id"]?.string, seen.insert(id).inserted, let item = node.item(for: data) else { return nil }
             return Row(id: id, data: data, item: item)
         }
     }
@@ -356,18 +362,22 @@ struct ItemListView: View {
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 let rect = index < geometry.items.count ? geometry.items[index] : .zero
                 ItemView(node: row.item, source: settings.source, data: row.data, size: rect.size, host: host,
-                         environment: environment, occludes: occludes && style == "none")
-                    .modifier(RowDrop(source: settings.source, row: row.data,
-                                      next: index + 1 < rows.count ? rows[index + 1].data : nil,
-                                      horizontal: settings.isRow, size: rect.size, environment: environment))
+                         environment: environment, occludes: occludes && style == "none", list: context)
                     .position(x: rect.midX, y: rect.midY)
                     .transition(animates
                         ? .asymmetric(insertion: .offset(edge.offset(by: rect.size)).combined(with: .opacity),
                                       removal: .opacity.combined(with: .scale(scale: 0.96)))
                         : .identity)
             }
+            if let gap = dropGap {
+                insertionLine(at: gap, in: Array(geometry.items.prefix(rows.count)), content: geometry.content)
+            }
         }
         .frame(width: geometry.content.width, height: geometry.content.height)
+        .modifier(TabListDrop(enabled: settings.source == .tabs && !environment.isPreview,
+                              tabs: rows.map { $0.data["tabId"]?.string },
+                              rects: Array(geometry.items.prefix(rows.count)), horizontal: settings.isRow,
+                              gap: $dropGap, environment: environment))
         return ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(Array(above.enumerated()), id: \.element.id) { index, section in
@@ -396,22 +406,46 @@ struct ItemListView: View {
         .overlay { if shows { ComponentBorder(edge: settings.border, shape: shape).allowsHitTesting(false) } }
         .modifier(SolidIf(enabled: style != "none" && shows))
         .modifier(OcclusionModifier(enabled: occludes && style != "none" && shows))
-        .modifier(RowDrop(source: settings.source, row: nil, next: nil, horizontal: settings.isRow, size: .zero,
-                          environment: environment))
+        .modifier(BookmarkListDrop(enabled: settings.source == .bookmarks && !environment.isPreview,
+                                   environment: environment))
         .frame(width: frame.width, height: frame.height, alignment: settings.grow == .up ? .bottom : .topLeading)
         .animation(animates ? .spring(duration: 0.35, bounce: 0.12) : nil, value: rows.map(\.id))
         .onAppear {
-            // Suggestions rank history too, so fetch it while they show.
-            if settings.source == .suggestions || settings.source == .history {
+            // History lists, and providers that rank history, need it fetched while they show.
+            let ranksHistory = settings.provider.flatMap { environment.definition($0)?.uses.contains("history") } == true
+            if ranksHistory || settings.source == .history {
                 let limit = settings.source == .history ? max(200, settings.limit * 4) : 200
                 environment.perform(PieceAction(kind: .command, target: "refreshHistory", arg: AnyJSON(limit)), "", host, .lifecycle, nil)
             }
         }
     }
 
+    /// A line between rows where a dragged tab would land.
+    private func insertionLine(at gap: Int, in rects: [CGRect], content: CGSize) -> some View {
+        let horizontal = settings.isRow
+        let position: CGFloat
+        if rects.isEmpty {
+            position = 1
+        } else if gap <= 0 {
+            position = horizontal ? rects[0].minX : rects[0].minY
+        } else if gap >= rects.count {
+            position = horizontal ? rects[rects.count - 1].maxX : rects[rects.count - 1].maxY
+        } else {
+            position = horizontal ? (rects[gap - 1].maxX + rects[gap].minX) / 2 : (rects[gap - 1].maxY + rects[gap].minY) / 2
+        }
+        let along = rects.first ?? CGRect(origin: .zero, size: content)
+        let limit = horizontal ? content.width : content.height
+        let at = min(max(position, 1), max(limit - 1, 1))
+        return Capsule()
+            .fill(Color.primary.opacity(0.6))
+            .frame(width: horizontal ? 2 : max(along.width - 8, 0), height: horizontal ? max(along.height - 8, 0) : 2)
+            .position(x: horizontal ? at : along.midX, y: horizontal ? along.midY : at)
+            .allowsHitTesting(false)
+    }
+
     private func sectionView(_ section: LayoutNode, in rect: CGRect) -> some View {
         ItemView(node: section, source: settings.source, data: nil, size: rect.size, host: host,
-                 environment: environment, occludes: occludes && style == "none")
+                 environment: environment, occludes: occludes && style == "none", list: context)
             .position(x: rect.midX, y: rect.midY)
     }
 
@@ -419,6 +453,8 @@ struct ItemListView: View {
     private func preview(in frame: CGRect) -> some View {
         let outline = RoundedRectangle(cornerRadius: 12)
         let content = (frames.listContent[node.id] ?? .zero).offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let context = self.context
+        let definition = environment.definition(settings.name)
         return ZStack(alignment: .topLeading) {
             outline.fill(Color.accentColor.opacity(0.05))
             if style != "none" && content.height > 0 && content.width > 0 {
@@ -433,8 +469,9 @@ struct ItemListView: View {
                     let local = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
                     ItemView(node: row, source: settings.source,
                              data: row.isItem ? ListSamples.item(settings.source, kind: row.itemSettings.kind,
-                                                                 finished: environment.showsFinishedDownload) : nil,
-                             size: local.size, host: host, environment: environment, hidden: hidden)
+                                                                 finished: environment.showsFinishedDownload,
+                                                                 provider: context.provider) : nil,
+                             size: local.size, host: host, environment: environment, hidden: hidden, list: context)
                         .position(x: local.midX, y: local.midY)
                 }
             }
@@ -443,7 +480,8 @@ struct ItemListView: View {
         .clipShape(outline)
         .overlay(alignment: settings.grow == .up ? .topLeading : .bottomLeading) {
             if content.height < frame.height - 24 && !settings.isRow {
-                Label(settings.source.title, systemImage: settings.source.icon)
+                Label(definition?.title ?? (settings.source == .component ? "Missing \(settings.provider ?? "provider")" : settings.source.title),
+                      systemImage: definition?.icon ?? settings.source.icon)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     .padding(8)
@@ -463,6 +501,23 @@ enum ListRowAction {
     }
 }
 
+/// What an item needs to know about the list it's in.
+struct ItemListContext {
+    var source: ListSource
+    /// The list's id, which a provided list's rows are picked by.
+    var listID = ""
+    /// For a provided list, what its provider declares.
+    var provider: ProviderSpec?
+
+    /// Rows from the browser carry their own actions. A provider's rows only carry data: clicking one goes
+    /// back to the provider's `select`, through Aria.
+    var trusted: Bool { source != .component }
+    /// Cards, downloads and card-style providers use bolder titles than tabs and bookmarks.
+    var isCard: Bool { source.isCard || provider?.card == true }
+    /// Autofill and card-style providers show their symbol on a soft square.
+    var badgesIcon: Bool { source.badgesIcon || provider?.card == true }
+}
+
 /// One row of a list: an item drawn for what it shows, or a section. Its parts and components sit where
 /// the layout places them inside it. Components inside an item draw once per row, each showing its row.
 struct ItemView: View {
@@ -476,18 +531,20 @@ struct ItemView: View {
     /// Parts the editor leaves out.
     var hidden: Set<String> = []
     var occludes = false
+    /// The list it's in, when that's more than its source.
+    var list: ItemListContext?
 
     @State private var isHovered = false
 
-    /// Rows from the browser carry their own actions. Suggestions come from a component, so theirs are fixed.
-    private var trusted: Bool { source != .suggestions }
+    private var context: ItemListContext { list ?? ItemListContext(source: source) }
+    private var trusted: Bool { context.trusted }
 
-    /// What clicking the row does.
+    /// What clicking the row does: its own action, or for a provider's row, picking it.
     private var tap: PieceAction? {
         guard let data, !environment.isPreview else { return nil }
         if trusted { return ListRowAction.decode(data["tap"]) }
         guard let id = data["id"]?.string else { return nil }
-        return PieceAction(kind: .command, target: "openSuggestion", arg: AnyJSON(id))
+        return PieceAction(kind: .command, target: "chooseRow", arg: ["list": AnyJSON(context.listID), "id": AnyJSON(id)])
     }
 
     var body: some View {
@@ -509,8 +566,9 @@ struct ItemView: View {
                 let rect = child.layout.rect(in: bounds, natural: natural)
                 Group {
                     if child.isItemPart {
-                        ItemPartView(type: child.type, source: source, item: data ?? .null, isHovered: isHovered,
-                                     environment: environment)
+                        ItemPartView(type: child.type, source: source, item: data ?? .null, size: rect.size,
+                                     isHovered: isHovered, environment: environment,
+                                     field: ItemPartField.field(of: child), list: context)
                     } else {
                         ComponentView(node: child.drawn(for: row), host: host,
                                       axis: rect.height > rect.width ? .vertical : .horizontal,
@@ -590,60 +648,93 @@ private struct RowMenu: ViewModifier {
     }
 }
 
-/// Takes a dragged tab. Over a tab in a tab list it moves there, before or after it by which half it's
-/// dropped on; elsewhere in a tab list it moves to the end. A bookmark list bookmarks it.
-private struct RowDrop: ViewModifier {
-    let source: ListSource
-    /// The row it's dropped on, or nil for the list itself.
-    let row: AnyJSON?
-    let next: AnyJSON?
+/// Takes a tab dragged into a tab list, over its rows. One target spans every row, and where the
+/// tab lands comes from the pointer: before the first row whose middle is past it, else at the end.
+/// (A target on each row inside one on the list let the list's take the drop, so tabs went to the end.)
+private struct TabListDrop: ViewModifier {
+    let enabled: Bool
+    /// Each row's tab, in order.
+    let tabs: [String?]
+    /// Each row's frame, in the coordinates of the view this is on.
+    let rects: [CGRect]
     let horizontal: Bool
-    let size: CGSize
+    @Binding var gap: Int?
     let environment: LayoutEnvironment
 
     func body(content: Content) -> some View {
-        if environment.isPreview || !(source == .tabs || (source == .bookmarks && row == nil)) {
-            content
+        if enabled {
+            content.contentShape(Rectangle()).onDrop(of: [.plainText], delegate: Delegate(modifier: self))
         } else {
-            content.onDrop(of: [.plainText], delegate: Delegate(modifier: self))
+            content
         }
     }
 
+    fileprivate func gap(at location: CGPoint) -> Int {
+        rects.filter { horizontal ? $0.midX < location.x : $0.midY < location.y }.count
+    }
+
+    @MainActor
+    fileprivate func move(tab: String, before index: Int) {
+        let before = index < tabs.count ? tabs[index].map(AnyJSON.init) ?? .null : .null
+        environment.perform(PieceAction(kind: .command, target: "moveTab", arg: ["id": AnyJSON(tab), "before": before]),
+                            "", "", .userAction, nil)
+    }
+
     private struct Delegate: DropDelegate {
-        let modifier: RowDrop
+        let modifier: TabListDrop
 
         func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.plainText]) }
 
+        func dropEntered(info: DropInfo) { modifier.gap = modifier.gap(at: info.location) }
+
+        func dropUpdated(info: DropInfo) -> DropProposal? {
+            let next = modifier.gap(at: info.location)
+            if modifier.gap != next { modifier.gap = next }
+            return DropProposal(operation: .copy)
+        }
+
+        func dropExited(info: DropInfo) { modifier.gap = nil }
+
         func performDrop(info: DropInfo) -> Bool {
+            let index = modifier.gap(at: info.location)
+            modifier.gap = nil
             guard let provider = info.itemProviders(for: [.plainText]).first else { return false }
-            let location = info.location
             let modifier = modifier
             _ = provider.loadObject(ofClass: NSString.self) { value, _ in
                 guard let text = value as? String, text.hasPrefix("tab:") else { return }
                 let tab = String(text.dropFirst(4))
-                DispatchQueue.main.async { modifier.drop(tab: tab, at: location) }
+                DispatchQueue.main.async { modifier.move(tab: tab, before: index) }
             }
             return true
         }
     }
+}
+
+/// Takes a tab dragged anywhere onto a bookmark list, and bookmarks it.
+private struct BookmarkListDrop: ViewModifier {
+    let enabled: Bool
+    let environment: LayoutEnvironment
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrop(of: [.plainText], isTargeted: nil) { providers in
+                guard let provider = providers.first else { return false }
+                let modifier = self
+                _ = provider.loadObject(ofClass: NSString.self) { value, _ in
+                    guard let text = value as? String, text.hasPrefix("tab:") else { return }
+                    let tab = String(text.dropFirst(4))
+                    DispatchQueue.main.async { modifier.bookmark(tab: tab) }
+                }
+                return true
+            }
+        } else {
+            content
+        }
+    }
 
     @MainActor
-    private func drop(tab: String, at location: CGPoint) {
-        let action: PieceAction
-        if source == .bookmarks {
-            action = PieceAction(kind: .command, target: "bookmarkTab", arg: AnyJSON(tab))
-        } else {
-            var before: AnyJSON = .null
-            if let row, let id = row["tabId"]?.string, id != tab {
-                // Which half of the row it landed on.
-                let firstHalf = horizontal ? location.x < size.width / 2 : location.y < size.height / 2
-                before = firstHalf ? AnyJSON(id) : next?["tabId"] ?? .null
-            } else if row != nil {
-                return
-            }
-            action = PieceAction(kind: .command, target: "moveTab", arg: ["id": AnyJSON(tab), "before": before])
-        }
-        environment.perform(action, "", "", .userAction, nil)
+    private func bookmark(tab: String) {
+        environment.perform(PieceAction(kind: .command, target: "bookmarkTab", arg: AnyJSON(tab)), "", "", .userAction, nil)
     }
 }
 
@@ -653,19 +744,31 @@ struct ItemPartView: View {
     let type: String
     let source: ListSource
     let item: AnyJSON
+    let size: CGSize
     var isHovered = false
     let environment: LayoutEnvironment
+    /// The row's field it shows, for a part that shows one. Nil uses the one it's named for.
+    var field: String?
+    var list: ItemListContext?
 
     private static let statusColor: [String: Color] = ["info": .blue, "pending": .blue, "success": .green, "failure": .red]
 
+    private var context: ItemListContext { list ?? ItemListContext(source: source) }
     private var id: String { item["id"]?.string ?? "" }
     private var status: String? { item["status"]?.string }
-    private var trusted: Bool { source != .suggestions }
+    private var trusted: Bool { context.trusted }
     private var isActive: Bool { item["active"]?.bool == true }
-    /// Cards, downloads and suggestions use bolder titles than tabs and bookmarks.
-    private var isCard: Bool { source == .notices || source == .downloads || source == .suggestions || source == .autofill }
-    /// Suggestions and autofill rows show their symbol on a soft square.
-    private var badgesIcon: Bool { source == .suggestions || source == .autofill }
+    private var isCard: Bool { context.isCard }
+    private var badgesIcon: Bool { context.badgesIcon }
+    /// The text, symbol or image it shows: the field it's bound to.
+    private var value: String? {
+        guard let name = field ?? ItemPartField.binding(of: type)?.field else { return nil }
+        switch item[name] {
+        case .string(let text): return text
+        case .number(let number): return number.rounded() == number ? String(Int(number)) : String(number)
+        default: return nil
+        }
+    }
     private var isDownloading: Bool { item["kind"]?.string == "download" && status == "pending" }
     /// A download in a notification card shows its progress, then its buttons, in one spot.
     private var swapsProgressAndButtons: Bool { item["kind"]?.string == "download" && source == .notices }
@@ -678,30 +781,42 @@ struct ItemPartView: View {
         let action: PieceAction
     }
 
-    /// Its buttons: each one's own command, or else, on a notice, its answer to the notice.
+    /// Its buttons: each one's own command (for trusted sources), its notice response, or for a JS provider,
+    /// a safe `chooseRow` callback carrying the button's `action` id back to `select`.
     private var choices: [Choice] {
         (item["actions"]?.array ?? []).compactMap { action in
             guard let actionID = action["id"]?.string, let label = action["label"]?.string else { return nil }
-            let own = trusted ? ListRowAction.decode(action) : nil
-            guard let run = own ?? (source == .notices
-                ? PieceAction(kind: .command, target: "respondNotice", arg: ["id": AnyJSON(id), "actionId": AnyJSON(actionID)])
-                : nil) else { return nil }
+            let run: PieceAction?
+            if trusted {
+                run = ListRowAction.decode(action)
+                    ?? (source == .notices
+                        ? PieceAction(kind: .command, target: "respondNotice", arg: ["id": AnyJSON(id), "actionId": AnyJSON(actionID)])
+                        : nil)
+            } else if !id.isEmpty {
+                run = PieceAction(kind: .command, target: "chooseRow",
+                                  arg: ["list": AnyJSON(context.listID), "id": AnyJSON(id), "action": AnyJSON(actionID)])
+            } else {
+                run = nil
+            }
+            guard let run else { return nil }
             return Choice(id: actionID, label: label, primary: action["primary"]?.bool ?? false,
                           destructive: action["destructive"]?.bool ?? false, action: run)
         }
     }
 
-    private var close: PieceAction? { trusted ? ListRowAction.decode(item["close"]) : nil }
+    private var close: PieceAction? {
+        if trusted { return ListRowAction.decode(item["close"]) }
+        guard item["dismissible"]?.bool == true, !id.isEmpty else { return nil }
+        return PieceAction(kind: .command, target: "chooseRow",
+                           arg: ["list": AnyJSON(context.listID), "id": AnyJSON(id), "action": "dismiss"])
+    }
 
     private var hasContent: Bool {
         switch type {
-        case "ItemIcon": item["icon"]?.string?.isEmpty == false
-        case "ItemFavicon": item["favicon"]?.string != nil || source == .suggestions
-        case "ItemSource": item["source"]?.string?.isEmpty == false
-        case "ItemTitle": item["title"]?.string?.isEmpty == false
-        case "ItemMessage": item["message"]?.string?.isEmpty == false
-        case "ItemBadge": item["badge"]?.string?.isEmpty == false
-        case "ItemProgress": isDownloading
+        case "ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemBadge": value?.isEmpty == false
+        // A card-style provider's row with no image still shows a globe, so its rows line up.
+        case "ItemFavicon": value != nil || (context.provider?.card == true && item != .null)
+        case "ItemProgress": trusted ? isDownloading : (item["progress"]?.number != nil)
         case "ItemActions": !choices.isEmpty
         case "ItemDismiss": close != nil
         case "ItemField": !(item["fields"]?.array ?? []).isEmpty
@@ -715,22 +830,20 @@ struct ItemPartView: View {
         type == "ItemDismiss" && item["closeOnHover"]?.bool == true && !isHovered && !isActive && !environment.isPreview
     }
 
+    @ViewBuilder
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            let swaps = swapsProgressAndButtons && (type == "ItemProgress" || type == "ItemActions")
-            if hasContent {
-                if !isWaitingForHover { content(size) }
-            } else if environment.isPreview && !swaps {
-                RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.secondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    .overlay {
-                        Text(ComponentCatalog.itemParts[type]?.title ?? type)
-                            .font(.system(size: min(10, max(6, size.height * 0.6))))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-            }
+        let swaps = swapsProgressAndButtons && (type == "ItemProgress" || type == "ItemActions")
+        if hasContent {
+            if !isWaitingForHover { content(size) }
+        } else if environment.isPreview && !swaps {
+            RoundedRectangle(cornerRadius: 4)
+                .strokeBorder(Color.secondary.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .overlay {
+                    Text(ComponentCatalog.itemParts[type]?.title ?? type)
+                        .font(.system(size: min(10, max(6, size.height * 0.6))))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
         }
     }
 
@@ -754,7 +867,7 @@ struct ItemPartView: View {
         let side = min(size.width, size.height)
         switch type {
         case "ItemIcon":
-            let symbol = Image(systemName: item["icon"]?.string ?? "bell")
+            let symbol = Image(systemName: value ?? "bell")
             if badgesIcon {
                 badge(size) {
                     symbol.font(.system(size: max(8, side * 0.46), weight: .medium)).foregroundStyle(.secondary)
@@ -772,31 +885,31 @@ struct ItemPartView: View {
                 }
             }
         case "ItemFavicon":
-            let image = environment.favicon(item["favicon"]?.string ?? "")
-            if source == .suggestions {
+            let image = environment.favicon(value ?? "")
+            if badgesIcon {
                 badge(size) { favicon(image, side: side * 0.56) }
             } else {
                 favicon(image, side: side).frame(width: size.width, height: size.height)
             }
         case "ItemSource":
-            Text(item["source"]?.string ?? "")
+            Text(value ?? "")
                 .font(.system(size: max(8, min(13, size.height * 0.84)), weight: .semibold)).foregroundStyle(.tertiary)
                 .lineLimit(lines(12))
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
         case "ItemTitle":
             let points = isCard ? max(10, min(17, size.height * 0.76)) : max(10, min(17, size.height * 0.8))
-            Text(item["title"]?.string ?? "")
+            Text(value ?? "")
                 .font(.system(size: points, weight: isCard ? .semibold : isActive ? .medium : .regular))
                 .lineLimit(lines(points * 1.25))
                 .frame(width: size.width, height: size.height, alignment: isCard ? .topLeading : .leading)
         case "ItemMessage":
             let points = max(9, min(14, size.height * 0.8))
-            Text(item["message"]?.string ?? "")
+            Text(value ?? "")
                 .font(.system(size: points)).foregroundStyle(.secondary)
                 .lineLimit(lines(points * 1.2)).truncationMode(.middle)
                 .frame(width: size.width, height: size.height, alignment: isCard ? .topLeading : .leading)
         case "ItemBadge":
-            Text(item["badge"]?.string ?? "")
+            Text(value ?? "")
                 .font(.system(size: max(9, min(13, size.height * 0.7)), weight: isCard ? .semibold : .regular))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -956,11 +1069,11 @@ private struct NoticeFieldsView: View {
 
 /// What the editor shows in each kind of item.
 enum ListSamples {
-    static func item(_ source: ListSource, kind: String, finished: Bool = false) -> AnyJSON {
+    static func item(_ source: ListSource, kind: String, finished: Bool = false, provider: ProviderSpec? = nil) -> AnyJSON {
         switch source {
         case .notices: notice(kind: kind, finished: finished)
         case .downloads: download(finished: finished)
-        case .suggestions: suggestion(kind: kind)
+        case .component: provider?.sample(kind: kind) ?? ["id": AnyJSON("preview-\(kind)"), "kind": AnyJSON(kind)]
         case .tabs:
             ["id": "preview-tab", "kind": "tab", "title": "Aria — a browser you arrange", "message": "github.com",
              "favicon": "", "icon": "speaker.wave.2.fill", "active": true, "close": ["command": "closeTab"]]
@@ -1005,22 +1118,6 @@ enum ListSamples {
             : ["id": "preview-download", "kind": "download", "icon": "arrow.down.circle", "title": "report.pdf",
                "message": "2.4 MB of 4 MB · 1.2 MB/s", "status": "pending", "progress": 0.6, "downloadId": "preview",
                "actions": downloadActions(false)]
-    }
-
-    private static func suggestion(kind: String) -> AnyJSON {
-        switch kind {
-        case "tab":
-            ["id": "preview-tab", "kind": "tab", "title": "Aria — a browser you arrange", "message": "github.com/ryankuah/aria",
-             "favicon": "", "badge": "Switch to Tab", "icon": "arrow.right", "selected": true]
-        case "bookmark":
-            ["id": "preview-bookmark", "kind": "bookmark", "title": "Reading list", "message": "example.com/reading",
-             "favicon": "", "badge": "Bookmark", "icon": "bookmark.fill"]
-        case "search":
-            ["id": "preview-search", "kind": "search", "title": "Search for “aria browser”", "icon": "magnifyingglass"]
-        default:
-            ["id": "preview-page", "kind": "page", "title": "How browsers paint", "message": "web.dev/articles/rendering",
-             "favicon": "", "icon": "clock.arrow.circlepath"]
-        }
     }
 
     private static func notice(kind: String, finished: Bool) -> AnyJSON {
@@ -1093,14 +1190,21 @@ private struct DropdownAnchor: ViewModifier {
     let path: String
     let enabled: Bool
 
+    private static let leafKindsWithoutDropdown: Set<String> = ["text", "icon", "favicon", "spacer", "divider"]
+
+    @ViewBuilder
     func body(content: Content) -> some View {
-        // One shape whether or not the dropdown is open: branching here would rebuild the piece
-        // when suggestions appear, taking focus from a text field inside it mid-typing.
-        let dropdown = enabled ? piece.dropdown.first : nil
-        content.transformAnchorPreference(key: PieceDropdownKey.self, value: .bounds) { [node, host, path] value, anchor in
-            guard let dropdown else { return }
-            value.append(PieceDropdown(id: "\(node.key)/\(path)", anchor: anchor, content: dropdown,
-                                      node: node, host: host, path: path))
+        if Self.leafKindsWithoutDropdown.contains(piece.kind) {
+            content
+        } else {
+            // One shape whether or not the dropdown is open: branching here would rebuild the piece
+            // when suggestions appear, taking focus from a text field inside it mid-typing.
+            let dropdown = enabled ? piece.dropdown.first : nil
+            content.transformAnchorPreference(key: PieceDropdownKey.self, value: .bounds) { [node, host, path] value, anchor in
+                guard let dropdown else { return }
+                value.append(PieceDropdown(id: "\(node.key)/\(path)", anchor: anchor, content: dropdown,
+                                          node: node, host: host, path: path))
+            }
         }
     }
 }
@@ -1183,11 +1287,6 @@ struct ComponentView: View {
         .overlay { ComponentBorder(edge: border, shape: shape).allowsHitTesting(false) }
         .modifier(SolidIf(enabled: !transparent))
         .modifier(OcclusionModifier(enabled: occludes && !transparent))
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: NodeFramesKey.self, value: [node.key: proxy.frame(in: .named(LayoutSpace.name))])
-            }
-        }
     }
 }
 
@@ -1559,6 +1658,73 @@ private extension View {
     }
 }
 
+/// Keys typed between a command that asks a field for the keyboard (⌘T, ⌘L, ⌘F) and the field
+/// taking it. The field only appears once its component renders and its panel opens, which takes a
+/// moment; without this, the first keys would go to the page. They're replayed into the field once it
+/// has focus, or sent on where they were going if no field takes it.
+@MainActor
+enum FocusKeyBuffer {
+    private static var monitor: Any?
+    private static weak var window: NSWindow?
+    private static var held: [NSEvent] = []
+    private static var expiry: Task<Void, Never>?
+
+    /// Starts holding keys typed into `window`, unless a text field there already has the keyboard.
+    static func start(in window: NSWindow?) {
+        guard let window, !(window.firstResponder is NSTextView) else { return }
+        stop()
+        self.window = window
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            nonisolated(unsafe) let event = event
+            return MainActor.assumeIsolated { hold(event) } ? nil : event
+        }
+        expiry = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled { flush() }
+        }
+    }
+
+    /// Replays the held keys once a text field in `window` has the keyboard, checking again for a
+    /// moment while it's on its way.
+    static func release(in window: NSWindow?, attempts: Int = 30) {
+        guard monitor != nil, let window, window === self.window else { return }
+        if window.firstResponder is NSTextView { flush(); return }
+        guard attempts > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { release(in: window, attempts: attempts - 1) }
+    }
+
+    /// Drops the held keys, as when Esc stops typing the address.
+    static func cancel() { stop() }
+
+    /// Whether `event` is held back, to be replayed later.
+    private static func hold(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window else { return false }
+        if event.keyCode == 53 { cancel(); return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control])
+        let isPaste = modifiers == [.command] && event.charactersIgnoringModifiers?.lowercased() == "v"
+        guard modifiers.isEmpty || isPaste else { return false }
+        held.append(event)
+        // The field took the keyboard without asking for these: send them now, in order.
+        if window.firstResponder is NSTextView { flush() }
+        return true
+    }
+
+    private static func flush() {
+        let events = held
+        stop()
+        for event in events { NSApp.postEvent(event, atStart: false) }
+    }
+
+    private static func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        held = []
+        expiry?.cancel()
+        expiry = nil
+        window = nil
+    }
+}
+
 /// A text field bound to a key of its component's own state, or showing the `text` it's given, like
 /// the address being typed, which it reports with onChange. It can run actions on keys.
 struct PieceTextField: View {
@@ -1584,6 +1750,9 @@ struct PieceTextField: View {
         var environment: LayoutEnvironment?
         /// The text as last rendered or typed. Return and focus changes write it back unchanged.
         var text: String?
+        /// Typed into since the field took focus or its text was last set from outside. A focus request
+        /// that arrives late, like one from a panel that finishes opening, mustn't select what's typed.
+        var typedSinceFocus = false
     }
 
     private var key: String { piece.bind ?? "text" }
@@ -1625,6 +1794,8 @@ struct PieceTextField: View {
             }
             .onChange(of: piece.text) { _, given in
                 guard let given else { typed = nil; reported = []; return }
+                // Set from outside, like ⌘L showing the address again: selecting it is fine again.
+                if given != typed && !reported.contains(given) { latest.typedSinceFocus = false }
                 // A render that caught up with what was typed, or something else changing the text.
                 if given == typed || !reported.contains(given) {
                     typed = nil
@@ -1632,9 +1803,13 @@ struct PieceTextField: View {
                 }
             }
             .onChange(of: isFocused) { _, focused in
+                latest.typedSinceFocus = false
                 if focused {
                     installMonitor()
                     wasFocused = true
+                    // After takeFocus's select-all has had its turn, so replayed keys aren't selected.
+                    let window = latest.window
+                    DispatchQueue.main.async { DispatchQueue.main.async { FocusKeyBuffer.release(in: window) } }
                     if let action = piece.onFocus { environment.perform(action, component, host, .inputChange, .string(text.wrappedValue)) }
                 } else {
                     removeMonitor()
@@ -1653,10 +1828,19 @@ struct PieceTextField: View {
     }
 
     private func takeFocus() {
+        let latest = latest
         DispatchQueue.main.async {
+            // Already typing here: a repeated request (the field appearing and its focus key changing,
+            // or a render that lands after the panel animates open) keeps the caret where it is.
+            if isFocused && latest.typedSinceFocus { return }
             isFocused = true
-            if piece.selectAll {
-                DispatchQueue.main.async { (latest.window?.firstResponder as? NSTextView)?.selectAll(nil) }
+            let selects = piece.selectAll
+            DispatchQueue.main.async {
+                // Keys typed while focus was arriving stay unselected, so the next key doesn't replace them.
+                if selects && !latest.typedSinceFocus {
+                    (latest.window?.firstResponder as? NSTextView)?.selectAll(nil)
+                }
+                FocusKeyBuffer.release(in: latest.window)
             }
         }
     }
@@ -1666,21 +1850,14 @@ struct PieceTextField: View {
     private func blur() {
         guard let action = latest.piece?.onBlur, let environment = latest.environment else { return }
         let component = component, host = host, latest = latest
-        let run = {
+        let run: @MainActor () -> Void = {
             environment.perform(action, component, host, .inputChange, .string(latest.text ?? ""))
         }
         guard PieceDropdownPointer.isInside, NSEvent.pressedMouseButtons & 1 != 0 else {
             run()
             return
         }
-        final class Box { var monitor: Any? }
-        let box = Box()
-        box.monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
-            if let monitor = box.monitor { NSEvent.removeMonitor(monitor) }
-            box.monitor = nil
-            DispatchQueue.main.async { run() }
-            return event
-        }
+        whenMouseUp { Task { @MainActor in run() } }
     }
 
     /// Gives keyboard focus to the visible page, unless something else already took it.
@@ -1710,6 +1887,7 @@ struct PieceTextField: View {
         // Only real edits: an unchanged write-back would run onChange, which often resets selection.
         guard value != latest.text else { return }
         latest.text = value
+        latest.typedSinceFocus = true
         if piece.text != nil {
             typed = value
             reported = Array((reported + [value]).suffix(40))

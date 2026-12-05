@@ -27,10 +27,12 @@ export default defineComponent({
     if (!failure) return null;
 
     const showDetails = Boolean(local.showDetails);
+    const summaryText = failure.message || "Check your internet connection or try reloading the page.";
+    const detailText = failure.detail || "";
 
     return column([
       row([
-        layers([icon("wifi.exclamationmark", { size: 22, color: "orange" })], {
+        layers([icon(failure.isCertificateError ? "lock.trianglebadge.exclamationmark" : "wifi.exclamationmark", { size: 22, color: "orange" })], {
           align: "center",
           width: 44,
           height: 44,
@@ -45,7 +47,7 @@ export default defineComponent({
         ], { spacing: 3, grow: true }),
       ], { spacing: 12, align: "center" }),
 
-      text(failure.summary || "Check your internet connection or try reloading the page.", {
+      text(summaryText, {
         size: 13,
         color: "secondary",
         lineLimit: 4,
@@ -86,7 +88,7 @@ export default defineComponent({
             })
           : null,
         spacer(),
-        failure.technicalDetails
+        detailText
           ? button({
               label: showDetails ? "Hide Details" : "Details",
               color: "secondary",
@@ -98,9 +100,9 @@ export default defineComponent({
           : null,
       ], { spacing: 8, align: "center" }),
 
-      showDetails && failure.technicalDetails
+      showDetails && detailText
         ? column([
-            text(failure.technicalDetails, {
+            text(detailText, {
               size: 11,
               color: "secondary",
               monospaced: true,

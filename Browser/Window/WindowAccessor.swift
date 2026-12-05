@@ -18,12 +18,27 @@ final class WindowReference: ObservableObject {
 }
 
 struct WindowAccessor: NSViewRepresentable {
+    var trigger: AnyHashable = 0
     let configure: (NSWindow) -> Void
+
+    final class Coordinator {
+        weak var lastWindow: NSWindow?
+        var lastTrigger: AnyHashable?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        let currentTrigger = trigger
+        let coordinator = context.coordinator
         DispatchQueue.main.async {
-            if let window = view.window {
+            if let window = view.window,
+               coordinator.lastWindow !== window || coordinator.lastTrigger != currentTrigger {
+                coordinator.lastWindow = window
+                coordinator.lastTrigger = currentTrigger
                 configure(window)
             }
         }
@@ -31,9 +46,25 @@ struct WindowAccessor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window {
+        let currentTrigger = trigger
+        let coordinator = context.coordinator
+        if let window = nsView.window {
+            guard coordinator.lastWindow !== window || coordinator.lastTrigger != currentTrigger else {
+                return
+            }
+            coordinator.lastWindow = window
+            coordinator.lastTrigger = currentTrigger
+            DispatchQueue.main.async {
                 configure(window)
+            }
+        } else {
+            DispatchQueue.main.async {
+                if let window = nsView.window,
+                   coordinator.lastWindow !== window || coordinator.lastTrigger != currentTrigger {
+                    coordinator.lastWindow = window
+                    coordinator.lastTrigger = currentTrigger
+                    configure(window)
+                }
             }
         }
     }
@@ -44,26 +75,46 @@ struct WindowAccessor: NSViewRepresentable {
         accentColor: NSColor,
         hidesStandardWindowButtons: Bool = false
     ) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
-        window.hasShadow = true
-        window.contentView?.wantsLayer = true
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        if !window.hasShadow {
+            window.hasShadow = true
+        }
+        if window.contentView?.wantsLayer != true {
+            window.contentView?.wantsLayer = true
+        }
 
         switch bezelStyle.resolvedForCurrentOS {
         case .liquidGlass:
-            window.backgroundColor = .clear
-            window.isOpaque = false
+            if window.backgroundColor != .clear {
+                window.backgroundColor = .clear
+            }
+            if window.isOpaque {
+                window.isOpaque = false
+            }
             window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
         case .simple:
-            window.backgroundColor = accentColor
-            window.isOpaque = true
+            if window.backgroundColor != accentColor {
+                window.backgroundColor = accentColor
+            }
+            if !window.isOpaque {
+                window.isOpaque = true
+            }
             window.contentView?.layer?.backgroundColor = accentColor.cgColor
         }
 
-        window.standardWindowButton(.closeButton)?.isHidden = hidesStandardWindowButtons
-        window.standardWindowButton(.miniaturizeButton)?.isHidden = hidesStandardWindowButtons
-        window.standardWindowButton(.zoomButton)?.isHidden = hidesStandardWindowButtons
+        for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            if let button = window.standardWindowButton(buttonType), button.isHidden != hidesStandardWindowButtons {
+                button.isHidden = hidesStandardWindowButtons
+            }
+        }
     }
 }
 
@@ -82,5 +133,43 @@ private final class DragHandleView: NSView {
         } else {
             window?.performDrag(with: event)
         }
+    }
+}
+
+/// Runs `action` once, when the left mouse button comes up, Aria stops being active, or two seconds
+/// pass, so the monitor it sets never outlives a click that ends outside Aria.
+@MainActor
+func whenMouseUp(_ action: @escaping @MainActor () -> Void) {
+    @MainActor
+    final class Guard {
+        var monitor: Any?
+        var resignObserver: NSObjectProtocol?
+        var timeout: Task<Void, Never>?
+        var finished = false
+        func fire(_ action: @MainActor () -> Void) {
+            guard !finished else { return }
+            finished = true
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+            timeout?.cancel()
+            monitor = nil
+            resignObserver = nil
+            timeout = nil
+            action()
+        }
+    }
+    let box = Guard()
+    box.monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+        MainActor.assumeIsolated { box.fire(action) }
+        return event
+    }
+    box.resignObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+    ) { _ in
+        Task { @MainActor in box.fire(action) }
+    }
+    box.timeout = Task { @MainActor in
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        box.fire(action)
     }
 }

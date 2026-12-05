@@ -94,11 +94,10 @@ interface Download {
 
 interface PageFailure {
   readonly title: string;
-  readonly summary: string;
+  readonly message: string;
+  readonly detail: string;
   readonly url: string;
-  readonly domain: string;
-  readonly code: number;
-  readonly technicalDetails: string;
+  readonly isCertificateError: boolean;
 }
 
 interface PageState {
@@ -128,7 +127,6 @@ interface AddressState {
   readonly editing: boolean;
   readonly mode: "navigate" | "newTab";
   readonly text: string;
-  readonly selected: number;
   readonly focus: number;
 }
 
@@ -287,7 +285,7 @@ interface PasswordsState {
 }
 
 /** The parts of the state a component names in `uses` to read them. */
-type StateSection = "address" | "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "profiles" | "db" | "passwords" | "console" | "notices";
+type StateSection = "address" | "inputs" | "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "profiles" | "db" | "passwords" | "console" | "notices";
 
 /**
  * What render, when() rules and functions can read. The first group is always
@@ -311,6 +309,8 @@ interface BrowserState {
 
   /** Shared address editing state. Needs uses: ["address"]. */
   readonly address: AddressState;
+  /** What's typed into Fields set up as named inputs, by name. Needs uses: ["inputs"]. */
+  readonly inputs: Readonly<Record<string, string>>;
   /** Open tabs, in order. Needs uses: ["tabs"]. */
   readonly tabs: readonly Tab[];
   /** Needs uses: ["bookmarks"]. */
@@ -371,9 +371,9 @@ type Local = { readonly [key: string]: JSONData };
  * Windows: settings (optional SettingsSection),
  *   customize (opens Settings -> Layout), openKeybinds, setAccent (hex | null | { color, tabId }).
  * Prompts, pages and panels Aria doesn't draw, which do nothing until an active component `handles` them:
- *   console, editAddress, history, downloads, quickSettings.
- * Suggestions lists: addressKey ("up" | "down" | "tab" | "submit") and openSuggestion (the clicked item's id),
- *   for the component that ranks suggestions to handle.
+ *   console, editAddress, history, downloads.
+ * Lists: moveSelection ({ list, by }), chooseSelection ({ list, otherwise? }: picks the row the arrow keys
+ *   are on, else runs `otherwise`), listKey ({ list, key }: a key for the list's provider), setInput ({ name, text }), blurInput (name).
  *
  * Any command can be taken over: see `handles`.
  */
@@ -391,8 +391,8 @@ type Command =
   | "openDownloadsFolder" | "showNotice" | "dismissNotice" | "respondNotice" | "setNoticeField" | "clearNotices" | "refreshHistory"
   | "setBezelStyle" | "setSearchEngine" | "makeDefaultBrowser"
   | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "setAccent" | "console" | "editAddress"
-  | "typeAddress" | "selectAddressSuggestion" | "addressKey" | "openSuggestion" | "submitAddress" | "blurAddress"
-  | "endAddress" | "downloads" | "quickSettings";
+  | "typeAddress" | "submitAddress" | "blurAddress" | "endAddress" | "downloads"
+  | "moveSelection" | "chooseSelection" | "listKey" | "setInput" | "blurInput";
 
 interface ActionValue {
   readonly kind: "open" | "close" | "toggle" | "command" | "set" | "openTab" | "navigate";
@@ -548,7 +548,6 @@ type SettingsSection = "general" | "layout" | "pages" | "keybinds" | "profiles";
 
 interface SettingsAPI<R> {
   open(section?: SettingsSection): R;
-  toggleQuick(): R;
   setBezelStyle(id: string): R;
   setSearchEngine(id: string): R;
   makeDefaultBrowser(): R;
@@ -623,10 +622,6 @@ interface AddressAPI<R> {
   edit(text?: string): R;
   /** Updates the address text while typing. */
   type(text?: string): R;
-  /** Selects a suggestion index (`-1` clears selection). */
-  select(index: number): R;
-  /** Sends a navigation key ("up" | "down" | "tab" | "submit") to the suggestions component. */
-  key(name: "up" | "down" | "tab" | "submit"): R;
   /** Navigates or opens a tab using the typed address. */
   submit(text?: string): R;
   /** Signals that an address field lost keyboard focus. */
@@ -635,9 +630,33 @@ interface AddressAPI<R> {
   end(): R;
 }
 
+/**
+ * Steers a list from the keyboard, by its name: "list:<Provider>" for a list a component provides,
+ * like "list:Suggestions". Every list with that name moves together.
+ */
+interface ListsAPI<R> {
+  /** Moves the highlighted row by `by` rows, wrapping around, and opens the list. */
+  move(list: string, by: number): R;
+  /** Picks the highlighted row, running its provider's `select`. With no row highlighted it runs
+   *  `otherwise`, a command, or picks the first row when there's none. */
+  choose(list: string, otherwise?: Command): R;
+  /** Sends a key the list doesn't use itself, like "tab", to its provider's `key`. */
+  key(list: string, key: string): R;
+}
+
+/** Named text that Fields set up as inputs write, and list providers read. */
+interface InputsAPI<R> {
+  /** Sets an input. Leave `text` out to use the event's: what was typed. */
+  set(name: string, text?: string): R;
+  /** Signals that a named input field lost keyboard focus and can close its linked panel. */
+  blur(name: string): R;
+}
+
 /** Structured SDK exposing browser capabilities to add-ons. */
 interface AriaSDK<R> {
   readonly address: AddressAPI<R>;
+  readonly lists: ListsAPI<R>;
+  readonly inputs: InputsAPI<R>;
   readonly downloads: DownloadsAPI<R>;
   readonly history: HistoryAPI<R>;
   readonly tabs: TabsAPI<R>;
@@ -683,7 +702,9 @@ type ActionFunction = (
   state: BrowserState,
   local: Local,
   event: JSONData,
-  props?: Readonly<Record<string, JSONValue>>
+  props?: Readonly<Record<string, JSONValue>>,
+  /** For a list provider's `select` and `key`: the inputs the list reads, by the provider's names. */
+  input?: Readonly<Record<string, string>>
 ) => void;
 
 type Action = Command | ActionValue | ActionFunction;
@@ -1018,11 +1039,82 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
    */
   render?(props: ResolvedProps<Props>, state: BrowserState, local: Local): Child;
   /**
-   * What a list Aria draws shows, for a component that supplies one, like Suggestions for Suggestions
-   * lists. Each item has an `id` and a `kind`, which picks the item the layout draws it as, and fields
-   * its parts show: `title`, `message`, `icon`, `favicon`, `badge` and `selected`. Runs with `render`.
+   * Declares browser roles this component fills (e.g. `"address"`, `"find"`, `"input"`, `"downloads"`),
+   * either unconditionally (`["address"]`) or conditionally on a prop (`{ address: { prop: "content", equals: "address" } }`).
    */
-  items?(props: ResolvedProps<Props>, state: BrowserState, local: Local): readonly ListItem[];
+  roles?: readonly string[] | Readonly<Record<string, true | { readonly prop?: string; readonly equals?: string }>>;
+  /**
+   * Preview state hints for the layout editor while this component (or its panel) is selected.
+   */
+  preview?: ComponentPreviewRule | readonly ComponentPreviewRule[];
+  /**
+   * Makes it a list provider: the layout editor lists a "<title>" list for it, and each list placed
+   * runs it with that list's own settings (its `props`). The provider decides which rows show and
+   * what picking one does; how each kind of row looks is designed in the editor.
+   */
+  provides?: ProviderSpec;
+  /**
+   * A provider's rows. Each has an `id`, a `kind` (one of `provides.kinds`, picking the item the layout
+   * draws it as) and the fields `provides.fields` declares, which the item's parts show. `input` holds
+   * the inputs `provides.inputs` names, as the list's bindings fill them. Aria marks the row the arrow
+   * keys are on as `selected`, and shows as many as the list's "Most at once".
+   */
+  items?(props: ResolvedProps<Props>, state: BrowserState, input: Readonly<Record<string, string>>, local: Local): readonly ListItem[];
+  /** A provider's row was clicked, or picked with Return. If an item action or dismiss button was clicked,
+   *  `item.action` holds the button's `id` (or `"dismiss"`). */
+  select?(aria: Aria, state: BrowserState, local: Local, item: ListItem, props: ResolvedProps<Props>,
+          input: Readonly<Record<string, string>>): void;
+  /** A key the list doesn't use itself, like "tab", from a Field steering it. */
+  key?(aria: Aria, state: BrowserState, local: Local, key: string, props: ResolvedProps<Props>,
+       input: Readonly<Record<string, string>>): void;
+}
+
+interface ComponentPreviewRule {
+  readonly when?: { readonly prop?: string; readonly equals?: string };
+  /** Built-in interactive preview mode, such as `"zoom"` or `"find"`. */
+  readonly kind?: string;
+  /** Partial state sections merged into the editor preview state while selected. */
+  readonly state?: Readonly<Record<string, JSONData>>;
+}
+
+/**
+ * What a list provider declares. Rows only carry data: a provider can't attach native actions to them,
+ * so clicks always come back to its `select`.
+ */
+interface ProviderSpec {
+  /** The list's name in the editor's library. Defaults to "<title> list". */
+  title?: string;
+  summary?: string;
+  /** "card" rows use bolder titles and show symbols on a soft square. Defaults to "plain". */
+  style?: "plain" | "card";
+  /** Whether rows arrive over time so the editor offers newest-first / newest-last ordering. */
+  timeline?: boolean;
+  /** Optional extra item parts this provider's rows support: `"ItemActions"`, `"ItemDismiss"`, `"ItemProgress"`. */
+  parts?: readonly ("ItemActions" | "ItemDismiss" | "ItemProgress")[];
+  /**
+   * The inputs it reads, by its own name, with the input each reads unless a list binds it to another:
+   * "address" (the address being typed), "find" (Find in Page's text), or the name of a Field set up as an input.
+   */
+  inputs?: { readonly [name: string]: string };
+  /** Its kinds of row and their names in the editor. Each list has an item design for each. */
+  kinds: { readonly [kind: string]: string };
+  /**
+   * The fields its rows carry, and what each is, so the editor offers the right ones to each part:
+   * "text" for titles, details and labels, "symbol" (an SF Symbol name) for icons, and "image"
+   * (a favicon token from the state, or a data: URL) for site icons. Rows can carry more fields than
+   * these, for `select` and for components placed in items (`state.item`).
+   */
+  fields: { readonly [field: string]: "text" | "symbol" | "image" };
+  /** An example row of each kind, which the editor shows. */
+  samples?: { readonly [kind: string]: { readonly [field: string]: JSONData } };
+}
+
+/** One declarative button on a provider's row (for `ItemActions`). Clicking invokes `select` with `item.action = id`. */
+interface ListItemAction {
+  readonly id: string;
+  readonly label: string;
+  readonly primary?: boolean;
+  readonly destructive?: boolean;
 }
 
 /** One thing a list shows. See `items`. */
@@ -1034,8 +1126,17 @@ interface ListItem {
   readonly icon?: string | null;
   readonly favicon?: FaviconToken;
   readonly badge?: string | null;
-  /** Highlighted, like the suggestion the arrow keys are on. */
+  /** Progress fraction 0..1 for `ItemProgress`. */
+  readonly progress?: number | null;
+  /** Declarative buttons for `ItemActions`. Clicking invokes `select` with `item.action` set to the button's `id`. */
+  readonly actions?: readonly ListItemAction[];
+  /** Set to `true` to show `ItemDismiss` (clicking invokes `select` with `item.action = "dismiss"`). */
+  readonly dismissible?: boolean;
+  /** Highlighted, like the suggestion the arrow keys are on. Aria sets it on providers' rows. */
   readonly selected?: boolean;
+  /** Set by Aria when a row's declarative action or dismiss button triggered `select`. */
+  readonly action?: string;
+  readonly [field: string]: JSONData | undefined;
 }
 
 /**

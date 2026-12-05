@@ -37,7 +37,7 @@ final class AriaSDK {
 
         /// Commands that interact with Finder / OS settings / modal prompts, credentials, or arbitrary page JS,
         /// rejecting automatic lifecycle, input-change, or page-event triggers.
-        static let interactiveOnlyCommands: Set<String> = [
+        static let interactiveOnlyCommands = Set([
             "revealDownload",
             "openDownloadsFolder",
             "openDatabaseFolder",
@@ -45,12 +45,7 @@ final class AriaSDK {
             "editBookmark",
             "evalPage",
             "switchProfile",
-            "savePassword",
-            "fillPassword",
-            "copyPassword",
-            "copyPasswordUsername",
-            "deletePassword",
-        ]
+        ]).union(passwordCommands.subtracting(["refreshPasswords"]))
 
         /// Commands gated on a specific `uses` section when invoked by a component.
         static let databaseCommands: Set<String> = [
@@ -81,8 +76,20 @@ final class AriaSDK {
             "console",
             "history",
             "downloads",
-            "quickSettings",
         ]
+
+        static func denialReason(_ command: String, origin: ActionOrigin, callerComponent: String, callerUses: Set<String>) -> String? {
+            if pointerOnlyCommands.contains(command), origin != .userAction {
+                return "Command \"\(command)\" requires a direct click."
+            }
+            if interactiveOnlyCommands.contains(command), origin == .lifecycle || origin == .inputChange || origin == .pageEvent {
+                return "Command \"\(command)\" requires user interaction."
+            }
+            if !callerComponent.isEmpty, let required = requiredSection(for: command), !callerUses.contains(required) {
+                return "Command \"\(command)\" requires uses: [\"\(required)\"]."
+            }
+            return nil
+        }
 
         static func requiredSection(for command: String) -> String? {
             if databaseCommands.contains(command) { return "db" }
@@ -187,6 +194,9 @@ final class AriaSDK {
         if uses.contains("address") {
             sections["address"] = Address.encodeState(browser)
         }
+        if uses.contains("inputs") {
+            sections["inputs"] = .object(browser.inputs.mapValues(AnyJSON.string))
+        }
         return RuntimeState(base: base, sections: sections)
     }
 
@@ -225,14 +235,19 @@ final class AriaSDK {
     // MARK: Favicons
 
     func favicon(_ token: String, in browser: BrowserState) -> NSImage? {
+        // A list provider's own image. Only data: URLs, which load nothing: a component can't reach the
+        // network, and an image address would let it send what it reads somewhere.
+        if token.hasPrefix("data:image/") { return Self.dataImage(token) }
         let parts = token.split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2 else { return nil }
         let value = parts[1]
         switch parts[0] {
         case "tab":
-            return browser.tabs.first { $0.id.uuidString == value }?.favicon
+            guard let uuid = UUID(uuidString: value) else { return nil }
+            return browser.tabs.first { $0.id == uuid }?.favicon
         case "bookmark":
-            guard let bookmark = browser.bookmarks.first(where: { $0.id.uuidString == value }) else { return nil }
+            guard let uuid = UUID(uuidString: value),
+                  let bookmark = browser.bookmarks.first(where: { $0.id == uuid }) else { return nil }
             return bookmark.favicon ?? bookmark.tabID.flatMap { id in browser.tabs.first { $0.id == id }?.favicon }
         case "historyVisit":
             guard let id = Int64(value) else { return nil }
@@ -243,6 +258,25 @@ final class AriaSDK {
         default:
             return nil
         }
+    }
+
+    private static var dataImages: [String: NSImage] = [:]
+    private static var dataImageOrder: [String] = []
+
+    /// Decodes a `data:image/...;base64,` URL, keeping the last few.
+    private static func dataImage(_ url: String) -> NSImage? {
+        if let cached = dataImages[url] { return cached }
+        guard url.count < 512 * 1024, let comma = url.firstIndex(of: ","),
+              url[..<comma].hasSuffix(";base64"),
+              let data = Data(base64Encoded: String(url[url.index(after: comma)...])),
+              let image = NSImage(data: data) else { return nil }
+        if dataImages.count >= 64, let evicted = dataImageOrder.first {
+            dataImageOrder.removeFirst()
+            dataImages.removeValue(forKey: evicted)
+        }
+        dataImages[url] = image
+        dataImageOrder.append(url)
+        return image
     }
 
     // MARK: Command Dispatch
@@ -446,9 +480,15 @@ final class AriaSDK {
     @MainActor
     enum Tabs {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            .array(browser.visibleTabs.map { tab in
-                [
-                    "id": AnyJSON(tab.id.uuidString),
+            let bookmarkedTabIDs = Set(browser.bookmarks.compactMap(\.tabID))
+            let bookmarkedURLs = browser.bookmarks.map(\.url)
+            let visibleTabs = browser.tabs.filter { !bookmarkedTabIDs.contains($0.id) }
+            return .array(visibleTabs.map { tab in
+                let idString = tab.id.uuidString
+                let isBookmarked = bookmarkedTabIDs.contains(tab.id)
+                    || (tab.url.map { url in bookmarkedURLs.contains { BrowserNavigation.isSameBookmarkPage($0, url) } } ?? false)
+                return [
+                    "id": AnyJSON(idString),
                     "title": AnyJSON(tab.displayTitle),
                     "url": AnyJSON(tab.addressText),
                     "host": AnyJSON(tab.url?.host ?? ""),
@@ -457,8 +497,8 @@ final class AriaSDK {
                     "isLoading": AnyJSON(tab.isLoading),
                     "isAudible": AnyJSON(tab.isPlayingAudio),
                     "isMuted": AnyJSON(tab.isMuted),
-                    "isBookmarked": AnyJSON(browser.isTabBookmarked(id: tab.id)),
-                    "favicon": AnyJSON("tab:\(tab.id.uuidString)"),
+                    "isBookmarked": AnyJSON(isBookmarked),
+                    "favicon": AnyJSON("tab:\(idString)"),
                 ]
             })
         }
@@ -499,16 +539,18 @@ final class AriaSDK {
     @MainActor
     enum Bookmarks {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            .array(browser.bookmarks.map { bookmark in
-                [
-                    "id": AnyJSON(bookmark.id.uuidString),
+            let selectedTabID = browser.selectedTabID
+            return .array(browser.bookmarks.map { bookmark in
+                let idString = bookmark.id.uuidString
+                return [
+                    "id": AnyJSON(idString),
                     "title": AnyJSON(bookmark.displayTitle),
                     "url": AnyJSON(bookmark.url.absoluteString),
                     "host": AnyJSON(bookmark.url.host ?? ""),
                     "tabId": AnyJSON(bookmark.tabID?.uuidString),
                     "isOpen": AnyJSON(bookmark.tabID != nil),
-                    "isActive": AnyJSON(browser.isBookmarkActive(id: bookmark.id)),
-                    "favicon": AnyJSON("bookmark:\(bookmark.id.uuidString)"),
+                    "isActive": AnyJSON(bookmark.tabID != nil && bookmark.tabID == selectedTabID),
+                    "favicon": AnyJSON("bookmark:\(idString)"),
                 ]
             })
         }
@@ -623,18 +665,7 @@ final class AriaSDK {
         static func execute(_ name: String, _ arg: AnyJSON?) -> Bool {
             switch name {
             case "switchProfile":
-                if let id = arg?.string, !id.isEmpty, id != ProfileStore.shared.activeProfileID {
-                    if BrowserWindowCoordinator.shared.hasActiveDownloads(in: ProfileStore.shared.activeProfileID) {
-                        let alert = NSAlert()
-                        alert.messageText = "Active Downloads in Progress"
-                        alert.informativeText = "Switching profiles will cancel in-progress downloads in the current profile."
-                        alert.alertStyle = .warning
-                        alert.addButton(withTitle: "Switch Anyway")
-                        alert.addButton(withTitle: "Cancel")
-                        guard alert.runModal() == .alertFirstButtonReturn else { return true }
-                    }
-                    ProfileStore.shared.switchProfile(to: id)
-                }
+                ProfileStore.shared.switchProfileConfirmingDownloads(to: arg?.string ?? "")
                 return true
             default:
                 return false
@@ -680,7 +711,7 @@ final class AriaSDK {
             func isNamespaceAllowed(_ namespace: String) -> Bool {
                 guard !callerComponent.isEmpty else { return true }
                 let trimmed = namespace.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed == callerComponent || trimmed.lowercased() == callerComponent.lowercased()
+                return trimmed == LayoutDocument.baseType(callerComponent)
             }
 
             switch name {
@@ -978,7 +1009,7 @@ final class AriaSDK {
         }
     }
 
-    /// The address being typed. Address fields write it; a suggestions list reads it and ranks matches.
+    /// The address being typed. Address fields write it; list providers like Suggestions read it.
     @MainActor
     enum Address {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
@@ -987,7 +1018,6 @@ final class AriaSDK {
                 "editing": AnyJSON(address.isEditing),
                 "mode": AnyJSON(address.mode.rawValue),
                 "text": AnyJSON(address.text),
-                "selected": AnyJSON(address.selected),
                 "focus": AnyJSON(address.focus),
             ]
         }
@@ -995,10 +1025,6 @@ final class AriaSDK {
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
             switch name {
             case "typeAddress": browser.typeAddress(arg?.string ?? "")
-            case "selectAddressSuggestion": browser.selectAddressSuggestion(arg?.number.map { Int($0) } ?? -1)
-            // Keys a suggestions list takes, and a suggestion clicked in a list. Without a component
-            // that ranks suggestions, they do nothing.
-            case "addressKey", "openSuggestion": break
             default: return false
             }
             return true
@@ -1040,13 +1066,14 @@ enum ListRows {
          "command": AnyJSON(command), "arg": arg]
     }
 
-    /// The rows a list of `source` shows, at most `limit` of them. Suggestions come from the component that ranks them.
-    static func rows(_ source: ListSource, browser: BrowserState, limit: Int, suggestions: [AnyJSON]) -> [AnyJSON] {
+    /// The rows a list of `source` shows, at most `limit` of them. Provided lists' rows come from their
+    /// providers instead, so this has none for them.
+    static func rows(_ source: ListSource, browser: BrowserState, limit: Int) -> [AnyJSON] {
         let limit = max(0, limit)
         switch source {
         case .notices: return Array(notices(browser).prefix(limit))
         case .downloads: return Array(downloads(browser).prefix(limit))
-        case .suggestions: return Array(suggestions.prefix(limit))
+        case .component: return []
         case .tabs: return tabs(browser, limit: limit)
         case .bookmarks: return bookmarks(browser, limit: limit)
         case .history: return history(browser, limit: limit)
@@ -1150,9 +1177,14 @@ enum ListRows {
     }
 
     static func tabs(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        browser.visibleTabs.prefix(limit).map { tab in
-            let id = AnyJSON(tab.id.uuidString)
-            let bookmarked = browser.isTabBookmarked(id: tab.id)
+        let bookmarkedTabIDs = Set(browser.bookmarks.compactMap(\.tabID))
+        let bookmarkedURLs = browser.bookmarks.map(\.url)
+        let visibleTabs = browser.tabs.filter { !bookmarkedTabIDs.contains($0.id) }
+        return visibleTabs.prefix(limit).map { tab in
+            let idString = tab.id.uuidString
+            let id = AnyJSON(idString)
+            let bookmarked = bookmarkedTabIDs.contains(tab.id)
+                || (tab.url.map { url in bookmarkedURLs.contains { BrowserNavigation.isSameBookmarkPage($0, url) } } ?? false)
             let sound = tab.isPlayingAudio || tab.isMuted
             var menu: [AnyJSON] = [
                 bookmarked ? menuItem("Unpin", icon: "pin.slash", "unpinTab", id) : menuItem("Bookmark", icon: "bookmark", "bookmarkTab", id),
@@ -1167,22 +1199,24 @@ enum ListRows {
             return [
                 "id": id, "kind": "tab", "tabId": id,
                 "title": AnyJSON(tab.displayTitle), "message": AnyJSON(tab.url?.host ?? tab.displaySubtitle),
-                "favicon": AnyJSON("tab:\(tab.id.uuidString)"), "url": AnyJSON(tab.addressText),
+                "favicon": AnyJSON("tab:\(idString)"), "url": AnyJSON(tab.addressText),
                 "icon": AnyJSON(sound ? (tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill") : nil),
                 "active": AnyJSON(tab.id == browser.selectedTabID), "isLoading": AnyJSON(tab.isLoading),
                 "help": AnyJSON(tab.addressText.isEmpty ? tab.displayTitle : "\(tab.displayTitle)\n\(tab.addressText)"),
                 "tap": command("selectTab", id),
                 "close": command("closeTab", id), "closeOnHover": true,
                 "iconTap": sound ? command("muteTab", id) : .null,
-                "drag": AnyJSON("tab:\(tab.id.uuidString)"),
+                "drag": AnyJSON("tab:\(idString)"),
                 "menu": .array(menu),
             ]
         }
     }
 
     static func bookmarks(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        browser.bookmarks.prefix(limit).map { bookmark in
-            let id = AnyJSON(bookmark.id.uuidString)
+        let selectedTabID = browser.selectedTabID
+        return browser.bookmarks.prefix(limit).map { bookmark in
+            let idString = bookmark.id.uuidString
+            let id = AnyJSON(idString)
             let tabID = bookmark.tabID.map { AnyJSON($0.uuidString) }
             var menu: [AnyJSON] = [
                 menuItem("Open Bookmark", "openBookmark", id),
@@ -1194,8 +1228,8 @@ enum ListRows {
             return [
                 "id": id, "kind": "bookmark", "tabId": tabID ?? .null,
                 "title": AnyJSON(bookmark.displayTitle), "message": AnyJSON(bookmark.url.host ?? ""),
-                "favicon": AnyJSON("bookmark:\(bookmark.id.uuidString)"), "url": AnyJSON(bookmark.url.absoluteString),
-                "active": AnyJSON(browser.isBookmarkActive(id: bookmark.id)), "dim": AnyJSON(bookmark.tabID == nil),
+                "favicon": AnyJSON("bookmark:\(idString)"), "url": AnyJSON(bookmark.url.absoluteString),
+                "active": AnyJSON(bookmark.tabID != nil && bookmark.tabID == selectedTabID), "dim": AnyJSON(bookmark.tabID == nil),
                 "help": AnyJSON("\(bookmark.displayTitle)\n\(bookmark.url.absoluteString)"),
                 "tap": command("openBookmark", id),
                 "close": tabID.map { command("closeTab", $0) } ?? .null, "closeOnHover": true,
@@ -1210,9 +1244,20 @@ enum ListRows {
         return formatter
     }()
 
+    private static var cachedHistoryKey: (profileID: String, revision: UInt64)?
+    private static var cachedUniqueVisits: [BrowserHistoryVisit] = []
+
     static func history(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        var seen = Set<URL>()
-        let visits = browser.historyVisits.sorted { $0.visitedAt > $1.visitedAt }.filter { seen.insert($0.url).inserted }
+        let key = (browser.activeProfileID, browser.historyRevision)
+        let visits: [BrowserHistoryVisit]
+        if let cachedHistoryKey, cachedHistoryKey == key {
+            visits = cachedUniqueVisits
+        } else {
+            var seen = Set<URL>()
+            visits = browser.historyVisits.sorted { $0.visitedAt > $1.visitedAt }.filter { seen.insert($0.url).inserted }
+            cachedHistoryKey = key
+            cachedUniqueVisits = visits
+        }
         let now = Date()
         return visits.prefix(limit).map { visit in
             let url = AnyJSON(visit.url.absoluteString)

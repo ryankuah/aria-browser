@@ -62,7 +62,84 @@ struct KeyBinding: Equatable, Sendable {
 
 /// The parts of the browser state a component can ask for in `uses`. The rest is always given.
 enum StateSection {
-    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords", "console", "notices", "address"]
+    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords",
+                                   "console", "notices", "address", "inputs"]
+}
+
+/// What a list provider declares in `provides`: a component whose `items` a list shows. The provider decides
+/// which rows show and what picking one does; the layout says how each kind of row looks.
+struct ProviderSpec: Equatable, Sendable {
+    enum FieldKind: String, CaseIterable, Sendable {
+        /// Titles, details and labels.
+        case text
+        /// An SF Symbol name.
+        case symbol
+        /// A favicon token from the browser state, or a data: URL.
+        case image
+    }
+
+    struct Field: Equatable, Sendable {
+        var name: String
+        var kind: FieldKind
+    }
+
+    struct Kind: Equatable, Sendable {
+        var id: String
+        var title: String
+    }
+
+    /// The list's name in the library.
+    var title: String
+    var summary: String
+    /// Rows with bolder titles and symbols on a soft square, like cards.
+    var card = false
+    /// Whether rows arrive over time so the editor offers newest-first / newest-last ordering.
+    var timeline = false
+    /// Optional extra parts a provider opts into (e.g. `ItemActions`, `ItemDismiss`, `ItemProgress`).
+    var extraParts: [String] = []
+    /// The inputs it reads, by its own name, with the input each reads unless a list binds it to another.
+    var inputs: [(name: String, input: String)] = []
+    /// Its kinds of row, in the order it declares them.
+    var kinds: [Kind] = []
+    var fields: [Field] = []
+    /// An example row of each kind, by kind, which the editor shows.
+    var samples: [String: AnyJSON] = [:]
+
+    static let allowedExtraParts: Set<String> = ["ItemActions", "ItemDismiss", "ItemProgress"]
+
+    static func == (lhs: ProviderSpec, rhs: ProviderSpec) -> Bool {
+        lhs.title == rhs.title && lhs.summary == rhs.summary && lhs.card == rhs.card && lhs.timeline == rhs.timeline
+            && lhs.extraParts == rhs.extraParts
+            && lhs.inputs.map(\.name) == rhs.inputs.map(\.name) && lhs.inputs.map(\.input) == rhs.inputs.map(\.input)
+            && lhs.kinds == rhs.kinds && lhs.fields == rhs.fields && lhs.samples == rhs.samples
+    }
+
+    var allParts: [String] {
+        var result = ItemPartField.providerParts
+        for part in extraParts where !result.contains(part) { result.append(part) }
+        return result
+    }
+
+    func title(of kind: String) -> String { kinds.first { $0.id == kind }?.title ?? kind }
+
+    /// The input `name` reads in `list`: the list's choice, else the provider's.
+    func input(_ name: String, in list: ListSettings) -> String {
+        list.inputs[name] ?? inputs.first { $0.name == name }?.input ?? name
+    }
+
+    /// The example row the editor shows for `kind`: the provider's, or one made from its fields.
+    func sample(kind: String) -> AnyJSON {
+        var row = samples[kind]?.object ?? Dictionary(uniqueKeysWithValues: fields.map { field -> (String, AnyJSON) in
+            switch field.kind {
+            case .text: (field.name, AnyJSON(field.name.prefix(1).uppercased() + field.name.dropFirst()))
+            case .symbol: (field.name, "circle.fill")
+            case .image: (field.name, "")
+            }
+        })
+        row["id"] = AnyJSON("preview-\(kind)")
+        row["kind"] = AnyJSON(kind)
+        return .object(row)
+    }
 }
 
 /// Something that opens a component, declared in its file.
@@ -108,11 +185,39 @@ struct ComponentPreset: Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// A declarative role rule declared in `defineComponent({ roles: ... })`, so Swift can locate address,
+/// find, downloads or custom input components without hardcoding `Field` or `props.content`.
+struct ComponentRoleRule: Equatable, Sendable {
+    var role: String
+    var prop: String?
+    var equals: String?
+
+    func matches(props: [String: JSONValue]) -> Bool {
+        guard let prop else { return true }
+        guard let equals else { return props[prop] != nil }
+        return props[prop]?.string == equals
+    }
+}
+
+/// A declarative preview rule for the layout editor, declared in `defineComponent({ preview: ... })`.
+struct ComponentPreviewRule: Equatable, Sendable {
+    var prop: String?
+    var equals: String?
+    var kind: String?
+    var state: [String: AnyJSON]?
+
+    func matches(props: [String: JSONValue]) -> Bool {
+        guard let prop else { return true }
+        guard let equals else { return props[prop] != nil }
+        return props[prop]?.string == equals
+    }
+}
+
 struct ComponentDefinition: Identifiable, Sendable {
-    let type: String
-    let title: String
-    let icon: String
-    let summary: String
+    var type: String
+    var title: String
+    var icon: String
+    var summary: String
     /// The layout editor tab it's listed under, like "Navigation". Nil lists it under Other.
     var group: String?
     var props: [PropSpec]
@@ -157,7 +262,47 @@ struct ComponentDefinition: Identifiable, Sendable {
     var presets: [ComponentPreset] = []
     /// For one placement of an instanced component, the component it renders.
     var baseType: String?
+    /// What it provides lists: set for a component with `provides` and `items`.
+    var provider: ProviderSpec?
+    /// A provider's `select` and `key`: a row picked, and a key the list passes on.
+    var onSelect: PieceAction?
+    var onKey: PieceAction?
+    /// Declarative roles this component fills (e.g. "address", "find", "input", "downloads").
+    var roles: [ComponentRoleRule] = []
+    /// Declarative editor preview state rules.
+    var previews: [ComponentPreviewRule] = []
     var id: String { type }
+
+    /// Whether a placement with `props` fulfills `role`, using declared `roles` (with legacy fallback for
+    /// older user-edited `Field.js` files that predate `roles`).
+    func hasRole(_ role: String, props: [String: JSONValue]) -> Bool {
+        let resolved = resolved(props)
+        if !roles.isEmpty {
+            return roles.contains { $0.role == role && $0.matches(props: resolved) }
+        }
+        // Backwards compatibility for user-edited Field.js files that predate declarative `roles`.
+        if (baseType ?? type) == "Field" && (role == "address" || role == "find" || role == "input") {
+            return resolved["content"]?.string == role
+        }
+        return false
+    }
+
+    /// Preview rules matching a placement's `props` (with legacy fallback for older `Field.js`/`Text.js`).
+    func matchingPreviews(props: [String: JSONValue]) -> [ComponentPreviewRule] {
+        let resolved = resolved(props)
+        if !previews.isEmpty {
+            return previews.filter { $0.matches(props: resolved) }
+        }
+        let base = baseType ?? type
+        if base == "Text", resolved["content"]?.string == "zoom" {
+            return [ComponentPreviewRule(prop: "content", equals: "zoom", kind: "zoom", state: nil)]
+        }
+        if base == "Field", resolved["content"]?.string == "find" {
+            return [ComponentPreviewRule(prop: "content", equals: "find", kind: "find",
+                                         state: ["page": ["find": ["query": "", "matched": nil, "focus": 0]]])]
+        }
+        return []
+    }
 
     /// Drawn by Aria rather than a component file, so it never waits for a render.
     var isBuiltIn: Bool { source == nil }
@@ -462,7 +607,7 @@ enum ComponentCatalog {
         let size: CGSize = switch source {
         case .notices: CGSize(width: 320, height: 360)
         case .downloads: CGSize(width: 280, height: 300)
-        case .suggestions: CGSize(width: 500, height: 320)
+        case .component: CGSize(width: 500, height: 320)
         case .tabs: CGSize(width: 216, height: 400)
         case .bookmarks: CGSize(width: 216, height: 200)
         case .history: CGSize(width: 280, height: 240)
@@ -473,7 +618,7 @@ enum ComponentCatalog {
         let group = switch source {
         case .notices: "Notifications"
         case .downloads: "Downloads"
-        case .suggestions: "Navigation"
+        case .component: "Other"
         case .tabs: "Tabs"
         case .bookmarks: "Bookmarks"
         case .history: "History"
@@ -486,8 +631,31 @@ enum ComponentCatalog {
         return definition
     }
 
-    /// What the editor places for each kind of list.
-    static let listPresets: [ComponentPreset] = ListSource.allCases.map { source in
+    /// A placed list a component provides, named "list:<Provider>".
+    static func list(provider definition: ComponentDefinition) -> ComponentDefinition {
+        var list = list(.component)
+        list.type = LayoutDocument.listPrefix + definition.type
+        list.title = definition.provider?.title ?? "\(definition.title) list"
+        list.icon = definition.icon
+        list.summary = definition.provider?.summary ?? definition.summary
+        list.group = definition.group ?? "Other"
+        return list
+    }
+
+    /// What the editor places for each list a component provides.
+    static func providerPresets(_ components: [ComponentDefinition]) -> [ComponentPreset] {
+        components.compactMap { definition in
+            guard definition.provider != nil else { return nil }
+            let list = list(provider: definition)
+            return ComponentPreset(type: LayoutDocument.listType, title: list.title, icon: list.icon, summary: list.summary,
+                                   group: list.group ?? "Other",
+                                   props: ["source": .string(ListSource.component.rawValue), "provider": .string(definition.type)],
+                                   width: list.width, height: list.height)
+        }
+    }
+
+    /// What the editor places for each kind of list Aria fills itself.
+    static let listPresets: [ComponentPreset] = ListSource.allCases.filter { $0 != .component }.map { source in
         let definition = list(source)
         return ComponentPreset(type: LayoutDocument.listType, title: source.title, icon: source.icon, summary: source.summary,
                                group: definition.group ?? "Other", props: ["source": .string(source.rawValue)],
@@ -617,6 +785,38 @@ enum ComponentCatalog {
         var clickThrough: Bool?
         var instanced: Bool?
         var presets: [Preset]?
+        var provides: Provides?
+        var roles: [RoleSpec]?
+        var preview: [PreviewSpec]?
+        var hasItems: Bool?
+        var select: PieceAction?
+        var key: PieceAction?
+
+        struct RoleSpec: Decodable {
+            var role: String
+            var prop: String?
+            var equals: String?
+        }
+
+        struct PreviewSpec: Decodable {
+            var prop: String?
+            var equals: String?
+            var kind: String?
+            var state: [String: AnyJSON]?
+        }
+
+        struct Provides: Decodable {
+            struct Named: Decodable { var name: String; var value: String }
+            var title: String?
+            var summary: String?
+            var style: String?
+            var timeline: Bool?
+            var parts: [String]?
+            var inputs: [Named]?
+            var kinds: [Named]
+            var fields: [Named]
+            var samples: [String: AnyJSON]?
+        }
 
         struct Preset: Decodable {
             var title: String
@@ -642,7 +842,7 @@ enum ComponentCatalog {
         }
         let hasBehaviorOnly = opensAs == .nowhere
             && (!(spec.pageScripts ?? []).isEmpty || !(spec.onPageEvent ?? [:]).isEmpty
-                || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty)
+                || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty || spec.provides != nil)
         guard spec.hasRender || hasBehaviorOnly else {
             throw fail("give render, a function that returns pieces.")
         }
@@ -780,6 +980,49 @@ enum ComponentCatalog {
         definition.overlayAlign = spec.align ?? "center"
         definition.overlayScope = (spec.scope == "webview") ? "webview" : "window"
         definition.clickThrough = spec.clickThrough ?? false
+        definition.roles = (spec.roles ?? []).map { ComponentRoleRule(role: $0.role, prop: $0.prop, equals: $0.equals) }
+        definition.previews = (spec.preview ?? []).map { ComponentPreviewRule(prop: $0.prop, equals: $0.equals, kind: $0.kind, state: $0.state) }
+        if let provides = spec.provides {
+            guard spec.hasItems == true else { throw fail("provides needs items, a function that returns the rows.") }
+            guard opensAs == .nowhere else { throw fail("a provider draws nothing itself, so it needs opensAs: \"none\".") }
+            guard spec.instanced != true else { throw fail("a provider runs once per list, so it can't be instanced too.") }
+            guard !provides.kinds.isEmpty else { throw fail("provides.kinds needs at least one kind of row.") }
+            let named = "^[A-Za-z][A-Za-z0-9_-]*$"
+            for (what, list) in [("kinds", provides.kinds), ("fields", provides.fields), ("inputs", provides.inputs ?? [])] {
+                if let bad = list.first(where: { $0.name.range(of: named, options: .regularExpression) == nil }) {
+                    throw fail("provides.\(what) has \"\(bad.name)\"; names use letters, digits, - and _.")
+                }
+                guard Set(list.map(\.name)).count == list.count else { throw fail("provides.\(what) names must be unique.") }
+            }
+            let fields = try provides.fields.map { field in
+                guard let kind = ProviderSpec.FieldKind(rawValue: field.value) else {
+                    throw fail("provides.fields.\(field.name) must be \"text\", \"symbol\" or \"image\".")
+                }
+                return ProviderSpec.Field(name: field.name, kind: kind)
+            }
+            let style = provides.style ?? "plain"
+            guard style == "plain" || style == "card" else { throw fail("provides.style must be \"plain\" or \"card\".") }
+            let extraParts = try (provides.parts ?? []).map { part -> String in
+                guard ProviderSpec.allowedExtraParts.contains(part) else {
+                    throw fail("provides.parts has \"\(part)\"; allowed extra parts are \(ProviderSpec.allowedExtraParts.sorted().joined(separator: ", ")).")
+                }
+                return part
+            }
+            definition.provider = ProviderSpec(
+                title: provides.title ?? "\(spec.title ?? spec.name) list",
+                summary: provides.summary ?? definition.summary,
+                card: style == "card",
+                timeline: provides.timeline ?? false,
+                extraParts: extraParts,
+                inputs: (provides.inputs ?? []).map { ($0.name, $0.value) },
+                kinds: provides.kinds.map { ProviderSpec.Kind(id: $0.name, title: $0.value) },
+                fields: fields,
+                samples: provides.samples ?? [:])
+            definition.onSelect = spec.select
+            definition.onKey = spec.key
+        } else if spec.hasItems == true {
+            throw fail("items needs provides, which says what kinds of row and fields it gives.")
+        }
         definition.instanced = spec.instanced ?? false
         if definition.instanced {
             guard opensAs == .placed else { throw fail("only placed components can be instanced.") }

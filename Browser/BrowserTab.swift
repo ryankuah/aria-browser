@@ -39,9 +39,12 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     private var pendingNavigationURL: URL?
     private var audibleMediaFrameIDs: Set<String> = []
     private var mediaFramesByID: [String: WKFrameInfo] = [:]
+    private var mutedSyncedFrameIDs: Set<String> = []
     private var mainMediaFrameID: String?
     private var mediaPlaybackPollTimer: Timer?
     private var nativeMediaIsPlaying = false
+    private var hasMountedMediaMonitoring = false
+    private var isActiveForMediaPolling = false
 
     static let zoomLevels: [CGFloat] = [0.50, 0.67, 0.75, 0.90, 1.0, 1.10, 1.25, 1.50, 1.75, 2.0]
 
@@ -308,22 +311,39 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
 
     func receiveMediaState(_ body: Any, frameInfo: WKFrameInfo) {
         guard let payload = body as? [String: Any],
-              payload["type"] as? String == "state",
+              let type = payload["type"] as? String,
+              type == "state" || type == "unload",
               let frameID = payload["frameID"] as? String,
-              !frameID.isEmpty,
-              let frameIsPlayingAudio = payload["isPlayingAudio"] as? Bool else {
+              !frameID.isEmpty else {
+            return
+        }
+
+        if type == "unload" {
+            mediaFramesByID.removeValue(forKey: frameID)
+            mutedSyncedFrameIDs.remove(frameID)
+            audibleMediaFrameIDs.remove(frameID)
+            refreshAudioPlayingState()
+            return
+        }
+
+        guard let frameIsPlayingAudio = payload["isPlayingAudio"] as? Bool else {
             return
         }
 
         if frameInfo.isMainFrame, mainMediaFrameID != frameID {
             mainMediaFrameID = frameID
             mediaFramesByID.removeAll()
+            mutedSyncedFrameIDs.removeAll()
             audibleMediaFrameIDs.removeAll()
         }
 
         mediaFramesByID[frameID] = frameInfo
         if isMuted {
-            applyMutedState(to: frameInfo)
+            if mutedSyncedFrameIDs.insert(frameID).inserted {
+                applyMutedState(to: frameInfo)
+            }
+        } else {
+            mutedSyncedFrameIDs.remove(frameID)
         }
 
         if frameIsPlayingAudio, !isMuted {
@@ -340,9 +360,12 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         faviconRequestID = nil
         webView.stopLoading()
         mediaFramesByID.removeAll()
+        mutedSyncedFrameIDs.removeAll()
         mainMediaFrameID = nil
         audibleMediaFrameIDs.removeAll()
         nativeMediaIsPlaying = false
+        hasMountedMediaMonitoring = false
+        isActiveForMediaPolling = false
         refreshAudioPlayingState()
         stopMediaPlaybackMonitoring()
         webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
@@ -375,6 +398,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        (webView as? BrowserWebView)?.resetPointerShieldState()
         pageFailure = nil
         refreshFromWebView()
         pendingNavigationURL = nil
@@ -568,16 +592,28 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             return
         }
 
-        var trustError: CFError?
-        guard SecTrustEvaluateWithError(serverTrust, &trustError) else {
-            originSecurityState = .certificateError
-            pageFailure = .certificateFailure(url: webView.url ?? url)
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
+        let fallbackURL = webView.url ?? url
+        let credential = URLCredential(trust: serverTrust)
+        nonisolated(unsafe) let trust = serverTrust
+        // Off the main thread, since checking a certificate can wait on the network. (The async
+        // SecTrust API must be called from the queue it's given, or it traps.)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let isTrusted = SecTrustEvaluateWithError(trust, nil)
+            Task { @MainActor in
+                guard let self else {
+                    completionHandler(isTrusted ? .useCredential : .cancelAuthenticationChallenge, isTrusted ? credential : nil)
+                    return
+                }
+                guard isTrusted else {
+                    self.originSecurityState = .certificateError
+                    self.pageFailure = .certificateFailure(url: self.webView.url ?? fallbackURL)
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                    return
+                }
+                self.originSecurityState = BrowserNavigation.originSecurityState(for: self.webView.url ?? fallbackURL)
+                completionHandler(.useCredential, credential)
+            }
         }
-
-        originSecurityState = BrowserNavigation.originSecurityState(for: webView.url ?? url)
-        completionHandler(.useCredential, URLCredential(trust: serverTrust))
     }
 
     private func setMuted(_ muted: Bool) {
@@ -586,12 +622,16 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         }
 
         isMuted = muted
+        mutedSyncedFrameIDs.removeAll()
         if muted {
             audibleMediaFrameIDs.removeAll()
             refreshAudioPlayingState()
         }
 
-        for frameInfo in mediaFramesByID.values {
+        for (frameID, frameInfo) in mediaFramesByID {
+            if muted {
+                mutedSyncedFrameIDs.insert(frameID)
+            }
             applyMutedState(to: frameInfo)
         }
     }
@@ -607,19 +647,39 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     private func refreshAudioPlayingState() {
-        isPlayingAudio = nativeMediaIsPlaying || !audibleMediaFrameIDs.isEmpty
+        let next = nativeMediaIsPlaying || !audibleMediaFrameIDs.isEmpty
+        if isPlayingAudio != next {
+            isPlayingAudio = next
+            onStateDidChange?(self)
+        }
+        updateMediaPlaybackPollingSchedule()
     }
 
     func startMediaPlaybackMonitoring() {
-        guard mediaPlaybackPollTimer == nil else {
-            return
-        }
+        hasMountedMediaMonitoring = true
+        updateMediaPlaybackPollingSchedule()
+    }
 
-        pollNativeMediaPlaybackState()
-        mediaPlaybackPollTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollNativeMediaPlaybackState()
+    func setActiveForMediaPolling(_ isActive: Bool) {
+        guard isActiveForMediaPolling != isActive else { return }
+        isActiveForMediaPolling = isActive
+        updateMediaPlaybackPollingSchedule()
+    }
+
+    private func updateMediaPlaybackPollingSchedule() {
+        let shouldPoll = hasMountedMediaMonitoring && (isActiveForMediaPolling || isPlayingAudio || nativeMediaIsPlaying)
+        if shouldPoll {
+            guard mediaPlaybackPollTimer == nil else { return }
+            pollNativeMediaPlaybackState()
+            let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.pollNativeMediaPlaybackState()
+                }
             }
+            timer.tolerance = 0.5
+            mediaPlaybackPollTimer = timer
+        } else {
+            stopMediaPlaybackMonitoring()
         }
     }
 
@@ -634,30 +694,58 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
                 return
             }
 
-            self.nativeMediaIsPlaying = state == .playing
-            self.refreshAudioPlayingState()
+            let nextNativePlaying = state == .playing
+            if self.nativeMediaIsPlaying != nextNativePlaying {
+                self.nativeMediaIsPlaying = nextNativePlaying
+                self.refreshAudioPlayingState()
+            }
         }
     }
 
     private func refreshFromWebView(notify: Bool = true) {
+        var didChange = false
         if pageFailure == nil {
-            url = pendingNavigationURL ?? webView.url ?? url
+            let nextURL = pendingNavigationURL ?? webView.url ?? url
+            if url != nextURL {
+                url = nextURL
+                didChange = true
+            }
         }
 
+        let nextTitle: String
         if let webTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !webTitle.isEmpty {
-            title = webTitle
+            nextTitle = webTitle
         } else if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title == "New Tab" {
-            title = BrowserNavigation.defaultTitle(for: url)
+            nextTitle = BrowserNavigation.defaultTitle(for: url)
+        } else {
+            nextTitle = title
+        }
+        if title != nextTitle {
+            title = nextTitle
+            didChange = true
         }
 
-        isLoading = webView.isLoading
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
+        if isLoading != webView.isLoading {
+            isLoading = webView.isLoading
+            didChange = true
+        }
+        if canGoBack != webView.canGoBack {
+            canGoBack = webView.canGoBack
+            didChange = true
+        }
+        if canGoForward != webView.canGoForward {
+            canGoForward = webView.canGoForward
+            didChange = true
+        }
         if originSecurityState != .certificateError {
-            originSecurityState = BrowserNavigation.originSecurityState(for: webView.url ?? url)
+            let nextSecurity = BrowserNavigation.originSecurityState(for: webView.url ?? url)
+            if originSecurityState != nextSecurity {
+                originSecurityState = nextSecurity
+                didChange = true
+            }
         }
 
-        if notify {
+        if notify && didChange {
             onStateDidChange?(self)
         }
     }

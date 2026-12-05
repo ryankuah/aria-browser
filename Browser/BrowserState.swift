@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
+import ImageIO
 import Security
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 @MainActor
@@ -14,12 +16,21 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var historyVisits: [BrowserHistoryVisit] = []
     @Published private(set) var historyJourneys: [BrowserHistoryJourney] = []
     @Published private(set) var downloads: [BrowserDownload] = []
-    @Published private(set) var consoleMessages: [BrowserConsoleMessage] = []
+    private(set) var consoleMessages: [BrowserConsoleMessage] = []
+    @Published private(set) var consoleRevision: UInt64 = 0
+    var isConsoleVisible = false {
+        didSet {
+            if isConsoleVisible, !oldValue {
+                consoleRevision &+= 1
+            }
+        }
+    }
     @Published private(set) var toasts: [BrowserToast] = []
     @Published private(set) var zoomHUD: BrowserZoomHUD?
     @Published var selectedTabID: BrowserTab.ID? {
         didSet {
             refreshElementFullscreenState()
+            syncTabMediaPolling()
         }
     }
     @Published private(set) var hasLoadedStartupData = false
@@ -37,7 +48,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var databaseLastChanges = 0
     @Published var loginCredentials: [StoredLoginCredential] = []
     @Published private(set) var passwordLastError: String?
-    /// Settings › Page Content: password filling, passkeys and the video control.
+    /// Password filling, passkeys and the video control, set in the layout editor's WebView inspector.
     @Published var pageContentSettings = PageContentSettings()
     @Published var passkeys: [StoredPasskey] = []
     /// Sites where Aria doesn't offer to save passwords.
@@ -47,7 +58,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// under the pointer. Their layout is `LayoutStore.pageContent`.
     @Published var autofillOverlay: AutofillOverlay?
     @Published var videoOverlay: VideoOverlay?
-    @Published private(set) var lastWebSnapshot: NSImage?
     @Published private var mountRequestedTabIDs: Set<BrowserTab.ID> = []
     @Published private var tabStateRevision = 0
     @Published private var mediaPermissionDecisionsByOrigin: [String: [BrowserMediaDeviceKind: Bool]] = [:]
@@ -58,8 +68,12 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     @Published private(set) var findMatched: Bool?
     /// Counts up each time find in page is asked for, so a find field showing it takes the keyboard.
     @Published private(set) var findFocus = 0
-    /// What's being typed into the address fields, which the suggestions list reads.
+    /// What's being typed into the address fields, which list providers like Suggestions read.
     @Published private(set) var address = AddressEditing()
+    /// What's typed into Fields set up as named inputs, by name, for list providers to read.
+    @Published private(set) var inputs: [String: String] = [:]
+    /// The row ID ↑ and ↓ highlighted in each list, keyed by list node ID (or list name).
+    @Published private(set) var listSelection: [String: String] = [:]
 
     let sdk = AriaSDK()
     var hasNoticesAddon = false
@@ -68,6 +82,14 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     private(set) var historyRevision: UInt64 = 0
     private(set) var databaseRevision: UInt64 = 0
     var passwordsRevision: UInt64 = 0
+    var isHistoryVisible = false {
+        didSet {
+            if isHistoryVisible, !oldValue, isHistoryDirty || historyVisits.isEmpty {
+                refreshHistoryEntries()
+            }
+        }
+    }
+    private var isHistoryDirty = true
     private(set) var historyVisitFaviconsByID: [Int64: NSImage] = [:]
     private(set) var historyNodeFaviconsByID: [Int64: NSImage] = [:]
 
@@ -90,6 +112,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     private var activeDownloads: [BrowserDownload.ID: WKDownload] = [:]
     private var activeDownloadProgressObservations: [BrowserDownload.ID: [NSKeyValueObservation]] = [:]
     private var activeDownloadProgressSnapshots: [BrowserDownload.ID: (receivedBytes: Int64, date: Date)] = [:]
+    private var lastDownloadUIPublishByID: [BrowserDownload.ID: Date] = [:]
+    private var cachedAccentAppearance: (hex: String, nsColor: NSColor, prefersDark: Bool)?
     private var downloadIDsByDownload: [ObjectIdentifier: BrowserDownload.ID] = [:]
     private var destinationDirectoriesByDownload: [ObjectIdentifier: URL] = [:]
     private var pendingDownloadRequests: [UUID: DownloadRequestLoader] = [:]
@@ -135,8 +159,19 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         return customAccentColorHex ?? BrowserAppearance.accentColorHex
     }
 
+    private func resolvedAccentAppearance() -> (nsColor: NSColor, prefersDark: Bool) {
+        let hex = accentColorHex
+        if let cached = cachedAccentAppearance, cached.hex == hex {
+            return (cached.nsColor, cached.prefersDark)
+        }
+        let nsColor = NSColor(hexString: hex) ?? NSColor.black
+        let prefersDark = nsColor.prefersDarkForeground
+        cachedAccentAppearance = (hex, nsColor, prefersDark)
+        return (nsColor, prefersDark)
+    }
+
     var accentNSColor: NSColor {
-        NSColor(hexString: accentColorHex) ?? NSColor.black
+        resolvedAccentAppearance().nsColor
     }
 
     var accentColor: Color {
@@ -144,7 +179,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     var accentPrefersDarkForeground: Bool {
-        accentNSColor.prefersDarkForeground
+        resolvedAccentAppearance().prefersDark
     }
 
     var visibleTabs: [BrowserTab] {
@@ -229,11 +264,35 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
+    /// Stops loading the session, history, database and passwords, and the toast and zoom timers.
+    private func cancelLoadsAndTimers() {
+        for task in [startupLoadTask, historyRefreshTask, databaseRefreshTask, passwordRefreshTask, zoomHUDDismissalTask] {
+            task?.cancel()
+        }
+        (startupLoadTask, historyRefreshTask, databaseRefreshTask, passwordRefreshTask, zoomHUDDismissalTask) = (nil, nil, nil, nil, nil)
+        toastDismissalTasks.values.forEach { $0.cancel() }
+        toastDismissalTasks.removeAll()
+    }
+
     private func windowWillClose() {
         if let windowCloseObserver {
             NotificationCenter.default.removeObserver(windowCloseObserver)
             self.windowCloseObserver = nil
         }
+
+        // Break view-layer callback cycles and release all WKWebViews/timers owned by this window.
+        onNoticeAction = nil
+        onPageEvent = nil
+        cancelLoadsAndTimers()
+        for task in bookmarkFaviconTasks.values { task.cancel() }
+        bookmarkFaviconTasks.removeAll()
+        for task in historyRecordTasksByTabID.values { task.cancel() }
+        historyRecordTasksByTabID.removeAll()
+        pageContentRuntime.cancelAll()
+        for tab in tabs {
+            tab.prepareForClose()
+        }
+
         guard let registrationID = windowRegistrationID else { return }
         windowRegistrationID = nil
         let closingSessionID = windowSessionID
@@ -315,17 +374,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             }
         } : nil
 
-        startupLoadTask?.cancel()
-        historyRefreshTask?.cancel()
-        historyRefreshTask = nil
-        databaseRefreshTask?.cancel()
-        databaseRefreshTask = nil
-        passwordRefreshTask?.cancel()
-        passwordRefreshTask = nil
-        toastDismissalTasks.values.forEach { $0.cancel() }
-        toastDismissalTasks.removeAll()
-        zoomHUDDismissalTask?.cancel()
-        zoomHUDDismissalTask = nil
+        cancelLoadsAndTimers()
 
         for download in activeDownloads.values {
             download.cancel { _ in }
@@ -359,7 +408,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         consoleMessages = []
         toasts = []
         zoomHUD = nil
-        lastWebSnapshot = nil
         historyVisits = []
         historyJourneys = []
         historyVisitFaviconsByID = [:]
@@ -389,6 +437,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tabAccentColorHexByTabID = [:]
         findQuery = ""
         findMatched = nil
+        address = AddressEditing()
+        inputs = [:]
+        listSelection = [:]
         hasLoadedStartupData = false
 
         activeProfileID = profile.id
@@ -424,7 +475,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func openInternalPage(_ page: BrowserInternalPage) {
         if page.isSettings {
-            captureLastWebSnapshotIfPossible()
             if let existingSettingsTab = tabs.first(where: { BrowserInternalPage.page(for: $0.url)?.isSettings == true }) {
                 if BrowserInternalPage.page(for: existingSettingsTab.url) != page {
                     existingSettingsTab.load(page.url)
@@ -442,25 +492,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             persist: true,
             parentTabID: selectedTabID
         )
-    }
-
-    func captureLastWebSnapshotIfPossible() {
-        guard let tab = activeTab,
-              BrowserInternalPage.page(for: tab.url) == nil,
-              tab.webView.superview != nil,
-              tab.webView.bounds.width > 10,
-              tab.webView.bounds.height > 10 else {
-            return
-        }
-        let generation = profileGeneration
-        let config = WKSnapshotConfiguration()
-        config.afterScreenUpdates = false
-        tab.webView.takeSnapshot(with: config) { [weak self] image, _ in
-            Task { @MainActor in
-                guard let self, self.profileGeneration == generation, let image else { return }
-                self.lastWebSnapshot = image
-            }
-        }
     }
 
     func closeInternalPage(_ page: BrowserInternalPage) {
@@ -797,34 +828,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         copyToPasteboard(bookmark.url.absoluteString)
     }
 
-    func isTabBookmarked(id: BrowserTab.ID) -> Bool {
-        if bookmarkID(owning: id) != nil {
-            return true
-        }
-
-        guard let tab = tabs.first(where: { $0.id == id }) else {
-            return false
-        }
-
-        return isBookmarked(tab.currentURL)
-    }
-
-    func isBookmarked(_ url: URL?) -> Bool {
-        guard let url else {
-            return false
-        }
-
-        return bookmark(for: url) != nil
-    }
-
-    func isBookmarkActive(id: BrowserBookmark.ID) -> Bool {
-        guard let selectedTabID else {
-            return false
-        }
-
-        return bookmarks.first(where: { $0.id == id })?.tabID == selectedTabID
-    }
-
     func shouldMountWebView(for tab: BrowserTab) -> Bool {
         if BrowserNavigation.isInternalPageURL(tab.url) {
             return false
@@ -840,10 +843,17 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return
         }
 
+        tab.setActiveForMediaPolling(tab.id == selectedTabID)
         tab.startMediaPlaybackMonitoring()
 
         if let url = pendingTabLoads.removeValue(forKey: tabID) {
             load(url, in: tab)
+        }
+    }
+
+    private func syncTabMediaPolling() {
+        for tab in tabs {
+            tab.setActiveForMediaPolling(tab.id == selectedTabID)
         }
     }
 
@@ -923,23 +933,48 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     /// Starts typing an address: in `.navigate` mode for the page showing, or `.newTab` mode for a new tab.
     func beginAddress(_ mode: AddressEditing.Mode, text: String) {
-        address = AddressEditing(isEditing: true, mode: mode, text: text, selected: -1, focus: address.focus + 1)
+        address = AddressEditing(isEditing: true, mode: mode, text: text, focus: address.focus + 1)
+        clearListSelection()
     }
 
     func typeAddress(_ text: String) {
         guard address.text != text || !address.isEditing else { return }
         address.isEditing = true
         address.text = text
-        address.selected = -1
-    }
-
-    func selectAddressSuggestion(_ index: Int) {
-        if address.selected != index { address.selected = index }
+        clearListSelection()
     }
 
     func endAddress() {
         guard address.isEditing || !address.text.isEmpty else { return }
         address = AddressEditing(focus: address.focus)
+        clearListSelection()
+    }
+
+    // MARK: Inputs and list selection
+
+    /// What an input holds: "address" while one is typed, "find" for Find in Page, or a named input.
+    func inputValue(_ name: String) -> String {
+        switch name {
+        case "address": address.isEditing ? address.text : ""
+        case "find": findQuery
+        default: inputs[name] ?? ""
+        }
+    }
+
+    func setInput(_ name: String, _ text: String) {
+        guard !name.isEmpty, inputs[name, default: ""] != text else { return }
+        if text.isEmpty { inputs[name] = nil } else { inputs[name] = text }
+        clearListSelection()
+    }
+
+    /// Highlights row `rowID` of the list `list`, or clears highlight when `rowID` is nil.
+    func selectListRow(_ list: String, _ rowID: String?) {
+        if listSelection[list] != rowID { listSelection[list] = rowID }
+    }
+
+    /// What's typed changed, so the rows have too: nothing stays highlighted.
+    func clearListSelection() {
+        if !listSelection.isEmpty { listSelection = [:] }
     }
 
     /// Opens what was typed: a new tab in `.newTab` mode, else in the page showing.
@@ -963,6 +998,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func clearConsoleMessages() {
         consoleMessages = []
+        if isConsoleVisible {
+            consoleRevision &+= 1
+        }
     }
 
     func receiveConsoleMessage(_ body: Any) {
@@ -1195,6 +1233,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         guard historyRefreshTask == nil else {
             return
         }
+        isHistoryDirty = false
         let generation = profileGeneration
         historyRefreshTask = Task { [weak self, persistence] in
             defer {
@@ -1202,13 +1241,12 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                     self?.historyRefreshTask = nil
                 }
             }
-            async let visits = persistence.loadHistoryVisits(limit: limit)
-            async let treeNodes = persistence.loadHistoryTreeNodes(limit: limit)
-            let loadedVisits = await visits
-            let loadedNodes = await treeNodes
+            let snapshot = await persistence.loadHistorySnapshot(limit: limit)
+            let decodedFavicons = await Task.detached(priority: .userInitiated) {
+                Self.decodeFaviconCGImages(snapshot.faviconsByOrigin)
+            }.value
             guard !Task.isCancelled, let self, self.profileGeneration == generation else { return }
-            self.applyHistoryVisits(loadedVisits)
-            self.applyHistoryTreeNodes(loadedNodes)
+            self.applyHistorySnapshot(snapshot, decodedFavicons: decodedFavicons)
         }
     }
 
@@ -1453,14 +1491,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         guard !ns.isEmpty, !k.isEmpty else { return }
         databaseKV[ns, default: [:]][k] = value
         databaseRevision &+= 1
-        let generation = profileGeneration
-        Task { @MainActor [weak self, persistence] in
-            let ok = await persistence.setAddonKV(namespace: ns, key: k, value: value)
-            if ok, let self, self.profileGeneration == generation {
-                let overview = await persistence.loadDatabaseOverview()
-                guard self.profileGeneration == generation else { return }
-                self.applyDatabaseOverview(overview)
-            }
+        Task { [persistence] in
+            _ = await persistence.setAddonKV(namespace: ns, key: k, value: value)
         }
     }
 
@@ -1473,14 +1505,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             databaseKV.removeValue(forKey: ns)
         }
         databaseRevision &+= 1
-        let generation = profileGeneration
-        Task { @MainActor [weak self, persistence] in
-            let ok = await persistence.deleteAddonKV(namespace: ns, key: k)
-            if ok, let self, self.profileGeneration == generation {
-                let overview = await persistence.loadDatabaseOverview()
-                guard self.profileGeneration == generation else { return }
-                self.applyDatabaseOverview(overview)
-            }
+        Task { [persistence] in
+            _ = await persistence.deleteAddonKV(namespace: ns, key: k)
         }
     }
 
@@ -1489,14 +1515,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         guard !ns.isEmpty else { return }
         databaseKV.removeValue(forKey: ns)
         databaseRevision &+= 1
-        let generation = profileGeneration
-        Task { @MainActor [weak self, persistence] in
-            let ok = await persistence.clearAddonKV(namespace: ns)
-            if ok, let self, self.profileGeneration == generation {
-                let overview = await persistence.loadDatabaseOverview()
-                guard self.profileGeneration == generation else { return }
-                self.applyDatabaseOverview(overview)
-            }
+        Task { [persistence] in
+            _ = await persistence.clearAddonKV(namespace: ns)
         }
     }
 
@@ -1506,14 +1526,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         databaseSettings[k] = value
         databaseRevision &+= 1
         applySettings(databaseSettings)
-        let generation = profileGeneration
-        Task { @MainActor [weak self, persistence] in
+        Task { [persistence] in
             await persistence.saveSetting(key: k, value: value)
-            if let self, self.profileGeneration == generation {
-                let overview = await persistence.loadDatabaseOverview()
-                guard self.profileGeneration == generation else { return }
-                self.applyDatabaseOverview(overview)
-            }
         }
     }
 
@@ -2173,16 +2187,85 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         mediaPermissionDecisionsByOrigin = decisionsByOrigin
     }
 
-    private func applyHistoryVisits(_ storedVisits: [StoredHistoryVisit]) {
-        var faviconsByID: [Int64: NSImage] = [:]
-        historyVisits = storedVisits.compactMap { storedVisit in
+    nonisolated private static func decodeFaviconCGImages(_ faviconsByOrigin: [String: Data]) -> [String: CGImage] {
+        var decoded: [String: CGImage] = [:]
+        decoded.reserveCapacity(faviconsByOrigin.count)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 64
+        ]
+        for (origin, data) in faviconsByOrigin {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { continue }
+            if let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                decoded[origin] = image
+            }
+        }
+        return decoded
+    }
+
+    nonisolated private static func encodeCompressedFaviconPNG(_ cgImage: CGImage) -> Data? {
+        let maxDimension = 64
+        let width = cgImage.width
+        let height = cgImage.height
+        let targetImage: CGImage
+        if width > maxDimension || height > maxDimension {
+            let scale = min(Double(maxDimension) / Double(width), Double(maxDimension) / Double(height))
+            let newW = max(1, Int((Double(width) * scale).rounded()))
+            let newH = max(1, Int((Double(height) * scale).rounded()))
+            if let context = CGContext(
+                data: nil,
+                width: newW,
+                height: newH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                context.interpolationQuality = .high
+                context.draw(cgImage, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+                targetImage = context.makeImage() ?? cgImage
+            } else {
+                targetImage = cgImage
+            }
+        } else {
+            targetImage = cgImage
+        }
+
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, targetImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return data as Data
+    }
+
+    private func applyHistorySnapshot(_ snapshot: StoredHistorySnapshot, decodedFavicons: [String: CGImage]) {
+        var imagesByOrigin: [String: NSImage] = [:]
+        imagesByOrigin.reserveCapacity(decodedFavicons.count)
+        for (origin, cgImage) in decodedFavicons {
+            imagesByOrigin[origin] = NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
+        }
+
+        var visitFaviconsByID: [Int64: NSImage] = [:]
+        visitFaviconsByID.reserveCapacity(snapshot.visits.count)
+        let builtVisits: [BrowserHistoryVisit] = snapshot.visits.compactMap { storedVisit in
             guard BrowserNavigation.isAllowedNavigationURL(storedVisit.url) else {
                 return nil
             }
-
-            let favicon = storedVisit.faviconData.flatMap(NSImage.init(data:))
+            let origin = BrowserNavigation.originKey(for: storedVisit.url)
+            let favicon = origin.flatMap { imagesByOrigin[$0] }
             if let favicon {
-                faviconsByID[storedVisit.id] = favicon
+                visitFaviconsByID[storedVisit.id] = favicon
             }
             return BrowserHistoryVisit(
                 id: storedVisit.id,
@@ -2192,18 +2275,16 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 favicon: favicon
             )
         }
-        historyVisitFaviconsByID = faviconsByID
-        historyRevision &+= 1
-    }
 
-    private func applyHistoryTreeNodes(_ storedNodes: [StoredHistoryTreeNode]) {
-        let validNodes = storedNodes.filter { BrowserNavigation.isAllowedNavigationURL($0.url) }
+        let validNodes = snapshot.treeNodes.filter { BrowserNavigation.isAllowedNavigationURL($0.url) }
         let storedNodeByID = Dictionary(uniqueKeysWithValues: validNodes.map { ($0.id, $0) })
-        var faviconsByID: [Int64: NSImage] = [:]
+        var nodeFaviconsByID: [Int64: NSImage] = [:]
+        nodeFaviconsByID.reserveCapacity(validNodes.count)
         let nodeByID = Dictionary(uniqueKeysWithValues: validNodes.map { storedNode in
-            let favicon = storedNode.faviconData.flatMap(NSImage.init(data:))
+            let origin = BrowserNavigation.originKey(for: storedNode.url)
+            let favicon = origin.flatMap { imagesByOrigin[$0] }
             if let favicon {
-                faviconsByID[storedNode.id] = favicon
+                nodeFaviconsByID[storedNode.id] = favicon
             }
             return (
                 storedNode.id,
@@ -2244,7 +2325,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return node
         }
 
-        historyJourneys = nodesByJourneyID.compactMap { journeyID, storedJourneyNodes in
+        let builtJourneys = nodesByJourneyID.compactMap { journeyID, storedJourneyNodes -> BrowserHistoryJourney? in
             guard let firstVisitedAt = storedJourneyNodes.map(\.visitedAt).min(),
                   let lastVisitedAt = storedJourneyNodes.map(\.visitedAt).max() else {
                 return nil
@@ -2265,7 +2346,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             )
         }
         .sorted { $0.lastVisitedAt > $1.lastVisitedAt }
-        historyNodeFaviconsByID = faviconsByID
+
+        historyVisitFaviconsByID = visitFaviconsByID
+        historyNodeFaviconsByID = nodeFaviconsByID
+        historyVisits = builtVisits
+        historyJourneys = builtJourneys
         historyRevision &+= 1
     }
 
@@ -2280,14 +2365,27 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let selectedBookmarkID = session.selectedTabID.flatMap { selectedID in
             bookmarks.contains { $0.id == selectedID } ? selectedID : nil
         }
+        var decodedFaviconsByOrigin: [String: NSImage] = [:]
         let restoredTabs = session.tabs
             .sorted { $0.position < $1.position }
-            .map { storedTab in
+            .map { storedTab -> BrowserTab in
+                let favicon: NSImage?
+                if let origin = storedTab.url.flatMap(BrowserNavigation.originKey(for:)),
+                   let cached = decodedFaviconsByOrigin[origin] {
+                    favicon = cached
+                } else if let data = storedTab.faviconData, let image = NSImage(data: data) {
+                    if let origin = storedTab.url.flatMap(BrowserNavigation.originKey(for:)) {
+                        decodedFaviconsByOrigin[origin] = image
+                    }
+                    favicon = image
+                } else {
+                    favicon = nil
+                }
                 let tab = makeTab(
                     id: storedTab.id,
                     title: storedTab.title,
                     url: storedTab.url,
-                    favicon: storedTab.faviconData.flatMap(NSImage.init(data:))
+                    favicon: favicon
                 )
                 historyCursorByTabID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
                 if let url = storedTab.url {
@@ -2429,6 +2527,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         if consoleMessages.count > Self.consoleMessageLimit {
             consoleMessages.removeFirst(consoleMessages.count - Self.consoleMessageLimit)
+        }
+        if isConsoleVisible {
+            consoleRevision &+= 1
         }
     }
 
@@ -2649,6 +2750,16 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let receivedBytes = max(progress.completedUnitCount, 0)
         let expectedBytes = progress.totalUnitCount > 0 ? progress.totalUnitCount : nil
         let now = Date()
+        let isFinishedChunk = expectedBytes.map { receivedBytes >= $0 } ?? false
+        let expectedJustKnown = downloads[index].expectedBytes == nil && expectedBytes != nil
+        if let lastPublish = lastDownloadUIPublishByID[id],
+           !isFinishedChunk,
+           !expectedJustKnown,
+           now.timeIntervalSince(lastPublish) < 0.25 {
+            return
+        }
+        lastDownloadUIPublishByID[id] = now
+
         let previousSnapshot = activeDownloadProgressSnapshots[id]
 
         var speedBytesPerSecond = downloads[index].speedBytesPerSecond
@@ -2663,10 +2774,17 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             activeDownloadProgressSnapshots[id] = (receivedBytes: receivedBytes, date: now)
         }
 
-        downloads[index].receivedBytes = receivedBytes
-        downloads[index].expectedBytes = expectedBytes
-        downloads[index].speedBytesPerSecond = speedBytesPerSecond
-        showDownloadToast(for: downloads[index])
+        var updated = downloads[index]
+        guard updated.receivedBytes != receivedBytes
+                || updated.expectedBytes != expectedBytes
+                || updated.speedBytesPerSecond != speedBytesPerSecond else {
+            return
+        }
+        updated.receivedBytes = receivedBytes
+        updated.expectedBytes = expectedBytes
+        updated.speedBytesPerSecond = speedBytesPerSecond
+        downloads[index] = updated
+        showDownloadToast(for: updated)
     }
 
     private func removeActiveDownload(_ download: WKDownload) {
@@ -2678,14 +2796,21 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         activeDownloads.removeValue(forKey: id)
         activeDownloadProgressObservations.removeValue(forKey: id)
         activeDownloadProgressSnapshots.removeValue(forKey: id)
+        lastDownloadUIPublishByID.removeValue(forKey: id)
         destinationDirectoriesByDownload.removeValue(forKey: downloadObjectID)
         reservedDownloadURLs.removeValue(forKey: downloadObjectID)
     }
 
     private func showToast(_ toast: BrowserToast) {
         cancelToastDismissal(id: toast.id)
-        toasts.removeAll { $0.id == toast.id }
-        toasts.insert(toast, at: 0)
+        if let first = toasts.first, first.id == toast.id {
+            toasts[0] = toast
+            return
+        }
+        var next = toasts
+        next.removeAll { $0.id == toast.id }
+        next.insert(toast, at: 0)
+        toasts = next
     }
 
     private func removeToast(id: BrowserToast.ID) {
@@ -2941,7 +3066,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     private func refreshHistoryMetadataIfNeeded() {
-        if historyVisits.isEmpty == false || historyJourneys.isEmpty == false {
+        isHistoryDirty = true
+        if isHistoryVisible || address.isEditing {
             refreshHistoryEntries()
         }
     }
@@ -3080,8 +3206,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     private func sessionSnapshot() -> (tabs: [BrowserTabSnapshot], selectedTabID: UUID?) {
+        let bookmarkedTabIDs = Set(bookmarks.compactMap(\.tabID))
         let selectedBookmarkID = selectedTabID.flatMap(bookmarkID(owning:))
-        let sessionTabs = tabs.filter { bookmarkID(owning: $0.id) == nil }
+        let sessionTabs = tabs.filter { !bookmarkedTabIDs.contains($0.id) }
         let persistedSelectedTabID = selectedBookmarkID
             ?? (sessionTabs.contains { $0.id == selectedTabID } ? selectedTabID : sessionTabs.first?.id)
         let snapshots = sessionTabs.enumerated().map { index, tab in
@@ -3101,12 +3228,15 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         guard let pageURL = tab.url,
               let origin = BrowserNavigation.originKey(for: pageURL),
-              let imageData = favicon.tiffRepresentation else {
+              let cgImage = favicon.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return
         }
 
         let generation = profileGeneration
-        Task { [weak self, persistence] in
+        Task.detached(priority: .utility) { [weak self, persistence] in
+            guard let imageData = Self.encodeCompressedFaviconPNG(cgImage) else {
+                return
+            }
             await persistence.saveFavicon(
                 origin: origin,
                 pageURL: pageURL,
@@ -3114,7 +3244,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             )
             await MainActor.run {
                 guard let self, self.profileGeneration == generation else { return }
-                if self.historyVisits.isEmpty == false || self.historyJourneys.isEmpty == false {
+                self.isHistoryDirty = true
+                if self.isHistoryVisible || self.address.isEditing {
                     self.refreshHistoryEntries()
                 }
             }
@@ -3347,12 +3478,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tabs.insert(tab, at: tabs.index(after: sourceIndex))
     }
 
+    /// The tab above the one closed at `closedIndex`, or the new first tab when the first was closed.
     private func replacementSelectedTabID(closedIndex: Int) -> BrowserTab.ID? {
         guard !tabs.isEmpty else {
             return nil
         }
 
-        return tabs[min(closedIndex, tabs.count - 1)].id
+        return tabs[min(max(closedIndex - 1, 0), tabs.count - 1)].id
     }
 
     private func rememberClosedTab(_ tab: BrowserTab, position: Int) {
@@ -3681,8 +3813,8 @@ private final class DownloadRequestLoader: NSObject, WKNavigationDelegate {
     }
 }
 
-/// The address being typed into an address field. Every field shows it, and a suggestions list
-/// ranks what matches it.
+/// The address being typed into an address field. Every field shows it, and list providers like
+/// Suggestions rank what matches it.
 struct AddressEditing: Equatable, Sendable {
     enum Mode: String, Sendable {
         /// Changes the address of the page showing.
@@ -3694,8 +3826,6 @@ struct AddressEditing: Equatable, Sendable {
     var isEditing = false
     var mode: Mode = .navigate
     var text = ""
-    /// The suggestion ↑ and ↓ picked, or -1.
-    var selected = -1
     /// Counts up each time editing starts, so the field showing it takes the keyboard.
     var focus = 0
 }
