@@ -16,11 +16,13 @@ enum PageContentScripts {
 
     static func userScripts(for settings: PageContentSettings) -> [WKUserScript] {
         let json = settings.scriptJSON
+        let autofillSource = AddonRuntime.shared.detectorScripts["autofillDetector"] ?? autofill
+        let videoSource = AddonRuntime.shared.detectorScripts["videoDetector"] ?? video
         var scripts = [
             WKUserScript(source: frame, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world),
-            WKUserScript(source: autofill.replacingOccurrences(of: "__ARIA_SETTINGS__", with: json),
+            WKUserScript(source: autofillSource.replacingOccurrences(of: "__ARIA_SETTINGS__", with: json),
                          injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world),
-            WKUserScript(source: video.replacingOccurrences(of: "__ARIA_SETTINGS__", with: json),
+            WKUserScript(source: videoSource.replacingOccurrences(of: "__ARIA_SETTINGS__", with: json),
                          injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world),
         ]
         if settings.passkeysEnabled {

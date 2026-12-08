@@ -61,7 +61,6 @@ private final class PanelTimerStorage: ObservableObject {
 
 private struct WindowAppearanceTrigger: Hashable {
     let bezelStyle: BrowserBezelStyle
-    let accentColorHex: String
     let hidesStandardWindowButtons: Bool
 }
 
@@ -169,8 +168,7 @@ private struct BrowserInternalPageView: View {
                     effect: .liquidGlass(
                         style: .regular,
                         tintColor: NSColor.black.withAlphaComponent(0.16)
-                    ),
-                    accentColor: browser.accentNSColor
+                    )
                 )
                 .ignoresSafeArea()
 
@@ -211,6 +209,9 @@ struct BrowserWindowView: View {
     @ObservedObject var externalURLRouter: BrowserExternalURLRouter
 
     @ObservedObject private var layoutStore = LayoutStore.shared
+    @ObservedObject private var addonCatalog = AddonCatalogStore.shared
+    /// The system's light or dark mode, which the window and pages follow.
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var keybindStore = KeybindStore.shared
     @ObservedObject private var profileStore = ProfileStore.shared
     @ObservedObject private var defaultBrowser = DefaultBrowserController.shared
@@ -233,11 +234,9 @@ struct BrowserWindowView: View {
         max(shellCornerRadius - contentInset, 0)
     }
 
+    /// A new profile shows setup until features are chosen there or it's skipped.
     private var isOnboardingPresented: Bool {
-        layoutStore.hasLoadedComponents
-            && layoutStore.userComponents.isEmpty
-            && layoutStore.componentErrors.isEmpty
-            && !profileStore.activeProfile.skipEmptyOnboarding
+        layoutStore.hasLoadedComponents && layoutStore.needsFeatureSetup
     }
 
     private var isLayoutEditorActive: Bool {
@@ -260,10 +259,6 @@ struct BrowserWindowView: View {
         showsNativeWindowControls ? nativeTitlebarChromeHeight : topChromeHeight
     }
 
-    private var preferredColorScheme: ColorScheme? {
-        browser.accentPrefersDarkForeground ? .light : .dark
-    }
-
     private var runtimeState: RuntimeState {
         let uses = Set(layoutStore.userComponents.flatMap(\.uses))
         let includeHistoryData = isLayoutEditorActive || browser.address.isEditing
@@ -275,6 +270,7 @@ struct BrowserWindowView: View {
             }
         return browser.addonState(
             isDefaultBrowser: defaultBrowser.isDefaultBrowser,
+            isDark: colorScheme == .dark,
             uses: uses,
             includeHistoryData: includeHistoryData
         )
@@ -370,19 +366,16 @@ struct BrowserWindowView: View {
             windowCanvas(size: proxy.size, state: state, rows: rows, provided: provided, input: input)
         }
         .ignoresSafeArea()
-        .preferredColorScheme(preferredColorScheme)
         .background(
             WindowAccessor(
                 trigger: WindowAppearanceTrigger(
                     bezelStyle: browser.bezelStyle,
-                    accentColorHex: browser.accentColorHex,
                     hidesStandardWindowButtons: !showsNativeWindowControls
                 )
             ) { window in
                 WindowAccessor.configureBrowserWindow(
                     window,
                     bezelStyle: browser.bezelStyle,
-                    accentColor: browser.accentNSColor,
                     hidesStandardWindowButtons: !showsNativeWindowControls
                 )
                 windowReference.update(window)
@@ -431,6 +424,15 @@ struct BrowserWindowView: View {
         }
         .onChange(of: layoutStore.activePageScripts) { _, scripts in
             browser.updateComponentPageScripts(scripts)
+        }
+        .onChange(of: browser.selectedTabID) { _, id in
+            dispatchEvent(ComponentEvent.tabChanged, ["tabId": AnyJSON(id?.uuidString)])
+        }
+        .onChange(of: browser.activePageCommits) { _, _ in
+            dispatchEvent(ComponentEvent.pageChanged, [
+                "tabId": AnyJSON(browser.activeTab?.id.uuidString),
+                "url": AnyJSON(browser.activeTab?.url?.absoluteString),
+            ])
         }
         .onAppear {
             defaultBrowser.refresh()
@@ -506,8 +508,7 @@ struct BrowserWindowView: View {
                     BrowserChromeBackground(
                         bezelStyle: browser.bezelStyle,
                         cornerRadius: shellCornerRadius,
-                        effect: .material,
-                        accentColor: browser.accentNSColor
+                        effect: .material
                     )
                 )
             )
@@ -516,8 +517,7 @@ struct BrowserWindowView: View {
             BrowserChromeBackground(
                 bezelStyle: browser.bezelStyle,
                 cornerRadius: shellCornerRadius,
-                effect: .liquidGlass(style: .clear),
-                accentColor: browser.accentNSColor
+                effect: .liquidGlass(style: .clear)
             )
             .frame(width: size.width, height: size.height, alignment: .top)
             .allowsHitTesting(false)
@@ -619,12 +619,16 @@ struct BrowserWindowView: View {
                     BrowserOnboardingView(
                         profile: profileStore.activeProfile,
                         isSwitchingExisting: false,
-                        onApply: { style in
-                            try layoutStore.applyStylePreset(style, allowOverwriteAfterBackup: true)
-                            profileStore.setSkipEmptyOnboarding(false, for: profileStore.activeProfileID)
-                            layoutHistory.clear(for: profileStore.activeProfileID)
+                        features: addonCatalog.catalog?.features ?? [],
+                        styles: layoutStore.styles,
+                        onApply: { choice in
+                            let profileID = profileStore.activeProfileID
+                            try await layoutStore.applyFeatureSetup(features: choice.features, styleID: choice.styleID)
+                            profileStore.setSkipEmptyOnboarding(false, for: profileID)
+                            layoutHistory.clear(for: profileID)
                         },
                         onStartBlank: {
+                            layoutStore.skipFeatureSetup()
                             profileStore.setSkipEmptyOnboarding(true, for: profileStore.activeProfileID)
                         },
                         onDismiss: nil
@@ -651,7 +655,6 @@ struct BrowserWindowView: View {
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.16), value: runtime.toggled)
         .animation(.easeInOut(duration: 0.16), value: browser.bezelStyle)
-        .animation(.easeInOut(duration: 0.16), value: browser.accentColorHex)
         .animation(.easeInOut(duration: 0.18), value: isOnboardingPresented)
         .onChange(of: openComponents) { before, after in componentsChanged(from: before, to: after) }
     }
@@ -695,7 +698,7 @@ struct BrowserWindowView: View {
         ]
         return ZStack {
             if scrim != "none" {
-                (scrim == "accent" ? Color(nsColor: browser.accentNSColor).opacity(0.24) : Color.black.opacity(0.18))
+                (scrim == "accent" ? Color.accentColor.opacity(0.24) : Color.black.opacity(0.18))
                     .contentShape(Rectangle())
                     .webViewOcclusionRegion()
                     .onTapGesture { scrimOverlays.forEach { runtime.close($0.type) } }
@@ -1163,6 +1166,11 @@ struct BrowserWindowView: View {
             } else {
                 beginAddress(.newTab, text: "")
             }
+        case "focusAddress":
+            // The address field took the keyboard: start editing, unless that's already under way.
+            if !browser.address.isEditing {
+                runCommand("editAddress", nil, from: component, host: host, origin: origin, handled: handled)
+            }
         case "typeAddress":
             browser.typeAddress(arg?.string ?? "")
             openLinked(by: layoutStore.nodes(withRole: "address"), typed: browser.address.text)
@@ -1270,6 +1278,33 @@ struct BrowserWindowView: View {
         }
         let targetID = next >= 0 && next < count ? shown.rows[next]["id"]?.string : nil
         browser.selectListRow(shown.list.id, targetID)
+        // Tell the provider which row the arrow keys are on now, or that they're on none.
+        if let action = shown.provider.onHighlight {
+            var row: AnyJSON = .null
+            if case .object(var object)? = targetID.flatMap({ id in shown.rows.first { $0["id"]?.string == id } }) {
+                object["selected"] = nil
+                row = .object(object)
+            }
+            let name = LayoutStore.providerName(of: shown.list)
+            perform(action, in: name, host: name, origin: .userKey, event: row)
+        }
+    }
+
+    /// Runs each active component's handler for a browser event (see `ComponentEvent`). A provider runs it
+    /// once, as its first list.
+    private func dispatchEvent(_ event: String, _ payload: AnyJSON) {
+        let lists = LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents)
+        for definition in layoutStore.activeComponents {
+            guard let action = definition.on[event] else { continue }
+            let name: String
+            if definition.provider != nil {
+                guard let list = lists.first(where: { $0.provider.type == definition.type })?.list else { continue }
+                name = LayoutStore.providerName(of: list)
+            } else {
+                name = definition.type
+            }
+            perform(action, in: name, host: name, origin: .lifecycle, event: payload)
+        }
     }
 
     /// Picks the highlighted row of the list `name`. Returns false when no row is currently highlighted.
@@ -1401,7 +1436,10 @@ struct BrowserWindowView: View {
             local: Dictionary(uniqueKeysWithValues: input.sources.keys.map { ($0, runtime.localState($0)) }),
             setLocal: { name, key, value in runtime.setLocal(name, key, value) },
             favicon: { browser.addonFavicon($0) },
-            accent: Color(nsColor: browser.accentNSColor),
+            webView: { tabIDString, radius in
+                AnyView(embeddedWebView(tabIDString: tabIDString, cornerRadius: radius))
+            },
+            accent: .accentColor,
             listItems: rows,
             providedItems: provided
         )
@@ -1415,10 +1453,47 @@ struct BrowserWindowView: View {
         }
     }
 
+    /// Renders a live WebView primitive for `webview({ tab })` inside add-on UI (e.g. split view or peek panels).
+    /// Keyed by stable tab ID so re-renders preserve page state and never reload the WebView.
+    @ViewBuilder
+    private func embeddedWebView(tabIDString: String?, cornerRadius: CGFloat) -> some View {
+        let targetTab: BrowserTab? = {
+            if let tabIDString, let uuid = UUID(uuidString: tabIDString) {
+                return browser.tabs.first { $0.id == uuid }
+            }
+            return browser.activeTab
+        }()
+        if let tab = targetTab {
+            if let page = BrowserInternalPage.page(for: tab.url) {
+                Color(nsColor: .windowBackgroundColor)
+                    .overlay {
+                        VStack(spacing: 6) {
+                            Image(systemName: page.iconSystemName)
+                                .font(.system(size: 18))
+                                .foregroundStyle(.secondary)
+                            Text(page.title)
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                WebView(
+                    webView: tab.webView,
+                    cornerRadius: cornerRadius,
+                    occlusionRects: [],
+                    onMount: { browser.webViewDidMount(for: tab.id) }
+                )
+                .id(tab.id)
+            }
+        } else {
+            Color.clear
+        }
+    }
+
     @ViewBuilder
     private func containerBackground(_ style: String, radius: CGFloat, corners: String, isPreview: Bool) -> some View {
         if style == "solid" {
-            ComponentShape(radius: radius, corners: corners).fill(Color(nsColor: browser.accentNSColor))
+            ComponentShape(radius: radius, corners: corners).fill(Color(nsColor: .windowBackgroundColor))
         } else {
             // The editor's scaled preview avoids AppKit-backed glass.
             BrowserChromeBackground(
@@ -1426,8 +1501,7 @@ struct BrowserWindowView: View {
                 cornerRadius: radius,
                 maskedCorners: Self.cornerMask(corners),
                 effect: isPreview ? .material : .liquidGlass(style: .regular,
-                                                             tintColor: NSColor.black.withAlphaComponent(0.06)),
-                accentColor: browser.accentNSColor
+                                                             tintColor: NSColor.black.withAlphaComponent(0.06))
             )
         }
     }

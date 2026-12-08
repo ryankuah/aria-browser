@@ -3,7 +3,12 @@
 
 // A list provider: ranks open tabs, bookmarks and history against what's typed into the address.
 // It draws nothing itself. Place a "Suggestions list" in the layout editor and design how each kind
-// of row looks there; this file only decides which rows show and what picking one does.
+// of row looks there; this file decides which rows show, what picking one does, and how the address
+// field behaves around them:
+// - ↑ and ↓ put the highlighted row's address in the field, without changing the rows. Keep typing to
+//   carry on from it, press Return to go there (or switch to it if it's an open tab), or arrow back
+//   past the first row to see what you typed.
+// - Going to another page, or switching tabs, while the address is open closes it.
 
 /**
  * @typedef {{
@@ -163,7 +168,7 @@ export default defineComponent({
     style: "card",
     inputs: { query: "address" },
     kinds: { tab: "Open tab", bookmark: "Bookmark", page: "History", search: "Search" },
-    fields: { title: "text", message: "text", badge: "text", address: "text", icon: "symbol", favicon: "image" },
+    fields: { title: "text", message: "text", badge: "text", address: "text", fill: "text", icon: "symbol", favicon: "image" },
     samples: {
       tab: { title: "Aria — a browser you arrange", message: "github.com/ryankuah/aria", badge: "Switch to Tab", icon: "arrow.right", favicon: "" },
       bookmark: { title: "Reading list", message: "example.com/reading", badge: "Bookmark", icon: "bookmark.fill", favicon: "" },
@@ -177,7 +182,9 @@ export default defineComponent({
     const { items } = rank(state, query, props);
     if (items.length === 0) {
       const trimmed = query.trim();
-      return trimmed ? [{ id: "search", kind: "search", title: `Search for “${trimmed}”`, icon: "magnifyingglass" }] : [];
+      return trimmed
+        ? [{ id: "search", kind: "search", title: `Search for “${trimmed}”`, icon: "magnifyingglass", fill: trimmed }]
+        : [];
     }
     return items.map((item) => ({
       id: item.id,
@@ -186,12 +193,30 @@ export default defineComponent({
       message: item.message,
       favicon: item.favicon,
       address: item.address,
+      // What the address field shows while the arrow keys are on this row.
+      fill: stripScheme(item.address),
       tabId: item.tabId ?? null,
       badge: navigating ? "Navigate" : item.kind === "tab" ? "Switch to Tab" : item.kind === "bookmark" ? "Bookmark" : null,
       icon: navigating
         ? "arrow.forward"
         : item.kind === "tab" ? "arrow.right" : item.kind === "bookmark" ? "bookmark.fill" : "clock.arrow.circlepath",
     }));
+  },
+  // The arrow keys moved onto a row, or off every row: show that row's address in the field.
+  highlight: (aria, state, _local, item) => {
+    if (!state.address.editing) return;
+    aria.address.preview(item && item.fill ? String(item.fill) : undefined);
+  },
+  on: {
+    // Another page loaded in the tab being edited. A prompt for a new tab isn't about that page.
+    pageChanged: (aria, state) => {
+      if (state.address.editing && state.address.mode === "navigate") aria.address.end();
+    },
+    // Another tab became active. A new tab that opened to be typed into keeps its address open.
+    tabChanged: (aria, state, _local, event) => {
+      const tabId = event && typeof event === "object" && !Array.isArray(event) ? event.tabId : null;
+      if (state.address.editing && state.address.tabId !== tabId) aria.address.end();
+    },
   },
   // A row was clicked, or Return pressed while the arrow keys were on it.
   select: (aria, state, _local, item, _props, input) => {

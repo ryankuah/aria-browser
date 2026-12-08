@@ -49,6 +49,14 @@
 		F1EB00000000000000000011 /* PasswordsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000011 /* PasswordsPage.swift */; };
 		F1EB00000000000000000012 /* PageContentLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000012 /* PageContentLayout.swift */; };
 		F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000013 /* PageContentOverlay.swift */; };
+		F1EB00000000000000000014 /* AddonModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000014 /* AddonModels.swift */; };
+		F1EB00000000000000000015 /* AddonKernelBindings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000015 /* AddonKernelBindings.swift */; };
+		F1EB00000000000000000016 /* AddonRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000016 /* AddonRuntime.swift */; };
+		F1EB00000000000000000019 /* AddonCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000019 /* AddonCatalog.swift */; };
+		F1EB0000000000000000001A /* LayoutStyles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001A /* LayoutStyles.swift */; };
+		F1EB0000000000000000001B /* NativeControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001B /* NativeControls.swift */; };
+		F1EB00000000000000000017 /* AddonServiceBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000017 /* AddonServiceBridge.swift */; };
+		F1EB00000000000000000018 /* BrowserAddonsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000018 /* BrowserAddonsSettingsSection.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -96,6 +104,14 @@
 		F1EA00000000000000000011 /* PasswordsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PasswordsPage.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000012 /* PageContentLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentLayout.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000013 /* PageContentOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageContentOverlay.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000014 /* AddonModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonModels.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000015 /* AddonKernelBindings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonKernelBindings.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000016 /* AddonRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonRuntime.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000019 /* AddonCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonCatalog.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000001A /* LayoutStyles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutStyles.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000001B /* NativeControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeControls.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000017 /* AddonServiceBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonServiceBridge.swift; sourceTree = "<group>"; };
+		F1EA00000000000000000018 /* BrowserAddonsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserAddonsSettingsSection.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -133,6 +149,8 @@
 					2B336D712C3D4C8300B63C2B /* BrowserWindowView.swift */,
 					F1EA00000000000000000002 /* LayoutEditor.swift */,
 					F1EA00000000000000000001 /* LayoutStore.swift */,
+					F1EA0000000000000000001A /* LayoutStyles.swift */,
+					F1EA0000000000000000001B /* NativeControls.swift */,
 					F1EA00000000000000000000 /* LayoutModel.swift */,
 					F1EA00000000000000000006 /* AddonBridge.swift */,
 					F1EA00000000000000000005 /* ComponentCatalog.swift */,
@@ -149,6 +167,7 @@
 					2B336D662C3D4C8000B63C2B /* WebView.swift */,
 					2B336D822C3D4C8600B63C2B /* CursorModifier.swift */,
 				2B336D812C3D4C8500B63C2B /* Persistence */,
+				F1ED00000000000000000002 /* Addons */,
 				F1ED00000000000000000001 /* PageContent */,
 				2B336D7B2C3D4C8300B63C2B /* Sidebar */,
 				2B336D7C2C3D4C8300B63C2B /* Window */,
@@ -176,6 +195,7 @@
 				2B336D772C3D4C8300B63C2B /* LiquidGlassView.swift */,
 				2B80BA7A6CEBF38327BFC67D /* BrowserWindowOcclusion.swift */,
 				F1EA0000000000000000000A /* BrowserSettingsPage.swift */,
+				F1EA00000000000000000018 /* BrowserAddonsSettingsSection.swift */,
 				F1EA0000000000000000000B /* BrowserOnboardingView.swift */,
 				F1EA00000000000000000011 /* PasswordsPage.swift */,
 				F1EA00000000000000000013 /* PageContentOverlay.swift */,
@@ -206,6 +226,18 @@
 				F1EA00000000000000000010 /* PageContentController.swift */,
 			);
 			path = PageContent;
+			sourceTree = "<group>";
+		};
+		F1ED00000000000000000002 /* Addons */ = {
+			isa = PBXGroup;
+			children = (
+				F1EA00000000000000000014 /* AddonModels.swift */,
+				F1EA00000000000000000015 /* AddonKernelBindings.swift */,
+				F1EA00000000000000000016 /* AddonRuntime.swift */,
+				F1EA00000000000000000019 /* AddonCatalog.swift */,
+				F1EA00000000000000000017 /* AddonServiceBridge.swift */,
+			);
+			path = Addons;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -306,6 +338,14 @@
 				F1EB00000000000000000011 /* PasswordsPage.swift in Sources */,
 				F1EB00000000000000000012 /* PageContentLayout.swift in Sources */,
 				F1EB00000000000000000013 /* PageContentOverlay.swift in Sources */,
+				F1EB00000000000000000014 /* AddonModels.swift in Sources */,
+				F1EB00000000000000000015 /* AddonKernelBindings.swift in Sources */,
+				F1EB00000000000000000016 /* AddonRuntime.swift in Sources */,
+				F1EB00000000000000000019 /* AddonCatalog.swift in Sources */,
+				F1EB0000000000000000001A /* LayoutStyles.swift in Sources */,
+				F1EB0000000000000000001B /* NativeControls.swift in Sources */,
+				F1EB00000000000000000017 /* AddonServiceBridge.swift in Sources */,
+				F1EB00000000000000000018 /* BrowserAddonsSettingsSection.swift in Sources */,
 					2B336D852C3D4C8700B63C2B /* BrowserModels.swift in Sources */,
 					2B336D892C3D4C8700B63C2B /* BrowserNavigation.swift in Sources */,
 					2BC100112D1D000100000001 /* BrowserInternalPage.swift in Sources */,
@@ -469,7 +509,7 @@
 				CODE_SIGN_ENTITLEMENTS = Browser/Browser.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 46;
+				CURRENT_PROJECT_VERSION = 47;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -479,7 +519,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.8.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",
@@ -499,7 +539,7 @@
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 46;
+				CURRENT_PROJECT_VERSION = 47;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -510,7 +550,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.8.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",

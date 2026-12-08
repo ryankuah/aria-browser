@@ -1,15 +1,15 @@
-// Types for Aria's component files.
+// Types for Aria's add-on files (UI components and service add-ons).
 // Aria rewrites this file on launch so it always matches the app.
 //
-// Aria draws the web page, the window's traffic lights, panels — boxes you place in the
-// layout editor to hold things, opened by hover, a button or keybinds — and lists: tabs,
-// bookmarks, history, downloads, notifications, suggestions and profiles, each row drawn
-// as an item you design in the editor. Everything else — buttons, the address field,
-// error pages, the password manager, page accents — is a component file in Components/.
-// Each draws one thing; the editor places it freely in the window, in a panel, or inside
-// a list's items and sections. Edit them, delete them, or add your own.
+// Both UI components (`defineComponent`) and service add-ons (`defineAddon`) live in Addons/.
+// Aria installs them from its add-on catalog when you choose features, and never updates or
+// overwrites your add-on files on its own.
 //
-// Start each file in Components/ with:
+// The basic controls (Button, Text, Field, Picker and Divider) are drawn by Aria itself. A component
+// file with one of those names replaces it everywhere it's placed, using the same props; remove the
+// file to get the native control back.
+//
+// Start each file in Addons/ with:
 //   // @ts-check
 //   /// <reference path="../aria.d.ts" />
 //
@@ -126,8 +126,13 @@ interface PageState {
 interface AddressState {
   readonly editing: boolean;
   readonly mode: "navigate" | "newTab";
+  /** What the address field shows: what was typed, or text an add-on previews with `address.preview`. */
   readonly text: string;
+  /** What was typed. Lists that filter by the address read this, so a preview doesn't change their rows. */
+  readonly query: string;
   readonly focus: number;
+  /** The tab that was active when editing started, or null. */
+  readonly tabId: string | null;
 }
 
 interface Option {
@@ -305,6 +310,7 @@ interface BrowserState {
   readonly title: string;
   /** A video or other element is fullscreen. Components are hidden meanwhile. */
   readonly isFullscreen: boolean;
+  /** The system's: whether macOS is in dark mode, and its accent color as "#RRGGBB". */
   readonly appearance: { readonly dark: boolean; readonly accent: string };
 
   /** Shared address editing state. Needs uses: ["address"]. */
@@ -369,7 +375,7 @@ type Local = { readonly [key: string]: JSONData };
  * Settings: setBezelStyle (id), setSearchEngine (id), makeDefaultBrowser.
  * Console: clearConsole, copyConsole.
  * Windows: settings (optional SettingsSection),
- *   customize (opens Settings -> Layout), openKeybinds, setAccent (hex | null | { color, tabId }).
+ *   customize (opens Settings -> Layout), openKeybinds.
  * Prompts, pages and panels Aria doesn't draw, which do nothing until an active component `handles` them:
  *   console, editAddress, history, downloads.
  * Lists: moveSelection ({ list, by }), chooseSelection ({ list, otherwise? }: picks the row the arrow keys
@@ -544,7 +550,7 @@ interface PasswordsAPI<R> {
   remove(id: string): R;
 }
 
-type SettingsSection = "general" | "layout" | "pages" | "keybinds" | "profiles";
+type SettingsSection = "general" | "addons" | "layout" | "pages" | "keybinds" | "profiles";
 
 interface SettingsAPI<R> {
   open(section?: SettingsSection): R;
@@ -602,6 +608,7 @@ interface ClipboardAPI<R> {
 interface WindowAPI<R> {
   customize(): R;
   /** Sets the window accent color (`#RRGGBB`), or `null` to reset. Pass `tabId` to scope to one tab. */
+  /** @deprecated Has no effect. Aria follows the system's light or dark mode and accent color. */
   setAccent(hex: string | null, tabId?: string): R;
 }
 
@@ -628,6 +635,9 @@ interface AddressAPI<R> {
   blur(): R;
   /** Ends address editing and closes linked panels. */
   end(): R;
+  /** Shows `text` in the address field without changing what was typed, so lists that filter by the
+   *  address keep their rows. Typing carries on from the shown text. Leave `text` out to show what was typed. */
+  preview(text?: string): R;
 }
 
 /**
@@ -1067,6 +1077,15 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   /** A key the list doesn't use itself, like "tab", from a Field steering it. */
   key?(aria: Aria, state: BrowserState, local: Local, key: string, props: ResolvedProps<Props>,
        input: Readonly<Record<string, string>>): void;
+  /** The arrow keys moved onto a provider's row (`item`), or off every row (`item` is null). */
+  highlight?(aria: Aria, state: BrowserState, local: Local, item: ListItem | null, props: ResolvedProps<Props>,
+             input: Readonly<Record<string, string>>): void;
+  /**
+   * Runs when something happens in the browser, while the component is active:
+   * - `pageChanged`: the active tab committed a navigation to another page. The event is `{ tabId, url }`.
+   * - `tabChanged`: another tab became active. The event is `{ tabId }`.
+   */
+  on?: Partial<Record<"pageChanged" | "tabChanged", Action>>;
 }
 
 interface ComponentPreviewRule {
@@ -1159,6 +1178,18 @@ interface ListRow extends ListItem {
 type ResolvedProps<Props extends Record<string, PropDeclaration<JSONValue>>> =
   { readonly [K in keyof Props]: Props[K]["default"] } & Readonly<Record<string, JSONValue>>;
 
+interface WebViewOptions extends PieceOptions {
+  /** Tab ID to display in this embedded WebView, or omit for the active tab. */
+  tab?: string;
+  /** Optional initial URL hint. */
+  url?: string;
+  /** Fired when the user clicks/focuses this WebView pane (useful for split-view add-ons). */
+  onFocus?: Action;
+}
+
+/** An embedded live WebView pane (engine-neutral primitive for split view, peek panels, and web panels). */
+declare function webview(options?: WebViewOptions): Piece;
+
 /**
  * Declares a component. Every component also gets `background`, `cornerRadius`,
  * `corners`, `border`, `paddingX` and `paddingY` props unless it declares its own.
@@ -1166,3 +1197,218 @@ type ResolvedProps<Props extends Record<string, PropDeclaration<JSONValue>>> =
 declare function defineComponent<Props extends Record<string, PropDeclaration<JSONValue>>>(
   spec: ComponentSpec<Props>
 ): ComponentSpec<Props>;
+
+// MARK: Service Add-ons (defineAddon)
+
+interface StorageIndexSpec {
+  readonly name: string;
+  readonly fields: readonly string[];
+  readonly unique?: boolean;
+}
+
+interface StorageCollectionSchema {
+  /** Primary identifier field. Defaults to `"id"`. */
+  readonly keyPath?: string;
+  readonly indexes?: readonly StorageIndexSpec[];
+  /** Document string fields searched when `query({ search })` is used. */
+  readonly textFields?: readonly string[];
+}
+
+interface StorageFieldOperators {
+  readonly eq?: JSONData;
+  readonly ne?: JSONData;
+  readonly gt?: number | string;
+  readonly gte?: number | string;
+  readonly lt?: number | string;
+  readonly lte?: number | string;
+  readonly in?: readonly JSONData[];
+  readonly prefix?: string;
+  readonly contains?: string;
+  readonly isNull?: boolean;
+  readonly notNull?: boolean;
+}
+
+type StorageFilter = Readonly<Record<string, JSONData | StorageFieldOperators>>;
+
+interface StorageOrderBy {
+  readonly field: string;
+  readonly dir?: "asc" | "desc";
+}
+
+interface StorageQueryOptions {
+  readonly where?: StorageFilter;
+  readonly search?: string;
+  readonly orderBy?: readonly StorageOrderBy[];
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+interface StorageQueryResult<T = Record<string, any>> {
+  readonly items: T[];
+  readonly total?: number;
+  readonly nextOffset?: number | null;
+}
+
+/** Async document store contract (`storage@1`). */
+interface StorageService {
+  ensureCollection(name: string, schema?: StorageCollectionSchema): Promise<void>;
+  get(collection: string, id: string): Promise<Record<string, any> | null>;
+  put(collection: string, doc: Record<string, any>): Promise<Record<string, any>>;
+  putMany(collection: string, docs: Record<string, any>[]): Promise<Record<string, any>[]>;
+  delete(collection: string, id: string): Promise<boolean>;
+  deleteWhere(collection: string, where: StorageFilter): Promise<number>;
+  query(collection: string, options?: StorageQueryOptions): Promise<StorageQueryResult>;
+  count(collection: string, where?: StorageFilter): Promise<number>;
+  clear(collection: string): Promise<number>;
+  collections(): Promise<string[]>;
+}
+
+/** Optional raw SQL contract (`sql@1`) provided by SQLite-backed storage add-ons. */
+interface SQLService {
+  query(sql: string, params?: readonly any[], limit?: number): Promise<{
+    readonly columns: string[];
+    readonly rows: Record<string, any>[];
+    readonly rowCount: number;
+    readonly truncated: boolean;
+  }>;
+  exec(sql: string, params?: readonly any[]): Promise<{
+    readonly changes: number;
+    readonly lastInsertRowId: number;
+  }>;
+  transaction(ops: readonly { readonly sql: string; readonly params?: readonly any[] }[]): Promise<Array<{
+    readonly changes: number;
+    readonly lastInsertRowId: number;
+  }>>;
+  tables(): Promise<Array<{ readonly name: string; readonly columns: string[]; readonly rowCount: number }>>;
+}
+
+interface KernelSQLiteHandle {
+  query(sql: string, params?: readonly any[], limit?: number): Promise<{
+    readonly columns: string[];
+    readonly rows: Record<string, any>[];
+    readonly rowCount: number;
+    readonly truncated: boolean;
+  }>;
+  exec(sql: string, params?: readonly any[]): Promise<{
+    readonly changes: number;
+    readonly lastInsertRowId: number;
+  }>;
+  transaction(ops: readonly { readonly sql: string; readonly params?: readonly any[] }[]): Promise<Array<{
+    readonly changes: number;
+    readonly lastInsertRowId: number;
+  }>>;
+  tables(): Promise<Array<{ readonly name: string; readonly columns: string[]; readonly rowCount: number }>>;
+  close(): Promise<void>;
+}
+
+interface KernelFetchResponse {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly text: string;
+  readonly json: JSONData;
+}
+
+interface AddonKernel {
+  uuid(): string;
+  now(): number;
+  readonly log: {
+    info(message: string): void;
+    warn(message: string): void;
+    error(message: string): void;
+  };
+  readonly events: {
+    emit(name: string, payload?: any): void;
+    on(name: string, handler: (payload: any) => void): () => void;
+  };
+  /** Requires `"sqlite"` permission. */
+  readonly sqlite: {
+    open(name: string): Promise<KernelSQLiteHandle>;
+  };
+  /** Requires `"fs"` permission. Jailed to `<profile>/AddonData/<addonName>/`. */
+  readonly fs: {
+    readText(path: string): Promise<string | null>;
+    writeText(path: string, text: string): Promise<boolean>;
+    readJSON(path: string): Promise<any>;
+    writeJSON(path: string, value: any): Promise<boolean>;
+    exists(path: string): Promise<boolean>;
+    remove(path: string): Promise<boolean>;
+    list(path?: string): Promise<string[]>;
+  };
+  /** Requires `"net:<host-pattern>"` permission. */
+  fetch(url: string, options?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: any;
+    timeoutMs?: number;
+  }): Promise<KernelFetchResponse>;
+  /** Requires `"secrets"` permission. AES-256-GCM sealing backed by the profile's Keychain key. */
+  readonly crypto: {
+    seal(plaintext: string): Promise<string>;
+    open(sealedBase64: string): Promise<string>;
+    randomBytes(count?: number): Promise<string>;
+  };
+  /** Requires `"secrets"` permission. Prompts for Touch ID or macOS login password. */
+  readonly auth: {
+    verifyUser(reason?: string): Promise<boolean>;
+  };
+  /** Requires `"secrets"` permission. Exports legacy sealed ciphertext rows for lossless migration. */
+  readonly vault: {
+    exportLegacySealedLogins(): Promise<Record<string, any>[]>;
+    exportLegacyNeverSaveOrigins(): Promise<string[]>;
+    exportLegacySealedPasskeys(): Promise<Record<string, any>[]>;
+  };
+}
+
+interface AddonAnchorSpec {
+  readonly title: string;
+  readonly icon?: string;
+  readonly summary?: string;
+}
+
+interface KnownServiceContracts {
+  storage: StorageService;
+  sql: SQLService;
+  history: Record<string, any>;
+  bookmarks: Record<string, any>;
+  downloads: Record<string, any>;
+  settings: Record<string, any>;
+  session: Record<string, any>;
+  tabs: Record<string, any>;
+  passwords: Record<string, any>;
+  passkeys: Record<string, any>;
+  [contract: string]: any;
+}
+
+interface AddonSetupContext<Deps = Partial<KnownServiceContracts> & Record<string, any>> {
+  readonly deps: Deps;
+  readonly kernel: AddonKernel;
+  readonly addon: {
+    readonly name: string;
+    readonly version: string;
+    readonly title: string;
+  };
+}
+
+interface AddonSpec {
+  readonly name: string;
+  readonly version?: string;
+  readonly title?: string;
+  readonly icon?: string;
+  readonly summary?: string;
+  /** Contracts this add-on implements and their semver versions, e.g. `{ storage: "1.0.0" }`. */
+  readonly provides?: Readonly<Record<string, string>>;
+  /** Required contracts and semver ranges, e.g. `{ storage: "^1" }`. */
+  readonly requires?: Readonly<Record<string, string>>;
+  /** Optional contracts injected as `null` when unavailable. */
+  readonly optionalRequires?: Readonly<Record<string, string>>;
+  /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"events"`, or `"net:<host-pattern>"`. */
+  readonly permissions?: readonly string[];
+  /** Page overlay anchors registered by this add-on for discovery in the Layout Editor. */
+  readonly anchors?: Readonly<Record<string, AddonAnchorSpec>>;
+  setup(ctx: AddonSetupContext): Promise<Record<string, any>> | Record<string, any>;
+}
+
+/** Declares a service add-on running in Aria's JavaScriptCore add-on kernel. */
+declare function defineAddon(spec: AddonSpec): AddonSpec;

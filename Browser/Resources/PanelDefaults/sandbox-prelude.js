@@ -206,6 +206,7 @@ const makeSDK = (emit) =>
     }),
     window: Object.freeze({
       customize: () => emit("command", "customize"),
+      // No longer has an effect: Aria follows the system's appearance. Kept so older add-ons don't fail.
       setAccent: (hex, tabId) =>
         emit(
           "command",
@@ -228,6 +229,9 @@ const makeSDK = (emit) =>
       submit: (text) => emit("command", "submitAddress", text == null ? undefined : String(text)),
       blur: () => emit("command", "blurAddress"),
       end: () => emit("command", "endAddress"),
+      // Shows text in the address field without changing what's typed, so lists filtering by the
+      // address don't change. Typing carries on from it. Leave the text out to show what's typed again.
+      preview: (text) => emit("command", "previewAddress", text == null ? undefined : String(text)),
     }),
     lists: Object.freeze({
       move: (list, by) => emit("command", "moveSelection", { list: String(list), by: Number(by) }),
@@ -267,6 +271,7 @@ const api = {
   progress: (value, options = {}) => ({ kind: "progress", ...(value == null ? {} : { value: Number(value) }), ...options }),
   textField: (options = {}) => ({ kind: "textField", ...options }),
   switchControl: (options = {}) => ({ kind: "switch", ...options }),
+  webview: (options = {}) => ({ kind: "webview", ...options }),
   dragRegion: piece("dragRegion"),
   open: target("open"),
   close: target("close"),
@@ -393,6 +398,8 @@ function describe(spec) {
     hasItems: typeof spec.items === "function",
     select: specAction(spec.select, "select"),
     key: specAction(spec.key, "key"),
+    highlight: specAction(spec.highlight, "highlight"),
+    on: specActions(spec.on, "on"),
     uses: spec.uses == null ? undefined : spec.uses.map(String),
     local: spec.local == null ? undefined : json(spec.local),
     hasRender: typeof spec.render === "function",
@@ -462,6 +469,8 @@ const stringKeys = [
   "placeholder",
   "src",
   "followEnd",
+  "tab",
+  "url",
 ];
 const numberKeys = [
   "spacing",
@@ -650,7 +659,7 @@ onmessage = ({ data }) => {
         now,
         data.event === undefined ? null : data.event,
         Object.freeze({ ...(data.props ?? {}) }),
-        freeze({ ...(data.input ?? {}) })
+        Object.freeze({ ...(data.input ?? {}) })
       );
       postMessage({ value: JSON.stringify(commands) });
     }

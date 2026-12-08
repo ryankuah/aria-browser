@@ -197,13 +197,33 @@ struct PanelSettings: Codable, Equatable, Sendable {
     }
 
     /// How a panel inside the WebView attaches to web page content. Nil for ordinary window panels.
-    enum PageAnchor: String, Codable, CaseIterable, Sendable {
+    /// Open value type supporting built-in anchors (`field`, `video`, `page`) plus any custom anchor
+    /// dynamically registered by a detector add-on via `defineAddon({ anchors: ... })`.
+    struct PageAnchor: RawRepresentable, Codable, Hashable, Sendable {
+        let rawValue: String
+
         /// Hangs above or below the focused sign-in field.
-        case field
+        static let field = PageAnchor(rawValue: "field")
         /// Tracks the nearest corner of the hovered video.
-        case video
+        static let video = PageAnchor(rawValue: "video")
         /// Pinned over the page itself.
-        case page
+        static let page = PageAnchor(rawValue: "page")
+
+        static func custom(_ id: String) -> PageAnchor { PageAnchor(rawValue: id) }
+
+        init(rawValue: String) {
+            self.rawValue = rawValue
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            self.rawValue = try container.decode(String.self)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
     }
 
     /// Its name in the editor.
@@ -823,7 +843,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct LayoutDocument: Codable, Equatable, Sendable {
-    static let currentVersion = 16
+    static let currentVersion = 17
     static let webViewType = "WebView"
     static let trafficLightsType = "TrafficLights"
     static let panelType = "Panel"
@@ -909,12 +929,14 @@ struct LayoutDocument: Codable, Equatable, Sendable {
     }
 
     /// The versions `migrated()` brings up to date.
-    static let migratableVersions: Set<Int> = [14, 15]
+    static let migratableVersions: Set<Int> = [14, 15, 16]
 
     /// The layout in the current version's format, or nil when it's from a version Aria can't bring forward.
     /// - v14 → v15: `list:suggestions` becomes the `Suggestions` component provider (`list:Suggestions`).
     /// - v15 → v16: page overlays (autofill, video control) live directly inside `WebView.children` in
     ///   `ui-config.json` with `PanelSettings.anchor`, eliminating the separate `page-content.json` file.
+    /// - v16 → v17: a clear panel's outline moves onto the list it holds. The list only grows as tall as
+    ///   its rows, so an outline on the panel drew the panel's whole frame around empty space.
     func migrated(pageContent: LayoutDocument? = nil) -> LayoutDocument? {
         guard version != Self.currentVersion else { return self }
         guard Self.migratableVersions.contains(version) else { return nil }
@@ -926,6 +948,12 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         if let web = result.webView, web.children.isEmpty {
             let panels = PageContentLayout.normalizedPanels(from: pageContent?.root ?? PageContentLayout.defaultPanels)
             result.update(web.id) { $0.children = panels }
+        }
+        for panel in allNodes where panel.panel?.background == "none" && panel.panel?.border == "outline" {
+            let shown = panel.children.filter { $0.role != .hover }
+            guard shown.count == 1, let list = shown.first?.list, list.background != "none", list.border == "none" else { continue }
+            result.update(panel.id) { $0.panel?.border = "none" }
+            result.update(shown[0].id) { $0.list?.border = "outline" }
         }
         return result
     }

@@ -2,14 +2,6 @@ import AppKit
 import CoreServices
 import WebKit
 
-enum BrowserStylePreset: String, CaseIterable, Identifiable, Sendable {
-    case arc
-    case chrome
-
-    var id: String { rawValue }
-    var fileName: String { self == .arc ? "standard-layout.json" : "chrome-layout.json" }
-}
-
 /// Watches a directory recursively using macOS FSEvents so files added, edited,
 /// renamed, or deleted by external editors are detected live.
 private final class DirectoryEventWatcher {
@@ -102,9 +94,10 @@ final class LayoutStore: ObservableObject {
     @Published private(set) var hasLoadedComponents = false
     @Published private(set) var directory: URL
     @Published private(set) var isWatchingComponents = false
+    /// A new profile shows the feature setup screen until a choice is made there.
+    @Published private(set) var needsFeatureSetup = false
     private(set) var documentRevision: UInt64 = 0
     private(set) var sourcesRevision: UInt64 = 0
-    private(set) var missingBundledFiles: [String] = []
     private var cachedDefinitionsByName: [String: ComponentDefinition?] = [:]
     private var cachedActiveComponents: [ComponentDefinition]?
     private var cachedActiveDefinitions: [ComponentDefinition]?
@@ -115,11 +108,16 @@ final class LayoutStore: ObservableObject {
         cachedActiveDefinitions = nil
     }
 
-    let bundledFiles: [String]
+    /// Starting layouts setup offers, from `PanelDefaults/Styles/styles.json`.
+    let styles: [LayoutStyle]
     private let defaults: URL?
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
     private var legacyPageContentURL: URL { directory.appendingPathComponent(PageContentLayout.legacyFileName) }
-    var componentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
+    /// Unified per-profile directory holding both UI component files (`defineComponent`) and service add-ons (`defineAddon`).
+    var addonsURL: URL { directory.appendingPathComponent("Addons", isDirectory: true) }
+    /// Legacy alias for `addonsURL`.
+    var componentsURL: URL { addonsURL }
+    private var legacyComponentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
     private var diskWriteTask: Task<Void, Never>?
     private var fileSources: [String: String] = [:]
     private var unreadableFiles: [String] = []
@@ -129,10 +127,9 @@ final class LayoutStore: ObservableObject {
 
     init(directory: URL? = nil, defaults: URL? = Bundle.main.url(forResource: "PanelDefaults", withExtension: nil)) {
         self.defaults = defaults
-        bundledFiles = defaults.map {
-            (try? FileManager.default.contentsOfDirectory(atPath: $0.appendingPathComponent("Components").path))?
-                .filter { $0.hasSuffix(".js") }.sorted() ?? []
-        } ?? []
+        styles = defaults
+            .flatMap { try? Data(contentsOf: $0.appendingPathComponent("Styles/styles.json")) }
+            .flatMap { try? JSONDecoder().decode(LayoutStyleManifest.self, from: $0) }?.styles ?? []
         self.directory = directory ?? ProfileStore.shared.activeDirectory
         loadCurrentDirectory()
     }
@@ -185,13 +182,70 @@ final class LayoutStore: ObservableObject {
         }
     }
 
+    /// One-time non-destructive migration of legacy `Components/` into the unified `Addons/` folder.
+    /// Existing files are never overwritten.
+    private func migrateComponentsFolderIfNeeded() throws {
+        let fm = FileManager.default
+        let legacyExists = fm.fileExists(atPath: legacyComponentsURL.path)
+        let addonsExists = fm.fileExists(atPath: addonsURL.path)
+        if legacyExists && !addonsExists {
+            try fm.moveItem(at: legacyComponentsURL, to: addonsURL)
+        } else if legacyExists && addonsExists {
+            let items = (try? fm.contentsOfDirectory(at: legacyComponentsURL, includingPropertiesForKeys: nil)) ?? []
+            for item in items {
+                let dst = addonsURL.appendingPathComponent(item.lastPathComponent)
+                if !fm.fileExists(atPath: dst.path) {
+                    try? fm.copyItem(at: item, to: dst)
+                }
+            }
+        }
+        try fm.createDirectory(at: addonsURL, withIntermediateDirectories: true)
+    }
+
+    /// Once per profile, for one upgraded from a version that shipped the basic controls and the core
+    /// components as files: unedited copies of Button, Text, Field, Picker and Divider move to a backup
+    /// folder so the native controls draw instead, as does PageAccent (Aria now follows the system's
+    /// appearance), and unedited copies of files that are now in the catalog are recorded as installed
+    /// from it, so updates show for them. Edited files stay as they are.
+    private func adoptPreviouslyBundledFiles() {
+        guard !AddonRuntime.shared.stateFile.adoptedBundledFiles else { return }
+        let fm = FileManager.default
+        let retire = Set(NativeControls.definitions.map { "\($0.type).js" }).union(["PageAccent.js"])
+        var retired: [String] = []
+        var adopted: [String: AddonCatalogInstall] = [:]
+        for (file, known) in AddonCatalogStore.previouslyBundled {
+            let url = addonsURL.appendingPathComponent(file)
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let hash = AddonCatalogStore.sha256(data)
+            guard known.contains(hash) else { continue }
+            if retire.contains(file) {
+                retired.append(file)
+            } else if AddonRuntime.shared.stateFile.catalogInstalls[file] == nil {
+                adopted[file] = AddonCatalogInstall(sha256: hash, version: "1.0.0", installedAt: Date())
+            }
+        }
+        if !retired.isEmpty {
+            let backup = directory.appendingPathComponent("Addons.backup.\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+            try? fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            for file in retired.sorted() {
+                try? fm.moveItem(at: addonsURL.appendingPathComponent(file), to: backup.appendingPathComponent(file))
+            }
+            migrationNotice = "Aria no longer needs \(retired.sorted().joined(separator: ", ")): it draws the basic controls itself and follows the system’s appearance. The unedited copies were moved to \(backup.lastPathComponent)."
+        }
+        AddonRuntime.shared.updateState { state in
+            state.catalogInstalls.merge(adopted) { current, _ in current }
+            state.adoptedBundledFiles = true
+        }
+    }
+
     /// Reads the profile's layout. A new profile, or one whose layout is from another version,
     /// starts from the standard layout; saving backs up the file it replaces.
     private func loadCurrentDirectory() {
         do {
             guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-            document = try LayoutDocument.read(from: defaults.appendingPathComponent(BrowserStylePreset.arc.fileName))
-            try FileManager.default.createDirectory(at: componentsURL, withIntermediateDirectories: true)
+            guard let style = styles.first else { throw CocoaError(.fileNoSuchFile) }
+            document = try template(for: style)
+            try migrateComponentsFolderIfNeeded()
             if let types = try? Data(contentsOf: defaults.appendingPathComponent("aria.d.ts")) {
                 try? types.write(to: directory.appendingPathComponent("aria.d.ts"), options: .atomic)
             }
@@ -204,29 +258,34 @@ final class LayoutStore: ObservableObject {
                 // A layout from another version of Aria: start over, keeping the old files as backups.
                 let fm = FileManager.default
                 let stamp = Int(Date().timeIntervalSince1970)
-                let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
-                if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: componentsURL, to: backup) }
-                try installComponents()
-                try save(try layout(.arc), allowOverwriteAfterBackup: true)
-                migrationNotice = "Layout v\(stored) wasn’t compatible with v\(LayoutDocument.currentVersion). Your previous layout and Components were backed up to \(backup.lastPathComponent)."
+                let backup = directory.appendingPathComponent("Addons.backup.\(stamp)")
+                if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: addonsURL, to: backup) }
+                try fm.createDirectory(at: addonsURL, withIntermediateDirectories: true)
+                // Its add-ons went with the backup, so setup asks for features again.
+                AddonRuntime.shared.updateState { $0.featureSetupPending = true; $0.selectedFeatures = nil }
+                try save(try fallbackLayout(), allowOverwriteAfterBackup: true)
+                migrationNotice = "Layout v\(stored) wasn’t compatible with v\(LayoutDocument.currentVersion). Your previous layout and Addons were backed up to \(backup.lastPathComponent)."
             case .missing:
-                try installComponents()
-                try save(try layout(.arc), allowOverwriteAfterBackup: true)
+                // A new profile: the native controls draw its layout until setup asks which features it should have.
+                AddonRuntime.shared.updateState { $0.featureSetupPending = true; $0.adoptedBundledFiles = true }
+                try save(try fallbackLayout(), allowOverwriteAfterBackup: true)
             case .unreadable(let message):
                 fileError = message
                 hasConfigReadError = true
             }
+            adoptPreviouslyBundledFiles()
         } catch {
             fileError = error.localizedDescription
             hasConfigReadError = true
         }
+        needsFeatureSetup = AddonRuntime.shared.stateFile.featureSetupPending
         reloadComponents()
         startWatchingComponents()
+        retryPendingCatalogFiles()
     }
 
-    /// Brings a layout from an earlier version forward, keeping copies of the layout and the component files
-    /// first. Bundled components whose API changed with v15+ are updated, and legacy `page-content.json`
-    /// panels are folded directly into `WebView.children` in `ui-config.json`.
+    /// Brings a layout from an earlier version forward without ever overwriting existing user add-on files.
+    /// Legacy `page-content.json` panels are folded directly into `WebView.children` in `ui-config.json`.
     private func migrate(from storedVersion: Int) throws {
         let fm = FileManager.default
         let stamp = Int(Date().timeIntervalSince1970)
@@ -234,33 +293,16 @@ final class LayoutStore: ObservableObject {
         guard let old = try? JSONDecoder().decode(LayoutDocument.self, from: Data(contentsOf: configURL)),
               let migrated = old.migrated(pageContent: legacyPage), (try? migrated.validate()) != nil else {
             // Couldn't be brought forward: start over, keeping the old files as backups.
-            let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
-            if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: componentsURL, to: backup) }
-            try installComponents()
-            try save(try layout(.arc), allowOverwriteAfterBackup: true)
-            migrationNotice = "Layout v\(storedVersion) couldn’t be migrated automatically and was reset to Arc. Backups were saved in \(backup.lastPathComponent)."
+            let backup = directory.appendingPathComponent("Addons.backup.\(stamp)")
+            if !fm.fileExists(atPath: backup.path) { try fm.moveItem(at: addonsURL, to: backup) }
+            try fm.createDirectory(at: addonsURL, withIntermediateDirectories: true)
+            AddonRuntime.shared.updateState { $0.featureSetupPending = true; $0.selectedFeatures = nil }
+            try save(try fallbackLayout(), allowOverwriteAfterBackup: true)
+            migrationNotice = "Layout v\(storedVersion) couldn’t be migrated automatically and was reset to the default layout. Backups were saved in \(backup.lastPathComponent)."
             return
         }
-        var replaced: [String] = []
-        if storedVersion < 15 {
-            let backup = directory.appendingPathComponent("Components.backup.\(stamp)")
-            if !fm.fileExists(atPath: backup.path) { try fm.copyItem(at: componentsURL, to: backup) }
-            for file in Self.replacedOnMigration where bundledFiles.contains(file) {
-                guard let bundled = defaults?.appendingPathComponent("Components").appendingPathComponent(file) else { continue }
-                try Data(contentsOf: bundled).write(to: componentsURL.appendingPathComponent(file), options: .atomic)
-                replaced.append(file)
-            }
-            if !replaced.isEmpty {
-                migrationNotice = "Updated \(replaced.joined(separator: ", ")) for the new list provider format. Your previous Components folder was backed up to \(backup.lastPathComponent)."
-            }
-        }
-        try installComponents(for: migrated)
         try save(migrated, allowOverwriteAfterBackup: true)
     }
-
-    /// Bundled component files that use the list API v15 replaced: Suggestions became a list provider, and
-    /// Field steers lists by name.
-    static let replacedOnMigration = ["Field.js", "Suggestions.js"]
 
     /// Reads a legacy `page-content.json` once during migration to v16.
     private static func readLegacyPageContent(at url: URL) -> LayoutDocument? {
@@ -270,10 +312,50 @@ final class LayoutStore: ObservableObject {
         return document
     }
 
-    /// The bundled Arc or Chrome layout.
-    func layout(_ preset: BrowserStylePreset) throws -> LayoutDocument {
+    /// A style's template, with every feature it can place.
+    func template(for style: LayoutStyle) throws -> LayoutDocument {
         guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-        return try LayoutDocument.read(from: defaults.appendingPathComponent(preset.fileName))
+        return try LayoutDocument.read(from: defaults.appendingPathComponent("Styles").appendingPathComponent(style.layout))
+    }
+
+    /// A style's layout with only `features` placed.
+    func layout(style: LayoutStyle, features: Set<String>) throws -> LayoutDocument {
+        let composed = LayoutComposer.compose(try template(for: style), style: style, features: features)
+        try composed.validate()
+        return composed
+    }
+
+    /// The layout used when there's nothing to keep: the profile's style and features.
+    func fallbackLayout() throws -> LayoutDocument {
+        guard let style = styles.first(where: { $0.id == currentStyleID }) ?? styles.first else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        return try layout(style: style, features: Set(currentFeatures))
+    }
+
+    /// The features the profile has: what setup recorded or, for a profile set up before features
+    /// existed, the ones whose files are installed or whose controls its layout places.
+    var currentFeatures: [String] {
+        if let selected = AddonRuntime.shared.stateFile.selectedFeatures { return selected }
+        let installed = Set(AddonCatalogStore.shared.installedFeatureIDs(in: addonsURL))
+        let placed = Set(styles.flatMap { style in
+            style.features.filter { $0.value.contains { document.node($0) != nil } }.map(\.key)
+        })
+        let ids = AddonCatalogStore.shared.catalog?.features.map(\.id) ?? Array(installed.union(placed)).sorted()
+        return ids.filter { installed.contains($0) || placed.contains($0) }
+    }
+
+    /// The profile's layout style: what setup recorded, or the style whose template shares the most
+    /// node ids with the current layout.
+    var currentStyleID: String? {
+        if let recorded = AddonRuntime.shared.stateFile.layoutStyle, styles.contains(where: { $0.id == recorded }) {
+            return recorded
+        }
+        let ids = Set(document.allNodes.map(\.id))
+        let scored = styles.map { style in
+            (style.id, (try? template(for: style)).map { Set($0.allNodes.map(\.id)).intersection(ids).count } ?? 0)
+        }
+        return scored.max { $0.1 < $1.1 }.map(\.0) ?? styles.first?.id
     }
 
     /// Creates a timestamped backup of `ui-config.json` if it exists on disk.
@@ -291,45 +373,92 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    /// Applies the Arc or Chrome layout, installing the bundled components it places.
-    /// Backs up the current `ui-config.json` first.
-    func applyStylePreset(_ preset: BrowserStylePreset, allowOverwriteAfterBackup: Bool = false) throws {
-        let layout = try layout(preset)
+    /// Sets the profile up with `features` in `styleID`'s layout and saves it, backing up the old one.
+    /// Returns the files that couldn't be downloaded; the layout is applied either way.
+    @discardableResult
+    func applyFeatureSetup(features: [String], styleID: String) async throws -> [String: String] {
+        let (layout, failures) = try await prepareFeatureSetup(features: features, styleID: styleID)
         if document != layout { backupConfigIfPresent() }
-        try installComponents(for: layout)
-        try save(layout, allowOverwriteAfterBackup: allowOverwriteAfterBackup)
+        try save(layout, allowOverwriteAfterBackup: true)
         reloadComponents()
+        return failures
     }
 
-    /// Recovery path: backs up the current config and restores the Arc default layout with a WebView.
-    func resetToDefaultLayout() throws {
-        try applyStylePreset(.arc, allowOverwriteAfterBackup: true)
-    }
-
-    /// Supply missing bundled files while preserving profile-specific edits.
-    func installComponents(named names: [String]? = nil) throws {
-        guard let bundled = defaults?.appendingPathComponent("Components") else { throw CocoaError(.fileNoSuchFile) }
-        let fm = FileManager.default
-        try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
-        let files = names ?? bundledFiles
-        for file in files {
-            let target = componentsURL.appendingPathComponent(file)
-            if !fm.fileExists(atPath: target.path) {
-                try fm.copyItem(at: bundled.appendingPathComponent(file), to: target)
+    /// Downloads the features' add-ons from the catalog, records the choice, and returns `styleID`'s
+    /// layout with those features placed, for the caller to save. Page overlays in `keepingPagePanelsFrom`
+    /// are kept unless they belong to a feature that wasn't chosen. Files that couldn't be downloaded
+    /// are remembered and retried later.
+    func prepareFeatureSetup(features: [String], styleID: String, keepingPagePanelsFrom current: LayoutDocument? = nil)
+        async throws -> (layout: LayoutDocument, failures: [String: String]) {
+        guard let style = styles.first(where: { $0.id == styleID }) else { throw CocoaError(.fileNoSuchFile) }
+        let chosen = Set(features)
+        var layout = try layout(style: style, features: chosen)
+        if let current, let web = layout.webView, !current.pagePanels.isEmpty {
+            // Keep the current overlays (they may be customized), minus unchosen features' ones, and add
+            // the template's overlays for newly chosen features unless one showing the same thing is kept.
+            let dropped = Set(style.features.filter { !chosen.contains($0.key) }.flatMap(\.value))
+            var panels = current.pagePanels.filter { !dropped.contains($0.id) }
+            func sources(_ panel: LayoutNode) -> Set<ListSource> {
+                Set(panel.flattened.filter(\.isList).map(\.listSettings.source).filter(\.isPageContent))
             }
+            for panel in layout.pagePanels where !panels.contains(where: { $0.id == panel.id }) {
+                let kept = panels.reduce(into: Set<ListSource>()) { $0.formUnion(sources($1)) }
+                if sources(panel).isDisjoint(with: kept) { panels.append(panel) }
+            }
+            var candidate = layout
+            candidate.update(web.id) { $0.children = panels }
+            if (try? candidate.validate()) != nil { layout = candidate }
+        }
+
+        let directory = directory
+        let catalog = AddonCatalogStore.shared
+        await catalog.refreshIfStale()
+        let failures = await catalog.install(catalog.files(for: features), into: addonsURL)
+        // The profile may have changed while downloading; don't record the choice on another one.
+        guard self.directory == directory else { throw CancellationError() }
+
+        AddonRuntime.shared.updateState { state in
+            state.selectedFeatures = features
+            state.layoutStyle = style.id
+            state.featureSetupPending = false
+            state.pendingCatalogFiles = Array(Set(state.pendingCatalogFiles).union(failures.keys)).sorted()
+        }
+        needsFeatureSetup = false
+        if !failures.isEmpty {
+            migrationNotice = "Aria couldn’t download \(failures.keys.sorted().joined(separator: ", ")). The layout is ready; retry from Settings → Add-ons. (\(failures.values.first ?? ""))"
+        }
+        return (layout, failures)
+    }
+
+    /// Closes the setup screen without choosing features, keeping the layout as it is.
+    func skipFeatureSetup() {
+        AddonRuntime.shared.updateState { state in
+            state.featureSetupPending = false
+            if state.selectedFeatures == nil { state.selectedFeatures = [] }
+        }
+        needsFeatureSetup = false
+    }
+
+    /// Retries catalog files a previous setup couldn't download.
+    func retryPendingCatalogFiles() {
+        guard !AddonRuntime.shared.stateFile.pendingCatalogFiles.isEmpty else { return }
+        let directory = directory
+        let addonsURL = addonsURL
+        Task { [weak self] in
+            // The profile may switch before this runs; its pending files belong to this one.
+            guard let self, self.directory == directory else { return }
+            let failures = await AddonCatalogStore.shared.installPending(into: addonsURL)
+            guard self.directory == directory else { return }
+            self.reloadComponents()
+            if failures.isEmpty, self.migrationNotice?.hasPrefix("Aria couldn’t download") == true { self.migrationNotice = nil }
         }
     }
 
-    /// Restores a bundled component file back to its default version shipped with Aria.
-    func resetBundledComponent(named fileName: String) throws {
-        guard let bundled = defaults?.appendingPathComponent("Components").appendingPathComponent(fileName) else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-        let fm = FileManager.default
-        let original = try Data(contentsOf: bundled)
-        try fm.createDirectory(at: componentsURL, withIntermediateDirectories: true)
-        let target = componentsURL.appendingPathComponent(fileName)
-        try original.write(to: target, options: .atomic)
+    /// Recovery path: backs up the current config and restores the profile's default layout.
+    func resetToDefaultLayout() throws {
+        let layout = try fallbackLayout()
+        if document != layout { backupConfigIfPresent() }
+        try save(layout, allowOverwriteAfterBackup: true)
         reloadComponents()
     }
 
@@ -340,20 +469,6 @@ final class LayoutStore: ObservableObject {
         try FileManager.default.trashItem(at: target, resultingItemURL: nil)
         reloadComponents()
     }
-
-    /// Installs the bundled components `document` places or references as list providers that aren't installed yet.
-    func installComponents(for document: LayoutDocument) throws {
-        let available = Set(bundledFiles)
-        let placed = document.allNodes.map { "\($0.type).js" }
-        let providers = document.allNodes.compactMap { $0.isList ? $0.listSettings.provider.map { "\($0).js" } : nil }
-        let needed = Set(placed + providers + Self.alwaysInstalled).filter(available.contains)
-        if !needed.isEmpty { try installComponents(named: needed.sorted()) }
-    }
-
-    /// Component files every layout gets, since the library's presets are made from them.
-    static let alwaysInstalled = [
-        "Button.js", "Text.js", "Field.js", "Picker.js", "Divider.js", "Suggestions.js",
-    ]
 
     private enum StoredConfig {
         case missing
@@ -691,33 +806,46 @@ final class LayoutStore: ObservableObject {
         activeComponents.flatMap(\.pageScripts).filter(\.isRunnable)
     }
 
-    /// Rereads the component files from disk.
+    /// Rereads all add-on files (UI components and service add-ons) from the unified `Addons/` folder.
     func reloadComponents() {
         let loaded: (files: [String: String], unreadable: [String])
         do {
-            loaded = try Self.readFiles(in: componentsURL)
+            loaded = try Self.readFiles(in: addonsURL)
         } catch {
-            componentErrors = ["Components": error.localizedDescription]
+            componentErrors = ["Addons": error.localizedDescription]
             hasLoadedComponents = true
             return
         }
-        missingBundledFiles = bundledFiles.filter { !FileManager.default.fileExists(atPath: componentsURL.appendingPathComponent($0).path) }
         guard loaded.files != fileSources || loaded.unreadable != unreadableFiles || componentTask == nil else {
             hasLoadedComponents = true
             return
         }
         fileSources = loaded.files
         unreadableFiles = loaded.unreadable
+
+        // Partition `defineAddon(...)` service add-ons from `defineComponent(...)` UI components.
+        var serviceSources: [AddonSourceFile] = []
+        var componentFiles: [String: String] = [:]
+        for (fileName, source) in loaded.files.sorted(by: { $0.key < $1.key }) {
+            let url = addonsURL.appendingPathComponent(fileName)
+            switch AddonRuntime.classifyFile(source: source, fileName: fileName, sourceURL: url, isBundled: false) {
+            case .addon, .addonError:
+                serviceSources.append(AddonSourceFile(fileName: fileName, source: source, sourceURL: url, isBundled: false))
+            case .component:
+                componentFiles[fileName] = source
+            }
+        }
+        AddonRuntime.shared.reload(with: serviceSources)
+
         componentTask?.cancel()
-        if loaded.files.isEmpty {
-            userComponents = []
-            sources = [:]
+        if componentFiles.isEmpty {
+            (userComponents, sources) = Self.addingNativeControls(to: [], sources: [:])
             componentErrors = Dictionary(uniqueKeysWithValues: loaded.unreadable.map { ($0, "Can’t be read as UTF-8 text.") })
             BrowserInternalPage.registerComponentPages([])
             hasLoadedComponents = true
             return
         }
-        componentTask = Task { [weak self, files = loaded.files, unreadable = loaded.unreadable, directory = componentsURL] in
+        componentTask = Task { [weak self, files = componentFiles, unreadable = loaded.unreadable, directory = addonsURL] in
             let results = await ScriptSandbox.shared.describeComponents(files)
             guard !Task.isCancelled, let self else { return }
             var definitions: [ComponentDefinition] = []
@@ -744,12 +872,24 @@ final class LayoutStore: ObservableObject {
                     errors[file] = error.localizedDescription
                 }
             }
-            self.userComponents = definitions
-            self.sources = sources
+            (self.userComponents, self.sources) = Self.addingNativeControls(to: definitions, sources: sources)
             self.componentErrors = errors
             BrowserInternalPage.registerComponentPages(definitions)
             self.hasLoadedComponents = true
         }
+    }
+
+    /// The native controls a component file doesn't replace, added to the loaded components. A file
+    /// defining a component with a native control's name draws it instead.
+    static func addingNativeControls(to definitions: [ComponentDefinition], sources: [String: String])
+        -> ([ComponentDefinition], [String: String]) {
+        var definitions = definitions
+        var sources = sources
+        for native in NativeControls.definitions where !definitions.contains(where: { $0.type == native.type }) {
+            definitions.append(native)
+            sources[native.type] = NativeControls.source(for: native.type)
+        }
+        return (definitions, sources)
     }
 
     private static func describe(_ error: DecodingError) -> String {
@@ -1099,8 +1239,18 @@ final class ComponentRuntime: ObservableObject {
             holds = holds.filter { $0.value != name }
             trees[name] = nil; conditions[name] = nil; errors[name] = nil; rendered[name] = nil; items[name] = nil
         }
+        // Native controls draw in Swift; only component files go to the sandbox.
+        for (name, next) in changed where NativeControls.isNativeSource(next.source) {
+            let type = String(next.source.dropFirst(NativeControls.sourcePrefix.count))
+            rendered[name] = next
+            trees[name] = NativeControls.render(type, props: next.props, state: next.state)
+            conditions[name] = false
+            errors[name] = nil
+            items[name] = nil
+        }
+        let scripted = changed.filter { !NativeControls.isNativeSource($0.value.source) }
         do {
-            let rows = try await ScriptSandbox.shared.run(changed.map { job($0.key, $0.value, mode: "render") })
+            let rows = scripted.isEmpty ? [] : try await ScriptSandbox.shared.run(scripted.map { job($0.key, $0.value, mode: "render") })
             errors["engine"] = nil
             for row in rows {
                 guard let name = row["id"] else { continue }

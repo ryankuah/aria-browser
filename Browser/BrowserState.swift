@@ -34,10 +34,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
     @Published private(set) var hasLoadedStartupData = false
+    /// Counts up each time the active tab commits a navigation, so components can hear about page changes.
+    @Published private(set) var activePageCommits = 0
     @Published private(set) var bezelStyle: BrowserBezelStyle = .defaultStyle
     @Published private(set) var searchEngine: BrowserSearchEngine = .google
-    @Published private(set) var customAccentColorHex: String?
-    @Published private(set) var tabAccentColorHexByTabID: [BrowserTab.ID: String] = [:]
     @Published private(set) var componentPageScripts: [ComponentPageScript] = []
     @Published private(set) var databasePath = ""
     @Published private(set) var databaseTables: [StoredDatabaseTable] = []
@@ -113,7 +113,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     private var activeDownloadProgressObservations: [BrowserDownload.ID: [NSKeyValueObservation]] = [:]
     private var activeDownloadProgressSnapshots: [BrowserDownload.ID: (receivedBytes: Int64, date: Date)] = [:]
     private var lastDownloadUIPublishByID: [BrowserDownload.ID: Date] = [:]
-    private var cachedAccentAppearance: (hex: String, nsColor: NSColor, prefersDark: Bool)?
     private var downloadIDsByDownload: [ObjectIdentifier: BrowserDownload.ID] = [:]
     private var destinationDirectoriesByDownload: [ObjectIdentifier: URL] = [:]
     private var pendingDownloadRequests: [UUID: DownloadRequestLoader] = [:]
@@ -148,38 +147,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     var activeTab: BrowserTab? {
         tabs.first { $0.id == selectedTabID }
-    }
-
-    var accentColorHex: String {
-        if let tab = activeTab,
-           BrowserInternalPage.page(for: tab.url) == nil,
-           let tabAccent = tabAccentColorHexByTabID[tab.id] {
-            return tabAccent
-        }
-        return customAccentColorHex ?? BrowserAppearance.accentColorHex
-    }
-
-    private func resolvedAccentAppearance() -> (nsColor: NSColor, prefersDark: Bool) {
-        let hex = accentColorHex
-        if let cached = cachedAccentAppearance, cached.hex == hex {
-            return (cached.nsColor, cached.prefersDark)
-        }
-        let nsColor = NSColor(hexString: hex) ?? NSColor.black
-        let prefersDark = nsColor.prefersDarkForeground
-        cachedAccentAppearance = (hex, nsColor, prefersDark)
-        return (nsColor, prefersDark)
-    }
-
-    var accentNSColor: NSColor {
-        resolvedAccentAppearance().nsColor
-    }
-
-    var accentColor: Color {
-        Color(nsColor: accentNSColor)
-    }
-
-    var accentPrefersDarkForeground: Bool {
-        resolvedAccentAppearance().prefersDark
     }
 
     var visibleTabs: [BrowserTab] {
@@ -238,6 +205,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let registration = BrowserWindowCoordinator.shared.register(self)
         windowRegistrationID = registration.registrationID
         windowSessionID = registration.sessionID
+        AddonRuntime.shared.onDetectorsChanged = {
+            for browser in BrowserWindowCoordinator.shared.browsers {
+                browser.applyPageScriptsToOpenTabs()
+            }
+        }
         loadPersistedState()
     }
 
@@ -433,8 +405,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         mediaPermissionDecisionsByOrigin = [:]
         bezelStyle = .defaultStyle
         searchEngine = .google
-        customAccentColorHex = nil
-        tabAccentColorHexByTabID = [:]
         findQuery = ""
         findMatched = nil
         address = AddressEditing()
@@ -599,7 +569,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         historyRecordTasksByTabID.removeValue(forKey: id)?.cancel()
         historyCursorSourceByTabID.removeValue(forKey: id)
         clearBookmarkTabBinding(for: id)
-        tabAccentColorHexByTabID.removeValue(forKey: id)
 
         tabs.remove(at: index)
 
@@ -650,8 +619,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         persistSession()
     }
 
-    func copyActivePageLink() {
-        guard let url = activeTab?.currentURL else {
+    private func resolvedTab(id: BrowserTab.ID?) -> BrowserTab? {
+        guard let id else { return activeTab }
+        return tabs.first { $0.id == id }
+    }
+
+    func copyActivePageLink(tabID: BrowserTab.ID? = nil) {
+        guard let url = resolvedTab(id: tabID)?.currentURL else {
             return
         }
 
@@ -857,71 +831,71 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    func goBack() {
-        activeTab?.goBack()
+    func goBack(tabID: BrowserTab.ID? = nil) {
+        resolvedTab(id: tabID)?.goBack()
     }
 
-    func goForward() {
-        activeTab?.goForward()
+    func goForward(tabID: BrowserTab.ID? = nil) {
+        resolvedTab(id: tabID)?.goForward()
     }
 
-    func reloadOrStop() {
-        activeTab?.reloadOrStop()
+    func reloadOrStop(tabID: BrowserTab.ID? = nil) {
+        resolvedTab(id: tabID)?.reloadOrStop()
     }
 
-    func retryActivePageFailure() {
-        activeTab?.retryPageFailure()
+    func retryActivePageFailure(tabID: BrowserTab.ID? = nil) {
+        resolvedTab(id: tabID)?.retryPageFailure()
     }
 
-    func zoomInActiveTab() {
-        updateActiveTabZoom { tab in
+    func zoomInActiveTab(tabID: BrowserTab.ID? = nil) {
+        updateActiveTabZoom(tabID: tabID) { tab in
             tab.zoomIn()
         }
     }
 
-    func zoomOutActiveTab() {
-        updateActiveTabZoom { tab in
+    func zoomOutActiveTab(tabID: BrowserTab.ID? = nil) {
+        updateActiveTabZoom(tabID: tabID) { tab in
             tab.zoomOut()
         }
     }
 
-    func resetActiveTabZoom() {
-        updateActiveTabZoom { tab in
+    func resetActiveTabZoom(tabID: BrowserTab.ID? = nil) {
+        updateActiveTabZoom(tabID: tabID) { tab in
             tab.resetZoom()
         }
     }
 
-    func findInActivePage(_ query: String, backwards: Bool, completion: @escaping (Bool) -> Void) {
-        guard let activeTab else {
+    func findInActivePage(_ query: String, backwards: Bool, tabID: BrowserTab.ID? = nil, completion: @escaping (Bool) -> Void) {
+        guard let targetTab = resolvedTab(id: tabID) else {
             completion(false)
             return
         }
 
-        activeTab.findInPage(query, backwards: backwards, completion: completion)
+        targetTab.findInPage(query, backwards: backwards, completion: completion)
     }
 
-    func clearActiveFindSelection() {
-        activeTab?.clearFindSelection()
+    func clearActiveFindSelection(tabID: BrowserTab.ID? = nil) {
+        resolvedTab(id: tabID)?.clearFindSelection()
         findQuery = ""
         findMatched = nil
     }
 
-    /// Finds `query` in the active page and remembers it, so find next and previous can repeat it.
-    func find(_ query: String, backwards: Bool = false) {
+    /// Finds `query` in `tabID` (or the active page) and remembers it, so find next and previous can repeat it.
+    func find(_ query: String, backwards: Bool = false, tabID: BrowserTab.ID? = nil) {
         findQuery = query
         guard !query.isEmpty else {
             findMatched = nil
-            activeTab?.clearFindSelection()
+            resolvedTab(id: tabID)?.clearFindSelection()
             return
         }
-        findInActivePage(query, backwards: backwards) { [weak self] matched in
+        findInActivePage(query, backwards: backwards, tabID: tabID) { [weak self] matched in
             guard self?.findQuery == query else { return }
             self?.findMatched = matched
         }
     }
 
-    func findAgain(backwards: Bool) {
-        find(findQuery, backwards: backwards)
+    func findAgain(backwards: Bool, tabID: BrowserTab.ID? = nil) {
+        find(findQuery, backwards: backwards, tabID: tabID)
     }
 
     /// Asks the find fields to take the keyboard.
@@ -933,15 +907,24 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     /// Starts typing an address: in `.navigate` mode for the page showing, or `.newTab` mode for a new tab.
     func beginAddress(_ mode: AddressEditing.Mode, text: String) {
-        address = AddressEditing(isEditing: true, mode: mode, text: text, focus: address.focus + 1)
+        address = AddressEditing(isEditing: true, mode: mode, text: text, focus: address.focus + 1, tabID: selectedTabID)
         clearListSelection()
     }
 
     func typeAddress(_ text: String) {
-        guard address.text != text || !address.isEditing else { return }
+        guard address.text != text || !address.isEditing || address.preview != nil else { return }
+        if !address.isEditing { address.tabID = selectedTabID }
         address.isEditing = true
         address.text = text
+        address.preview = nil
         clearListSelection()
+    }
+
+    /// Shows `text` in the address field without changing what's typed, so lists that filter by the
+    /// address keep their rows. Nil shows what's typed again. Typing carries on from the shown text.
+    func previewAddress(_ text: String?) {
+        guard address.isEditing, address.preview != text else { return }
+        address.preview = text
     }
 
     func endAddress() {
@@ -979,7 +962,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     /// Opens what was typed: a new tab in `.newTab` mode, else in the page showing.
     func submitAddress(_ text: String?) {
-        let typed = (text ?? address.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = (text ?? address.shown).trimmingCharacters(in: .whitespacesAndNewlines)
         let mode = address.mode
         endAddress()
         guard !typed.isEmpty else { return }
@@ -1241,7 +1224,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                     self?.historyRefreshTask = nil
                 }
             }
-            let snapshot = await persistence.loadHistorySnapshot(limit: limit)
+            let snapshot = await AddonServiceBridge.loadHistorySnapshot(limit: limit, fallback: persistence)
             let decodedFavicons = await Task.detached(priority: .userInitiated) {
                 Self.decodeFaviconCGImages(snapshot.faviconsByOrigin)
             }.value
@@ -1355,36 +1338,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         toasts.removeAll()
     }
 
-    private static func normalizeHexColor(_ hex: String?) -> String? {
-        guard let raw = hex?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        let candidate = raw.hasPrefix("#") ? raw : "#\(raw)"
-        return NSColor(hexString: candidate) != nil ? candidate.uppercased() : nil
-    }
-
-    func setCustomAccentColorHex(_ hex: String?) {
-        let normalized = Self.normalizeHexColor(hex)
-        guard customAccentColorHex != normalized else {
-            return
-        }
-
-        customAccentColorHex = normalized
-    }
-
-    func setTabAccentColorHex(_ hex: String?, for tabID: BrowserTab.ID) {
-        let normalized = Self.normalizeHexColor(hex)
-        guard tabAccentColorHexByTabID[tabID] != normalized else {
-            return
-        }
-
-        if let normalized {
-            tabAccentColorHexByTabID[tabID] = normalized
-        } else {
-            tabAccentColorHexByTabID.removeValue(forKey: tabID)
-        }
-    }
-
     func setBezelStyle(_ style: BrowserBezelStyle) {
         let resolvedStyle = style.resolvedForCurrentOS
         guard bezelStyle != resolvedStyle else {
@@ -1393,7 +1346,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         bezelStyle = resolvedStyle
         Task { [persistence] in
-            await persistence.saveSetting(key: "bezelStyle", value: resolvedStyle.rawValue)
+            await AddonServiceBridge.saveSetting(key: "bezelStyle", value: resolvedStyle.rawValue, fallback: persistence)
         }
     }
 
@@ -1404,7 +1357,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         searchEngine = engine
         Task { [persistence] in
-            await persistence.saveSetting(key: "searchEngine", value: engine.rawValue)
+            await AddonServiceBridge.saveSetting(key: "searchEngine", value: engine.rawValue, fallback: persistence)
         }
     }
 
@@ -1527,7 +1480,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         databaseRevision &+= 1
         applySettings(databaseSettings)
         Task { [persistence] in
-            await persistence.saveSetting(key: k, value: value)
+            await AddonServiceBridge.saveSetting(key: k, value: value, fallback: persistence)
         }
     }
 
@@ -1547,7 +1500,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         passwordRefreshTask?.cancel()
         let generation = profileGeneration
         passwordRefreshTask = Task { @MainActor [weak self, persistence] in
-            let loaded = await persistence.loadLoginCredentials()
+            let loaded = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
             guard !Task.isCancelled, let self, self.profileGeneration == generation else { return }
             self.loginCredentials = loaded
             self.passwordsRevision &+= 1
@@ -1605,14 +1558,17 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             $0.id != id || $0.normalizedOrigin != record.normalizedOrigin || $0.username != record.username
         }.map(\.id))
         let generation = profileGeneration
+        let profileID = activeProfileID
         Task { @MainActor [weak self, persistence] in
-            let failure = await persistence.saveLoginCredential(record, password: password, replacing: staleIDs)
+            let failure = await AddonServiceBridge.saveLoginCredential(
+                record, password: password, replacing: staleIDs, profileID: profileID, fallback: persistence
+            )
             guard let self, self.profileGeneration == generation else { return }
             if let failure {
                 self.passwordLastError = "Couldn't save the password: \(failure)"
                 self.passwordsRevision &+= 1
             }
-            let refreshed = await persistence.loadLoginCredentials()
+            let refreshed = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
             guard self.profileGeneration == generation else { return }
             self.loginCredentials = refreshed
             self.passwordsRevision &+= 1
@@ -1622,7 +1578,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// The saved password for a login, read from the database.
     func loginPassword(id: UUID) async -> String? {
         let generation = profileGeneration
-        let password = await persistence.loginPassword(id: id)
+        let password = await AddonServiceBridge.loginPassword(id: id, profileID: activeProfileID, fallback: persistence)
         guard profileGeneration == generation else { return nil }
         if password == nil {
             passwordLastError = "This login's password couldn't be read."
@@ -1637,7 +1593,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             passwordsRevision &+= 1
         }
         Task { [persistence] in
-            await persistence.markLoginCredentialUsed(id: id)
+            await AddonServiceBridge.markLoginCredentialUsed(id: id, fallback: persistence)
         }
     }
 
@@ -1698,9 +1654,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         let generation = profileGeneration
         Task { @MainActor [weak self, persistence] in
-            _ = await persistence.deleteLoginCredential(id: id)
+            _ = await AddonServiceBridge.deleteLoginCredential(id: id, fallback: persistence)
             guard let self, self.profileGeneration == generation else { return }
-            let refreshed = await persistence.loadLoginCredentials()
+            let refreshed = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
             guard self.profileGeneration == generation else { return }
             self.loginCredentials = refreshed
             self.passwordsRevision &+= 1
@@ -2101,11 +2057,44 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let liveSessionIDs = BrowserWindowCoordinator.shared.liveSessionIDs
         startupLoadTask?.cancel()
         startupLoadTask = Task { [weak self, persistence] in
-            let startupData = await persistence.loadStartupData(
+            // Ensure unified Addons/ folder and service add-ons have initialized before startup reads.
+            _ = LayoutStore.shared
+            await AddonRuntime.shared.waitUntilReady()
+            var startupData = await persistence.loadStartupData(
                 sessionID: sessionID,
                 liveDownloadIDs: liveDownloadIDs,
                 liveSessionIDs: liveSessionIDs
             )
+            if let addonSettings = await AddonServiceBridge.loadSettings() {
+                startupData.settings = addonSettings
+            }
+            if let addonPerms = await AddonServiceBridge.loadMediaPermissions() {
+                startupData.mediaPermissionDecisions = addonPerms
+            }
+            if let addonDownloads = await AddonServiceBridge.loadDownloads(
+                limit: 50, liveDownloadIDs: liveDownloadIDs, recoverInterrupted: true
+            ) {
+                startupData.downloads = addonDownloads
+            }
+            if AddonRuntime.shared.hasProvider(for: "bookmarks") {
+                startupData.bookmarks = await AddonServiceBridge.loadBookmarks(fallback: persistence)
+            }
+            if AddonRuntime.shared.hasProvider(for: "passwords") {
+                startupData.loginCredentials = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
+                startupData.neverSaveOrigins = await AddonServiceBridge.loadNeverSaveOrigins(fallback: persistence)
+            }
+            if AddonRuntime.shared.hasProvider(for: "passkeys") {
+                startupData.passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
+            }
+            if let addonSession = await AddonServiceBridge.loadSession(sessionID: sessionID) {
+                startupData.session = addonSession
+            }
+            // Pruning after a profile switch would delete the new profile's sessions.
+            guard !Task.isCancelled,
+                  let current = self,
+                  current.profileGeneration == generation,
+                  current.activeProfileID == loadingProfileID else { return }
+            await AddonServiceBridge.pruneSessions(keeping: liveSessionIDs.union([BrowserDatabase.defaultSessionID, sessionID]))
             guard !Task.isCancelled,
                   let self,
                   self.profileGeneration == generation,
@@ -2482,6 +2471,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             self?.askForLogin(challenge, in: tab, answer: answer) ?? false
         }
         tab.onNavigationDidCommit = { [weak self] tab in
+            if tab.id == self?.selectedTabID { self?.activePageCommits &+= 1 }
             self?.pageContentRuntime.cancelPasskeys(tabID: tab.id)
             self?.hidePageContentOverlays(tabID: tab.id)
             self?.pageContentRuntime.forgetFrames(tabID: tab.id)
@@ -2926,16 +2916,17 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
 
         Task { [persistence] in
-            await persistence.saveDownload(item)
+            await AddonServiceBridge.saveDownload(item, fallback: persistence)
         }
     }
 
     private func persistMediaPermissionDecision(originKey: String, kind: BrowserMediaDeviceKind, isAllowed: Bool) {
         Task { [persistence] in
-            await persistence.saveMediaPermissionDecision(
+            await AddonServiceBridge.saveMediaPermissionDecision(
                 origin: originKey,
                 deviceKind: kind.rawValue,
-                isAllowed: isAllowed
+                isAllowed: isAllowed,
+                fallback: persistence
             )
         }
     }
@@ -3012,19 +3003,19 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         persistSession()
     }
 
-    private func updateActiveTabZoom(_ update: (BrowserTab) -> Void) {
-        guard let activeTab else {
+    private func updateActiveTabZoom(tabID: BrowserTab.ID? = nil, _ update: (BrowserTab) -> Void) {
+        guard let targetTab = resolvedTab(id: tabID) else {
             return
         }
 
-        let previousZoom = activeTab.pageZoom
-        update(activeTab)
+        let previousZoom = targetTab.pageZoom
+        update(targetTab)
 
-        guard activeTab.pageZoom != previousZoom else {
+        guard targetTab.pageZoom != previousZoom else {
             return
         }
 
-        showZoomHUD(for: activeTab)
+        showZoomHUD(for: targetTab)
     }
 
     private func showZoomHUD(for tab: BrowserTab) {
@@ -3113,12 +3104,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 return
             }
 
-            let visitID = await persistence.recordHistoryVisit(
+            let visitID = await AddonServiceBridge.recordHistoryVisit(
                 url: url,
                 title: title,
                 tabID: tabID,
                 journeyID: treeRelationship.journeyID,
-                parentVisitID: treeRelationship.parentVisitID
+                parentVisitID: treeRelationship.parentVisitID,
+                fallback: persistence
             )
 
             await MainActor.run {
@@ -3197,10 +3189,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 return
             }
             let snapshot = self.sessionSnapshot()
-            await persistence.saveSession(
+            await AddonServiceBridge.saveSession(
                 sessionID: sessionID,
                 tabs: snapshot.tabs,
-                selectedTabID: snapshot.selectedTabID
+                selectedTabID: snapshot.selectedTabID,
+                fallback: persistence
             )
         }
     }
@@ -3237,10 +3230,14 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             guard let imageData = Self.encodeCompressedFaviconPNG(cgImage) else {
                 return
             }
-            await persistence.saveFavicon(
+            // Don't store one profile's favicon in another after a switch.
+            let stillCurrent = await MainActor.run { self?.profileGeneration == generation }
+            guard stillCurrent else { return }
+            await AddonServiceBridge.saveFavicon(
                 origin: origin,
                 pageURL: pageURL,
-                imageData: imageData
+                imageData: imageData,
+                fallback: persistence
             )
             await MainActor.run {
                 guard let self, self.profileGeneration == generation else { return }
@@ -3260,7 +3257,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             url: bookmark.url
         )
         Task { [persistence] in
-            await persistence.saveBookmark(storedBookmark)
+            await AddonServiceBridge.saveBookmark(storedBookmark, fallback: persistence)
         }
     }
 
@@ -3439,9 +3436,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             )
         }
         Task { [persistence] in
-            await persistence.deleteBookmarkAndReindex(
+            await AddonServiceBridge.deleteBookmarkAndReindex(
                 id: id,
-                remainingBookmarks: remainingBookmarks
+                remainingBookmarks: remainingBookmarks,
+                fallback: persistence
             )
         }
     }
@@ -3825,7 +3823,15 @@ struct AddressEditing: Equatable, Sendable {
 
     var isEditing = false
     var mode: Mode = .navigate
+    /// What's typed. Lists that filter by the address read this.
     var text = ""
+    /// Text an add-on shows in the field instead of what's typed, like the row the arrow keys are on.
+    var preview: String?
     /// Counts up each time editing starts, so the field showing it takes the keyboard.
     var focus = 0
+    /// The tab that was active when editing started.
+    var tabID: UUID?
+
+    /// What the address field shows.
+    var shown: String { preview ?? text }
 }
