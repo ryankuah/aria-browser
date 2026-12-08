@@ -38,6 +38,8 @@ struct LayoutEnvironment {
     var setLocal: (String, String, AnyJSON?) -> Void = { _, _, _ in }
     /// The image for a favicon token from the state, like a tab's `favicon`.
     var favicon: (String) -> NSImage? = { _ in nil }
+    /// Renders an embedded WebView primitive (`webview({ tab })`) keyed by stable tab ID.
+    var webView: ((String?, CGFloat) -> AnyView)? = nil
     var accent: Color = .accentColor
     /// What each kind of list shows, newest first where that matters, as `ListRows` makes them.
     var listItems: [ListSource: [AnyJSON]] = [:]
@@ -65,25 +67,42 @@ extension PanelEdge {
 
 /// How a component appears and disappears.
 enum ComponentMotion {
-    /// With `size`, a slide moves it by exactly its own width or height, so a panel docked at the window
-    /// edge comes in from off screen and a floating one travels the same distance wherever it sits.
-    static func transition(_ definition: ComponentDefinition?, edge: PanelEdge, size: CGSize? = nil) -> AnyTransition {
+    /// With `reveal`, the frame it's placed at in its parent's coordinates, a slide moves it in from one
+    /// edge of that frame and shows it only inside the frame, so it appears in place rather than travelling
+    /// across whatever sits next to it.
+    static func transition(_ definition: ComponentDefinition?, edge: PanelEdge, reveal frame: CGRect? = nil) -> AnyTransition {
         switch definition?.transition ?? .fade {
         case .none: .identity
         case .fade: .opacity
         case .scale: .opacity.combined(with: .scale(scale: 0.96))
         case .slide:
-            if let size {
-                .modifier(active: SlideOffset(offset: edge.offset(by: size)), identity: SlideOffset(offset: .zero))
+            if let frame {
+                reveal(from: edge, in: frame)
             } else {
                 .move(edge: edge.swiftUIEdge)
             }
         }
     }
 
-    private struct SlideOffset: ViewModifier {
+    /// Slides in from `edge`, visible only inside `frame` (in the parent's coordinates).
+    static func reveal(from edge: PanelEdge, in frame: CGRect) -> AnyTransition {
+        .modifier(active: SlideReveal(offset: edge.offset(by: frame.size), frame: frame),
+                  identity: SlideReveal(offset: .zero, frame: frame))
+    }
+
+    private struct SlideReveal: ViewModifier {
         let offset: CGSize
-        func body(content: Content) -> some View { content.offset(offset) }
+        let frame: CGRect
+        func body(content: Content) -> some View {
+            // The mask stays put while the content moves, so only the part inside the frame shows.
+            content
+                .offset(offset)
+                .mask {
+                    Rectangle()
+                        .frame(width: frame.width, height: frame.height)
+                        .position(x: frame.midX, y: frame.midY)
+                }
+        }
     }
 
     /// The edge a placed component slides in from: the one its file names, its hover edge,
@@ -182,7 +201,7 @@ struct LayoutWindowView: View {
                     PlacedNodeView(node: node, rect: rect, frames: frames, hidden: hidden, host: node.name,
                                    environment: environment, occludes: occludesWebView)
                         .transition(ComponentMotion.transition(definition, edge: ComponentMotion.edge(definition, rect: rect, in: size),
-                                                               size: rect.size))
+                                                               reveal: rect))
                 }
             }
         }
@@ -281,7 +300,7 @@ struct PanelView: View {
                     PlacedNodeView(node: child, rect: local, frames: frames, hidden: hidden, host: host,
                                    environment: environment, occludes: occludes && style == "none")
                         .transition(ComponentMotion.transition(
-                            definition, edge: ComponentMotion.edge(definition, rect: local, in: frame.size), size: local.size))
+                            definition, edge: ComponentMotion.edge(definition, rect: local, in: frame.size), reveal: local))
                 }
             }
         }
@@ -365,7 +384,7 @@ struct ItemListView: View {
                          environment: environment, occludes: occludes && style == "none", list: context)
                     .position(x: rect.midX, y: rect.midY)
                     .transition(animates
-                        ? .asymmetric(insertion: .offset(edge.offset(by: rect.size)).combined(with: .opacity),
+                        ? .asymmetric(insertion: ComponentMotion.reveal(from: edge, in: rect).combined(with: .opacity),
                                       removal: .opacity.combined(with: .scale(scale: 0.96)))
                         : .identity)
             }
@@ -1439,6 +1458,32 @@ struct PieceView: View {
             PieceTextField(piece: piece, id: "\(node.key)/\(path)", component: node.name, host: host, environment: environment)
         case "dragRegion":
             WindowDragHandle().frame(maxWidth: .infinity, maxHeight: .infinity)
+        case "webview":
+            let radius = CGFloat(piece.cornerRadius ?? 0)
+            if environment.isPreview || environment.webView == nil {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+                    .overlay {
+                        VStack(spacing: 4) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(piece.tab ?? "Active WebView")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let renderWebView = environment.webView {
+                renderWebView(piece.tab, radius)
+                    .id("piece-webview-\(piece.tab ?? "active")")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if let onFocus = piece.onFocus {
+                            environment.perform(onFocus, node.name, host, .userAction, piece.tab.map(AnyJSON.string))
+                        }
+                    })
+            }
         case "button":
             PieceButton(piece: piece, path: path, node: node, host: host, environment: environment)
         default:

@@ -155,7 +155,7 @@ extension BrowserState {
         next.defaultVideoSpeed = PageContentSettings.clampedSpeed(next.defaultVideoSpeed)
         guard next != pageContentSettings else { return }
         Task { [persistence] in
-            await persistence.saveSetting(key: PageContentSettings.settingKey, value: next.encoded)
+            await AddonServiceBridge.saveSetting(key: PageContentSettings.settingKey, value: next.encoded, fallback: persistence)
         }
         for browser in BrowserWindowCoordinator.shared.browsers where browser.activeProfileID == activeProfileID {
             browser.adoptPageContentSettings(next)
@@ -188,8 +188,8 @@ extension BrowserState {
     func refreshPageContentData() {
         let generation = profileGeneration
         Task { @MainActor [weak self, persistence] in
-            let passkeys = await persistence.loadPasskeys()
-            let never = await persistence.loadNeverSaveOrigins()
+            let passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
+            let never = await AddonServiceBridge.loadNeverSaveOrigins(fallback: persistence)
             guard let self, self.profileGeneration == generation else { return }
             self.passkeys = passkeys
             self.neverSaveOrigins = never
@@ -203,12 +203,12 @@ extension BrowserState {
         } else {
             neverSaveOrigins.removeAll { $0 == origin }
         }
-        Task { [persistence] in await persistence.setNeverSave(origin: origin, isNeverSaved) }
+        Task { [persistence] in await AddonServiceBridge.setNeverSave(origin: origin, isNeverSaved, fallback: persistence) }
     }
 
     func deletePasskey(id: String) {
         passkeys.removeAll { $0.id == id }
-        Task { [persistence] in await persistence.deletePasskey(id: id) }
+        Task { [persistence] in await AddonServiceBridge.deletePasskey(id: id, fallback: persistence) }
     }
 
     // MARK: - Autofill and video messages
@@ -476,7 +476,7 @@ extension BrowserState {
                 matching = cached.logins
             } else {
                 let generation = profileGeneration
-                matching = await persistence.loadLoginCredentials(forOrigin: origin)
+                matching = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: persistence)
                 guard profileGeneration == generation else { return [] }
                 pageContentRuntime.cachedOriginLogins = (origin, matching)
             }
@@ -509,10 +509,12 @@ extension BrowserState {
     private func autofillLogin(id: UUID, origin: String) async -> (username: String, password: String)? {
         let generation = profileGeneration
         let store = persistence
-        let matching = await store.loadLoginCredentials(forOrigin: origin)
+        let profileID = activeProfileID
+        let matching = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: store)
         guard profileGeneration == generation, pageContentSettings.fillsPasswords,
               let login = matching.first(where: { $0.id == id }),
-              let password = await store.loginPassword(id: id), profileGeneration == generation else { return nil }
+              let password = await AddonServiceBridge.loginPassword(id: id, profileID: profileID, fallback: store),
+              profileGeneration == generation else { return nil }
         markLoginCredentialUsed(id: id)
         return (login.username, password)
     }
@@ -531,13 +533,14 @@ extension BrowserState {
         let window = tab.webView.window
         let generation = profileGeneration
 
+        let profileID = activeProfileID
         Task { @MainActor [weak self, persistence] in
-            let onSite = await persistence.loadLoginCredentials(forOrigin: origin)
+            let onSite = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: persistence)
             let saved = onSite.first { $0.username == username }
                 ?? onSite.first { $0.username.lowercased() == username.lowercased() }
             // An update keeps the saved login's own spelling, so it changes that login instead of adding another.
             let savedUsername = saved?.username ?? username
-            if let saved, await persistence.loginPassword(id: saved.id) == password { return }
+            if let saved, await AddonServiceBridge.loginPassword(id: saved.id, profileID: profileID, fallback: persistence) == password { return }
             guard let self, self.profileGeneration == generation else { return }
 
             let isUpdate = saved != nil
@@ -665,7 +668,7 @@ extension BrowserState {
             } else if !isConditional {
                 await self.choosePasskey(requestKey: key, tab: tab)
             } else {
-                self.passkeys = await self.persistence.loadPasskeys()
+                self.passkeys = await AddonServiceBridge.loadPasskeys(fallback: self.persistence)
             }
         }
     }
@@ -688,7 +691,7 @@ extension BrowserState {
         let displayName = String(((body["userDisplayName"] as? String) ?? "").prefix(256))
         let exclude = Set((body["exclude"] as? [String]) ?? [])
 
-        let stored = await persistence.loadPasskeys()
+        let stored = await AddonServiceBridge.loadPasskeys(fallback: persistence)
         if stored.contains(where: { $0.rpID == request.rpID && exclude.contains($0.id) }) {
             return fail("InvalidStateError", "A passkey for this account is already saved in Aria.")
         }
@@ -719,10 +722,10 @@ extension BrowserState {
             createdAt: Date(),
             lastUsedAt: nil
         )
-        if let failure = await persistence.savePasskey(passkey, privateKey: privateKey.rawRepresentation) {
+        if let failure = await AddonServiceBridge.savePasskey(passkey, privateKey: privateKey.rawRepresentation, profileID: activeProfileID, fallback: persistence) {
             return fail("UnknownError", "Aria couldn't save the passkey: \(failure)")
         }
-        passkeys = await persistence.loadPasskeys()
+        passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
         pageContentRuntime.finish(key, ["credential": WebAuthn.registration(
             credentialID: credentialID,
             key: privateKey,
@@ -737,7 +740,7 @@ extension BrowserState {
     /// Picks which saved passkey signs in, asking when there's more than one, then signs in with it.
     private func choosePasskey(requestKey key: String, tab: BrowserTab) async {
         guard let request = pageContentRuntime.passkeyRequests[key] else { return }
-        let stored = await persistence.loadPasskeys()
+        let stored = await AddonServiceBridge.loadPasskeys(fallback: persistence)
         passkeys = stored
         let candidates = stored.filter { $0.rpID == request.rpID && (request.allow.isEmpty || request.allow.contains($0.id)) }
         guard !candidates.isEmpty else {
@@ -792,7 +795,7 @@ extension BrowserState {
               pageContentRuntime.passkeyRequests[key] != nil else {
             return pageContentRuntime.finish(key, PageContentErrors.notAllowed)
         }
-        guard let raw = await persistence.passkeyPrivateKey(id: passkey.id),
+        guard let raw = await AddonServiceBridge.passkeyPrivateKey(id: passkey.id, profileID: activeProfileID, fallback: persistence),
               pageContentRuntime.passkeyRequests[key] != nil,
               let privateKey = try? P256.Signing.PrivateKey(rawRepresentation: raw),
               let assertion = try? WebAuthn.assertion(
@@ -806,7 +809,7 @@ extension BrowserState {
               ) else {
             return pageContentRuntime.finish(key, PageContentErrors.error("UnknownError", "This passkey couldn't be read."))
         }
-        await persistence.markPasskeyUsed(id: passkey.id, signCount: 0)
+        await AddonServiceBridge.markPasskeyUsed(id: passkey.id, signCount: 0, fallback: persistence)
         if let index = passkeys.firstIndex(where: { $0.id == passkey.id }) { passkeys[index].lastUsedAt = Date() }
         pageContentRuntime.finish(key, ["credential": assertion])
     }
@@ -875,7 +878,7 @@ extension BrowserState {
         case .failure(let error):
             return .failure(error)
         case .success(let entries):
-            let added = await persistence.saveLoginCredentialsBatch(entries)
+            let added = await AddonServiceBridge.saveLoginCredentialsBatch(entries, profileID: activeProfileID, fallback: persistence)
             guard profileGeneration == generation else { return .failure(.interrupted) }
             refreshLoginCredentials()
             return .success(added)

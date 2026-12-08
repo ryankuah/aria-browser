@@ -136,7 +136,8 @@ final class AriaSDK {
 
     // MARK: State Assembly
 
-    func state(for browser: BrowserState, isDefaultBrowser: Bool, uses: Set<String>, includeHistoryData: Bool = true) -> RuntimeState {
+    func state(for browser: BrowserState, isDefaultBrowser: Bool, isDark: Bool, uses: Set<String>,
+               includeHistoryData: Bool = true) -> RuntimeState {
         let tab = browser.activeTab
         let base: [String: AnyJSON] = [
             "tabCount": AnyJSON(browser.tabs.count),
@@ -149,9 +150,10 @@ final class AriaSDK {
             "host": AnyJSON(tab?.url?.host ?? ""),
             "title": AnyJSON(tab?.displayTitle ?? ""),
             "isFullscreen": AnyJSON(browser.isElementFullscreenActive),
+            // The system's: Aria follows macOS for light and dark mode and the accent color.
             "appearance": [
-                "dark": AnyJSON(!browser.accentPrefersDarkForeground),
-                "accent": AnyJSON(browser.accentColorHex),
+                "dark": AnyJSON(isDark),
+                "accent": AnyJSON(NSColor.controlAccentColor.hexString),
             ],
         ]
 
@@ -603,25 +605,29 @@ final class AriaSDK {
 
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
             let text = arg?.string ?? ""
+            let targetTabID = (arg?["tabId"]?.string ?? arg?.string).flatMap(UUID.init(uuidString:))
             switch name {
-            case "back": browser.goBack()
-            case "forward": browser.goForward()
-            case "reload": browser.reloadOrStop()
-            case "stop": if browser.activeTab?.isLoading == true { browser.reloadOrStop() }
-            case "retry": browser.retryActivePageFailure()
-            case "zoomIn": browser.zoomInActiveTab()
-            case "zoomOut": browser.zoomOutActiveTab()
-            case "resetZoom": browser.resetActiveTabZoom()
-            case "copyLink": browser.copyActivePageLink()
+            case "back": browser.goBack(tabID: targetTabID)
+            case "forward": browser.goForward(tabID: targetTabID)
+            case "reload": browser.reloadOrStop(tabID: targetTabID)
+            case "stop":
+                let target = targetTabID.flatMap { id in browser.tabs.first { $0.id == id } } ?? browser.activeTab
+                if target?.isLoading == true { browser.reloadOrStop(tabID: target?.id) }
+            case "retry": browser.retryActivePageFailure(tabID: targetTabID)
+            case "zoomIn": browser.zoomInActiveTab(tabID: targetTabID)
+            case "zoomOut": browser.zoomOutActiveTab(tabID: targetTabID)
+            case "resetZoom": browser.resetActiveTabZoom(tabID: targetTabID)
+            case "copyLink": browser.copyActivePageLink(tabID: targetTabID)
             case "togglePermission":
                 if let kind = BrowserMediaDeviceKind(rawValue: text) {
                     browser.toggleActivePageMediaPermission(kind)
                 }
             case "find":
-                browser.find(arg?["query"]?.string ?? text, backwards: arg?["backwards"]?.bool ?? false)
-            case "findNext": browser.findAgain(backwards: false)
-            case "findPrevious": browser.findAgain(backwards: true)
-            case "clearFind": browser.clearActiveFindSelection()
+                let findTabID = arg?["tabId"]?.string.flatMap(UUID.init(uuidString:))
+                browser.find(arg?["query"]?.string ?? text, backwards: arg?["backwards"]?.bool ?? false, tabID: findTabID)
+            case "findNext": browser.findAgain(backwards: false, tabID: targetTabID)
+            case "findPrevious": browser.findAgain(backwards: true, tabID: targetTabID)
+            case "clearFind": browser.clearActiveFindSelection(tabID: targetTabID)
             case "evalPage":
                 let code = arg?["code"]?.string ?? text
                 let tabID = arg?["tabId"]?.string.flatMap(UUID.init(uuidString:))
@@ -999,13 +1005,9 @@ final class AriaSDK {
     @MainActor
     enum Window {
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
-            guard name == "setAccent" else { return false }
-            if let tabIDString = arg?["tabId"]?.string, let tabID = UUID(uuidString: tabIDString) {
-                browser.setTabAccentColorHex(arg?["color"]?.string, for: tabID)
-            } else {
-                browser.setCustomAccentColorHex(arg?["color"]?.string ?? arg?.string)
-            }
-            return true
+            // Aria follows the system's appearance and accent color, so this no longer does anything.
+            // It's still accepted so add-ons written for older versions don't fail.
+            name == "setAccent"
         }
     }
 
@@ -1017,14 +1019,19 @@ final class AriaSDK {
             return [
                 "editing": AnyJSON(address.isEditing),
                 "mode": AnyJSON(address.mode.rawValue),
-                "text": AnyJSON(address.text),
+                // What the field shows; `query` is what was typed, which lists filter by.
+                "text": AnyJSON(address.shown),
+                "query": AnyJSON(address.text),
                 "focus": AnyJSON(address.focus),
+                // The tab that was active when editing started.
+                "tabId": AnyJSON(address.tabID?.uuidString),
             ]
         }
 
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
             switch name {
             case "typeAddress": browser.typeAddress(arg?.string ?? "")
+            case "previewAddress": browser.previewAddress(arg?.string)
             default: return false
             }
             return true

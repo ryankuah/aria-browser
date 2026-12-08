@@ -388,6 +388,7 @@ final class ProfileStore: ObservableObject {
         activeProfileID = target.id
         try? persistManifest()
 
+        AddonRuntime.shared.switchProfile(profileID: target.id, directory: targetDir, browserDatabaseURL: databaseURL(for: target))
         LayoutStore.shared.switchDirectory(to: targetDir)
         KeybindStore.shared.switchDirectory(to: targetDir)
     }
@@ -439,7 +440,7 @@ final class ProfileStore: ObservableObject {
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             if let sourceProfile {
                 let sourceDir = directory(for: sourceProfile)
-                for item in ["ui-config.json", "Components", "keybinds.json", "aria.d.ts"] {
+                for item in ["ui-config.json", "Addons", "Components", "addons-state.json", "keybinds.json", "aria.d.ts"] {
                     let src = sourceDir.appendingPathComponent(item)
                     let dst = stagingDir.appendingPathComponent(item)
                     if fm.fileExists(atPath: src.path) {

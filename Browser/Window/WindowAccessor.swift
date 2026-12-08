@@ -72,7 +72,6 @@ struct WindowAccessor: NSViewRepresentable {
     static func configureBrowserWindow(
         _ window: NSWindow,
         bezelStyle: BrowserBezelStyle,
-        accentColor: NSColor,
         hidesStandardWindowButtons: Bool = false
     ) {
         if window.titleVisibility != .hidden {
@@ -101,13 +100,14 @@ struct WindowAccessor: NSViewRepresentable {
             }
             window.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
         case .simple:
-            if window.backgroundColor != accentColor {
-                window.backgroundColor = accentColor
+            // The system's window color, which follows light and dark mode by itself.
+            if window.backgroundColor != .windowBackgroundColor {
+                window.backgroundColor = .windowBackgroundColor
             }
             if !window.isOpaque {
                 window.isOpaque = true
             }
-            window.contentView?.layer?.backgroundColor = accentColor.cgColor
+            window.contentView?.layer?.backgroundColor = nil
         }
 
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {

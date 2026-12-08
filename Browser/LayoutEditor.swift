@@ -141,20 +141,65 @@ struct LayoutEditor: View {
         return node.holdsChildren
     }
 
+    private func registeredAnchorInfo(for anchor: PanelSettings.PageAnchor) -> AddonPageAnchor? {
+        AddonRuntime.shared.registeredAnchors.first { $0.id == anchor.rawValue }
+    }
+
+    private func availablePageAnchors() -> [AddonPageAnchor] {
+        var byID: [String: AddonPageAnchor] = [
+            "page": AddonPageAnchor(
+                id: "page",
+                title: "Page Overlay",
+                icon: "rectangle.on.rectangle",
+                summary: "Pinned over web pages inside the WebView.",
+                addonName: "Kernel"
+            ),
+            "field": AddonPageAnchor(
+                id: "field",
+                title: "Autofill",
+                icon: "key",
+                summary: "It hangs under the field being typed in. Double-click a row to move its parts.",
+                addonName: "AutofillDetector"
+            ),
+            "video": AddonPageAnchor(
+                id: "video",
+                title: "Video Control",
+                icon: "play.rectangle",
+                summary: "It keeps to the video’s nearest corner. Double-click a row to move its parts.",
+                addonName: "VideoDetector"
+            ),
+        ]
+        for anchor in AddonRuntime.shared.registeredAnchors {
+            byID[anchor.id] = anchor
+        }
+        return byID.values.sorted { lhs, rhs in
+            let order = ["field", "video", "page"]
+            let li = order.firstIndex(of: lhs.id) ?? Int.max
+            let ri = order.firstIndex(of: rhs.id) ?? Int.max
+            return li != ri ? li < ri : lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
     private func pagePanelTitle(_ node: LayoutNode) -> String {
         if !node.settings.title.isEmpty && node.settings.title != "Panel" { return node.settings.title }
-        switch PageContentLayout.anchor(of: node) {
+        let anchor = PageContentLayout.anchor(of: node)
+        if let registered = registeredAnchorInfo(for: anchor) { return registered.title }
+        switch anchor {
         case .field: return "Autofill"
         case .video: return "Video Control"
         case .page: return "Page Overlay"
+        default: return anchor.rawValue.capitalized
         }
     }
 
     private func pagePanelIcon(_ node: LayoutNode) -> String {
-        switch PageContentLayout.anchor(of: node) {
+        let anchor = PageContentLayout.anchor(of: node)
+        if let registered = registeredAnchorInfo(for: anchor) { return registered.icon }
+        switch anchor {
         case .field: return "key"
         case .video: return "play.rectangle"
         case .page: return "rectangle.on.rectangle"
+        default: return "rectangle.on.rectangle"
         }
     }
 
@@ -253,8 +298,17 @@ struct LayoutEditor: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .background(LayoutEditorShortcuts(handle: handleShortcut))
         .sheet(isPresented: $showsStyles) {
-            BrowserOnboardingView(profile: profile, isSwitchingExisting: true, onApply: chooseStyle,
-                                  onStartBlank: {}, onDismiss: { showsStyles = false })
+            BrowserOnboardingView(
+                profile: profile,
+                isSwitchingExisting: true,
+                features: AddonCatalogStore.shared.catalog?.features ?? [],
+                styles: store.styles,
+                initialFeatures: Set(store.currentFeatures),
+                initialStyleID: store.currentStyleID,
+                onApply: applySetup,
+                onStartBlank: {},
+                onDismiss: { showsStyles = false }
+            )
                 .frame(minWidth: 680, idealWidth: 760, minHeight: 500, idealHeight: 540)
         }
         .coordinateSpace(name: EditorRegion.space)
@@ -388,7 +442,7 @@ struct LayoutEditor: View {
                     .help("Redo (⇧⌘Z)")
             }
             .fixedSize()
-            Button("Layout Style…") { showsStyles = true }
+            Button("Features & Layout…") { showsStyles = true }
             Menu {
                 Button("Start From Empty") {
                     draft.root = []
@@ -396,23 +450,10 @@ struct LayoutEditor: View {
                     select(nil)
                 }
                 Divider()
-                Button("Open Components Folder") { NSWorkspace.shared.open(store.componentsURL) }
-                Button("Reload Components") {
+                Button("Open Add-ons Folder") { NSWorkspace.shared.open(store.addonsURL) }
+                Button("Reload Add-ons") {
                     store.reloadConfigIfErrored()
                     store.reloadComponents()
-                }
-                let missing = store.missingBundledFiles
-                if !missing.isEmpty {
-                    Menu("Restore Bundled File") {
-                        ForEach(missing, id: \.self) { file in
-                            Button(file) {
-                                do {
-                                    try store.installComponents(named: [file])
-                                    store.reloadComponents()
-                                } catch { saveError = error.localizedDescription }
-                            }
-                        }
-                    }
                 }
                 if !store.componentErrors.isEmpty {
                     Menu("\(store.componentErrors.count) not loaded") {
@@ -850,10 +891,15 @@ struct LayoutEditor: View {
             return "What Aria shows over pages, on an example page. Drag to place them; double-click one to change its rows."
         }
         if let focus, let node = draft.node(focus), isPagePanel(node) {
-            switch PageContentLayout.anchor(of: node) {
+            let anchor = PageContentLayout.anchor(of: node)
+            if let registered = registeredAnchorInfo(for: anchor), !registered.summary.isEmpty {
+                return registered.summary
+            }
+            switch anchor {
             case .video: return "It keeps to the video’s nearest corner. Double-click a row to move its parts."
             case .field: return "It hangs under the field being typed in. Double-click a row to move its parts."
             case .page: return "It stays pinned over web pages. Drag components from above into it."
+            default: return "Anchored to “\(anchor.rawValue)” elements detected by an add-on."
             }
         }
         if let focus, let panel = draft.node(focus), panel.isList {
@@ -1774,13 +1820,30 @@ struct LayoutEditor: View {
     private func pagePanelInspector(_ node: LayoutNode) -> some View {
         let anchor = PageContentLayout.anchor(of: node)
         let isVideo = anchor == .video
-        Text(anchor == .video
-             ? "Shows over a video while the pointer is on it, as far from the video’s nearest corner as here."
-             : anchor == .field
-                ? "Shows under a sign-in field while it’s being typed in, with saved logins and passkeys for the site."
-                : "Pinned over web pages inside the WebView.")
+        let registeredSummary = registeredAnchorInfo(for: anchor)?.summary
+        let allAnchors = availablePageAnchors()
+        Text(registeredSummary?.isEmpty == false ? registeredSummary!
+             : anchor == .video
+                ? "Shows over a video while the pointer is on it, as far from the video’s nearest corner as here."
+                : anchor == .field
+                    ? "Shows under a sign-in field while it’s being typed in, with saved logins and passkeys for the site."
+                    : anchor == .page
+                        ? "Pinned over web pages inside the WebView."
+                        : "Anchored to “\(anchor.rawValue)” elements registered by an add-on.")
             .font(.callout).foregroundStyle(.secondary)
-        if anchor != .page, let rect = pageRect(of: node.id) {
+        if allAnchors.count > 1 {
+            Picker("Anchor", selection: Binding(
+                get: { anchor.rawValue },
+                set: { nextID in
+                    updatePanel(node.id) { $0.anchor = PanelSettings.PageAnchor(rawValue: nextID) }
+                }
+            )) {
+                ForEach(allAnchors) { item in
+                    Text(item.title).tag(item.id)
+                }
+            }
+        }
+        if (anchor == .field || anchor == .video), let rect = pageRect(of: node.id) {
             let positions = pagePositions(for: node)
             Picker("Position", selection: Binding(
                 get: { pageAnchor(of: rect, video: isVideo) },
@@ -2807,20 +2870,21 @@ struct LayoutEditor: View {
         if selection.map({ draft.node($0) == nil }) ?? false { select(nil) }
     }
 
-    private func chooseStyle(_ style: BrowserStylePreset) throws {
-        var preset = try store.layout(style)
-        if let web = preset.webView, !draft.pagePanels.isEmpty {
-            preset.update(web.id) { $0.children = draft.pagePanels }
-        }
-        try store.installComponents(for: preset)
-        if preset != store.document { store.backupConfigIfPresent() }
+    /// Re-runs setup over the current layout, keeping its page overlays, as one undoable change.
+    private func applySetup(_ choice: FeatureSetupChoice) async throws {
+        let (layout, _) = try await store.prepareFeatureSetup(
+            features: choice.features, styleID: choice.styleID, keepingPagePanelsFrom: draft
+        )
+        if layout != store.document { store.backupConfigIfPresent() }
         store.reloadComponents()
-        draft = preset
+        saveError = nil
+        draft = layout
         recordDraftChange(coalesce: false)
         resetLayerState()
         focus = nil
         select(nil)
-        saveError = nil
+        // A layout that couldn't be saved keeps the sheet open, showing why.
+        if let saveError { throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: saveError]) }
         showsStyles = false
     }
 }

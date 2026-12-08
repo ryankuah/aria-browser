@@ -1,0 +1,384 @@
+{
+  "features": [
+    {
+      "files": [
+        "Tabs.js",
+        "Session.js"
+      ],
+      "icon": "square.on.square",
+      "id": "tabs",
+      "recommended": true,
+      "summary": "Keep several pages open at once and bring them back when Aria relaunches.",
+      "title": "Tabs"
+    },
+    {
+      "files": [
+        "Suggestions.js"
+      ],
+      "icon": "text.magnifyingglass",
+      "id": "suggestions",
+      "recommended": true,
+      "summary": "Suggests open tabs, bookmarks and history as you type an address, and fills in the one you arrow to.",
+      "title": "Address Suggestions"
+    },
+    {
+      "files": [
+        "Bookmarks.js"
+      ],
+      "icon": "bookmark",
+      "id": "bookmarks",
+      "recommended": true,
+      "summary": "Save pages to a bookmark bar or grid.",
+      "title": "Bookmarks"
+    },
+    {
+      "files": [
+        "History.js",
+        "HistoryPage.js"
+      ],
+      "icon": "clock.arrow.circlepath",
+      "id": "history",
+      "recommended": true,
+      "summary": "Remember the pages you visit and browse them at browser://history.",
+      "title": "History"
+    },
+    {
+      "files": [
+        "Downloads.js"
+      ],
+      "icon": "arrow.down.circle",
+      "id": "downloads",
+      "recommended": true,
+      "summary": "A Downloads panel that shows progress, retries and finished files.",
+      "title": "Downloads"
+    },
+    {
+      "files": [
+        "Passwords.js",
+        "Passkeys.js",
+        "AutofillDetector.js",
+        "PasswordManager.js"
+      ],
+      "icon": "key",
+      "id": "passwords",
+      "recommended": true,
+      "summary": "Fill and save sign-ins, use passkeys, and manage logins at browser://passwords.",
+      "title": "Passwords & Passkeys"
+    },
+    {
+      "files": [
+        "VideoDetector.js"
+      ],
+      "icon": "play.rectangle",
+      "id": "video",
+      "recommended": false,
+      "summary": "Playback speed, skip and Picture in Picture controls over videos.",
+      "title": "Video Controls"
+    },
+    {
+      "files": [
+        "Storage.js",
+        "Settings.js"
+      ],
+      "icon": "externaldrive",
+      "id": "storage",
+      "recommended": true,
+      "summary": "Stores settings, history and bookmarks through add-ons you can edit or swap, such as for a cloud database. Without it Aria uses its built-in storage.",
+      "title": "Editable Storage"
+    },
+    {
+      "files": [
+        "PageFailure.js"
+      ],
+      "icon": "exclamationmark.triangle",
+      "id": "errorPages",
+      "recommended": true,
+      "summary": "Explains why a page couldn’t load and offers to try again.",
+      "title": "Error Pages"
+    },
+    {
+      "files": [
+        "Console.js"
+      ],
+      "icon": "terminal",
+      "id": "console",
+      "recommended": false,
+      "summary": "Shows each page’s console messages in an overlay (⌥⌘J).",
+      "title": "Developer Console"
+    }
+  ],
+  "files": [
+    {
+      "addonName": "AutofillDetector",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "AutofillDetector.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "autofillDetector": "1.0.0"
+      },
+      "requires": {},
+      "sha256": "9fb71e2cd6519c6ff1c4de69ab22a66adcd4613b253cc09bb1ce8e88fec07202",
+      "size": 11462,
+      "title": "Autofill Page Detector",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Bookmarks",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Bookmarks.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "bookmarks": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "2b7f679a0171e521d2e99e4ed93f61064cdaa4cf058024e1f5123725a928a9a0",
+      "size": 2607,
+      "title": "Bookmarks Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Console",
+      "kind": "component",
+      "minAppVersion": "1.8.0",
+      "name": "Console.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "a1a97ae9aba671b3262034d18dd702b23088ef6d0095bbe08229cc50d407d220",
+      "size": 2329,
+      "title": "Console",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Downloads",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Downloads.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "downloads": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "a428c4f02c33fd448908a6b53103cc251d4fe55e57529e6fbe079cd011382df0",
+      "size": 3095,
+      "title": "Downloads Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "History",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "History.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "history": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "24fb2d9be26fabc3b83684f7ac8f29e69d0335fc76351e87481f86969a92a053",
+      "size": 9246,
+      "title": "History Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "HistoryPage",
+      "kind": "component",
+      "minAppVersion": "1.8.0",
+      "name": "HistoryPage.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "c289bd11920b73d949d971847fec6bbefa17782f87cda8fee179e743d789db19",
+      "size": 9519,
+      "title": "History",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "PageFailure",
+      "kind": "component",
+      "minAppVersion": "1.8.0",
+      "name": "PageFailure.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "c1c3b662a8d5347b62b6905060e852a306a5f19e70e0a8d90f206164f1712baa",
+      "size": 3651,
+      "title": "Page error",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Passkeys",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Passkeys.js",
+      "optionalRequires": {},
+      "permissions": [
+        "secrets"
+      ],
+      "provides": {
+        "passkeys": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "e6a642d6183ad803bfa210c80b8a7dd851273decec520c398b0e50b1daa15718",
+      "size": 5265,
+      "title": "Passkeys Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "PasswordManager",
+      "kind": "component",
+      "minAppVersion": "1.8.0",
+      "name": "PasswordManager.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "a48355dfd4fd254c5dfcf08e64a146c265b5296b8b3b80758c871d27ee490b9b",
+      "size": 9274,
+      "title": "Password manager",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Passwords",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Passwords.js",
+      "optionalRequires": {},
+      "permissions": [
+        "secrets"
+      ],
+      "provides": {
+        "passwords": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "5346c68b4ca7b49c8ea9e744dee9e542d3404da38d621c2d961d74c19c29a846",
+      "size": 8167,
+      "title": "Passwords Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Session",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Session.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "session": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "5060e8a6c16bbe37dd3efd6884bbc8cba47ce491391bb96df6c57e2b6e8361d0",
+      "size": 5340,
+      "title": "Session Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Settings",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Settings.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "settings": "1.0.0"
+      },
+      "requires": {
+        "storage": "^1"
+      },
+      "sha256": "114ffc240000187477050c37d3fa5ce2fd93b0b8e0d0d84a2a4a9f63e35d7058",
+      "size": 2829,
+      "title": "Settings Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Storage",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Storage.js",
+      "optionalRequires": {},
+      "permissions": [
+        "sqlite"
+      ],
+      "provides": {
+        "sql": "1.0.0",
+        "storage": "1.0.0"
+      },
+      "requires": {},
+      "sha256": "6f07928d0dc6473005e0d8de8228ce51ffe52f798b1d57b324e03728e4e5b88f",
+      "size": 31589,
+      "title": "SQLite Storage",
+      "version": "1.1.0"
+    },
+    {
+      "addonName": "Suggestions",
+      "kind": "component",
+      "minAppVersion": "1.8.0",
+      "name": "Suggestions.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "8fc5fbd4a8aa4ce9bbc81d837bbdffd0a83a608e892b5843de13582dfd52a82c",
+      "size": 10552,
+      "title": "Address suggestions",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Tabs",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "Tabs.js",
+      "optionalRequires": {
+        "storage": "^1"
+      },
+      "permissions": [],
+      "provides": {
+        "tabs": "1.0.0"
+      },
+      "requires": {
+        "session": "^1"
+      },
+      "sha256": "430b88711cc6c5f15386d62d8ef59f90018092c355840496203e384d49bf0916",
+      "size": 2819,
+      "title": "Tabs Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "VideoDetector",
+      "kind": "addon",
+      "minAppVersion": "1.8.0",
+      "name": "VideoDetector.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "videoDetector": "1.0.0"
+      },
+      "requires": {},
+      "sha256": "fedc5bea6b46cc0cb2e4baa9bbaf72705292b82c808b8183c45d2acaaad29489",
+      "size": 10273,
+      "title": "Video Page Detector",
+      "version": "1.0.0"
+    }
+  ],
+  "schema": 1
+}

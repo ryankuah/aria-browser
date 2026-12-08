@@ -1,0 +1,112 @@
+{
+  "schema": 1,
+  "minAppVersion": "1.8.0",
+  "features": [
+    {
+      "id": "tabs",
+      "title": "Tabs",
+      "icon": "square.on.square",
+      "summary": "Keep several pages open at once and bring them back when Aria relaunches.",
+      "files": [
+        "Tabs.js",
+        "Session.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "suggestions",
+      "title": "Address Suggestions",
+      "icon": "text.magnifyingglass",
+      "summary": "Suggests open tabs, bookmarks and history as you type an address, and fills in the one you arrow to.",
+      "files": [
+        "Suggestions.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "bookmarks",
+      "title": "Bookmarks",
+      "icon": "bookmark",
+      "summary": "Save pages to a bookmark bar or grid.",
+      "files": [
+        "Bookmarks.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "history",
+      "title": "History",
+      "icon": "clock.arrow.circlepath",
+      "summary": "Remember the pages you visit and browse them at browser://history.",
+      "files": [
+        "History.js",
+        "HistoryPage.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "downloads",
+      "title": "Downloads",
+      "icon": "arrow.down.circle",
+      "summary": "A Downloads panel that shows progress, retries and finished files.",
+      "files": [
+        "Downloads.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "passwords",
+      "title": "Passwords & Passkeys",
+      "icon": "key",
+      "summary": "Fill and save sign-ins, use passkeys, and manage logins at browser://passwords.",
+      "files": [
+        "Passwords.js",
+        "Passkeys.js",
+        "AutofillDetector.js",
+        "PasswordManager.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "video",
+      "title": "Video Controls",
+      "icon": "play.rectangle",
+      "summary": "Playback speed, skip and Picture in Picture controls over videos.",
+      "files": [
+        "VideoDetector.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "storage",
+      "title": "Editable Storage",
+      "icon": "externaldrive",
+      "summary": "Stores settings, history and bookmarks through add-ons you can edit or swap, such as for a cloud database. Without it Aria uses its built-in storage.",
+      "files": [
+        "Storage.js",
+        "Settings.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "errorPages",
+      "title": "Error Pages",
+      "icon": "exclamationmark.triangle",
+      "summary": "Explains why a page couldn’t load and offers to try again.",
+      "files": [
+        "PageFailure.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "console",
+      "title": "Developer Console",
+      "icon": "terminal",
+      "summary": "Shows each page’s console messages in an overlay (⌥⌘J).",
+      "files": [
+        "Console.js"
+      ],
+      "recommended": false
+    }
+  ]
+}

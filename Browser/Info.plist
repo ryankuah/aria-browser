@@ -56,6 +56,10 @@
 	<true/>
 	<key>SUAllowsAutomaticUpdates</key>
 	<false/>
+	<key>AriaAddonCatalogURL</key>
+	<string>https://raw.githubusercontent.com/ryankuah/aria-browser/main/Addons/</string>
+	<key>AriaAddonCatalogPublicKey</key>
+	<string>GhzLfnglSCNi+DYtLDpXNzI5QzmTIh+enwGMvY88ZPQ=</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Aria needs camera access for websites you allow.</string>
 	<key>NSMicrophoneUsageDescription</key>

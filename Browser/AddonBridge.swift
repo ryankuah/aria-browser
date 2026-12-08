@@ -5,8 +5,8 @@ import SwiftUI
 // All domain state builders, caching, favicon lookups, and command handlers live in AriaSDK.swift.
 
 extension BrowserState {
-    func addonState(isDefaultBrowser: Bool, uses: Set<String>, includeHistoryData: Bool = true) -> RuntimeState {
-        sdk.state(for: self, isDefaultBrowser: isDefaultBrowser, uses: uses, includeHistoryData: includeHistoryData)
+    func addonState(isDefaultBrowser: Bool, isDark: Bool, uses: Set<String>, includeHistoryData: Bool = true) -> RuntimeState {
+        sdk.state(for: self, isDefaultBrowser: isDefaultBrowser, isDark: isDark, uses: uses, includeHistoryData: includeHistoryData)
     }
 
     func addonFavicon(_ token: String) -> NSImage? {

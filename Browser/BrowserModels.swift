@@ -229,10 +229,6 @@ struct BrowserBookmark: Identifiable, Equatable {
     }
 }
 
-enum BrowserAppearance {
-    static let accentColorHex = "#000000"
-}
-
 struct BrowserHistoryVisit: Identifiable, Equatable {
     let id: Int64
     var title: String
@@ -441,18 +437,11 @@ extension NSColor {
         )
     }
 
-    var prefersDarkForeground: Bool {
+    /// The color as "#RRGGBB" in sRGB.
+    var hexString: String {
         let color = usingColorSpace(.sRGB) ?? self
-        func linearized(_ component: CGFloat) -> CGFloat {
-            component <= 0.03928
-                ? component / 12.92
-                : pow((component + 0.055) / 1.055, 2.4)
-        }
-
-        let luminance = (0.2126 * linearized(color.redComponent))
-            + (0.7152 * linearized(color.greenComponent))
-            + (0.0722 * linearized(color.blueComponent))
-        return luminance > 0.56
+        func byte(_ component: CGFloat) -> Int { Int((min(max(component, 0), 1) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", byte(color.redComponent), byte(color.greenComponent), byte(color.blueComponent))
     }
 }
 

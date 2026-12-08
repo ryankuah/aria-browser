@@ -48,6 +48,15 @@ enum ActionOrigin: Equatable, Sendable {
     case pageEvent
 }
 
+/// Browser events a component can answer in its file's `on`.
+enum ComponentEvent {
+    /// The active tab committed a navigation to another page. The event is `{ url, tabId }`.
+    static let pageChanged = "pageChanged"
+    /// Another tab became the active one. The event is `{ tabId }`.
+    static let tabChanged = "tabChanged"
+    static let allNames: Set<String> = [pageChanged, tabChanged]
+}
+
 /// How a component appears and disappears.
 enum ComponentTransition: String, Sendable {
     case fade, slide, scale, none
@@ -271,6 +280,12 @@ struct ComponentDefinition: Identifiable, Sendable {
     var roles: [ComponentRoleRule] = []
     /// Declarative editor preview state rules.
     var previews: [ComponentPreviewRule] = []
+    /// Handlers for browser events, like `pageChanged` or `tabChanged`, declared in the file's `on`.
+    var on: [String: PieceAction] = [:]
+    /// A provider's `highlight`: the arrow keys moved to a row, or off every row.
+    var onHighlight: PieceAction?
+    /// A basic control Aria draws itself (see `NativeControls`), unless a component file replaces it.
+    var isNative = false
     var id: String { type }
 
     /// Whether a placement with `props` fulfills `role`, using declared `roles` (with legacy fallback for
@@ -304,8 +319,9 @@ struct ComponentDefinition: Identifiable, Sendable {
         return []
     }
 
-    /// Drawn by Aria rather than a component file, so it never waits for a render.
-    var isBuiltIn: Bool { source == nil }
+    /// Drawn directly by the layout renderer rather than through a render, so it never waits for one.
+    /// Native controls render pieces like component files do, so they aren't built in in this sense.
+    var isBuiltIn: Bool { source == nil && !isNative }
     var naturalSize: CGSize { CGSize(width: width ?? 260, height: height ?? 420) }
     /// A component with nothing to open it is always open, unless its file says otherwise.
     /// Webpage components open as tabs, so they aren't always open on launch.
@@ -450,8 +466,10 @@ struct Piece: Decodable, Equatable, Sendable {
     /// A text field takes the keyboard whenever this changes.
     var focusKey: Double?
 
-    // Favicons, progress bars, switches and scroll areas.
+    // Favicons, progress bars, switches, scroll areas and embedded WebViews.
     var src: String?
+    var tab: String?
+    var url: String?
     var value: Double?
     var on = false
     var followEnd: String?
@@ -462,7 +480,7 @@ struct Piece: Decodable, Equatable, Sendable {
         case grow, enabled, active, badge, action, direction, popover, dropdown
         case minWidth, maxWidth, minHeight, maxHeight, color, background, hoverBackground, border, cornerRadius, opacity
         case hoverGroup, showOnHover, menu, drag, onDrop, weight, lineLimit, truncate, monospaced
-        case bind, placeholder, autofocus, selectAll, secure, onSubmit, onChange, onFocus, onBlur, onKey, focusKey, src, value, on, indicators, followEnd
+        case bind, placeholder, autofocus, selectAll, secure, onSubmit, onChange, onFocus, onBlur, onKey, focusKey, src, tab, url, value, on, indicators, followEnd
     }
 
     init(kind: String, children: [Piece] = []) {
@@ -524,6 +542,8 @@ struct Piece: Decodable, Equatable, Sendable {
         onKey = try c.decodeIfPresent([String: PieceAction].self, forKey: .onKey) ?? [:]
         focusKey = try c.decodeIfPresent(Double.self, forKey: .focusKey)
         src = try c.decodeIfPresent(String.self, forKey: .src)
+        tab = try c.decodeIfPresent(String.self, forKey: .tab)
+        url = try c.decodeIfPresent(String.self, forKey: .url)
         value = try c.decodeIfPresent(Double.self, forKey: .value)
         on = try c.decodeIfPresent(Bool.self, forKey: .on) ?? false
         followEnd = try c.decodeIfPresent(String.self, forKey: .followEnd)
@@ -791,6 +811,8 @@ enum ComponentCatalog {
         var hasItems: Bool?
         var select: PieceAction?
         var key: PieceAction?
+        var highlight: PieceAction?
+        var on: [String: PieceAction]?
 
         struct RoleSpec: Decodable {
             var role: String
@@ -972,6 +994,11 @@ enum ComponentCatalog {
         definition.handles = spec.handles ?? [:]
         definition.pageScripts = pageScripts
         definition.onPageEvent = spec.onPageEvent ?? [:]
+        let unknownEvents = Set((spec.on ?? [:]).keys).subtracting(ComponentEvent.allNames)
+        if let unknown = unknownEvents.sorted().first {
+            throw fail("on lists \"\(unknown)\"; it can list \(ComponentEvent.allNames.sorted().joined(separator: ", ")).")
+        }
+        definition.on = spec.on ?? [:]
         definition.onOpen = spec.onOpen
         definition.onClose = spec.onClose
         definition.transition = transition
@@ -1020,6 +1047,7 @@ enum ComponentCatalog {
                 samples: provides.samples ?? [:])
             definition.onSelect = spec.select
             definition.onKey = spec.key
+            definition.onHighlight = spec.highlight
         } else if spec.hasItems == true {
             throw fail("items needs provides, which says what kinds of row and fields it gives.")
         }
@@ -1069,6 +1097,9 @@ enum ComponentCatalog {
         definition.slideFrom = base.slideFrom
         definition.clickThrough = base.clickThrough
         definition.baseType = base.type
+        definition.isNative = base.isNative
+        // A native Field's close hook depends on what this placement is for.
+        if base.isNative, base.type == "Field" { definition.onClose = NativeControls.fieldOnClose(base.resolved(props)) }
         return definition
     }
 }

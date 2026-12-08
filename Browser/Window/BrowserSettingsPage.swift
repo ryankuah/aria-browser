@@ -12,6 +12,7 @@ struct BrowserSettingsPage: View {
     @ObservedObject var keybindStore: KeybindStore
     @ObservedObject var profileStore: ProfileStore
     @ObservedObject var defaultBrowser: DefaultBrowserController
+    @ObservedObject private var addonRuntime = AddonRuntime.shared
 
     let windowSize: CGSize
     let contentBounds: CGRect
@@ -116,6 +117,22 @@ struct BrowserSettingsPage: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(isSelected ? .white : .orange)
+                } else if section == .addons {
+                    let hasAddonIssue = addonRuntime.safeMode
+                        || addonRuntime.records.contains { !$0.status.isHealthy && $0.status != .disabled && $0.status != .standby($0.status.detail ?? "") }
+                        || !layoutStore.componentErrors.isEmpty
+                    if hasAddonIssue {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(isSelected ? .white : .orange)
+                    } else {
+                        Text("\(addonRuntime.records.count + layoutStore.userComponents.count)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(isSelected ? .white.opacity(0.9) : .secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(isSelected ? Color.white.opacity(0.22) : Color.primary.opacity(0.07)))
+                    }
                 } else if section == .profiles {
                     if profileStore.isManifestReadOnly {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -153,6 +170,11 @@ struct BrowserSettingsPage: View {
                 profileStore: profileStore,
                 defaultBrowser: defaultBrowser,
                 onSelectSection: selectSection
+            )
+        case .addons:
+            SettingsAddonsSection(
+                layoutStore: layoutStore,
+                addonRuntime: addonRuntime
             )
         case .layout:
             LayoutEditor(
@@ -447,18 +469,23 @@ struct ComponentFileMenu: View {
             Button("Edit Source…") { NSWorkspace.shared.open(source) }
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([source]) }
             Divider()
-            if store.bundledFiles.contains(source.lastPathComponent) {
-                Button("Restore Bundled Version…") { confirmingReset = true }
+            if AddonCatalogStore.shared.catalog?.file(named: source.lastPathComponent) != nil {
+                Button("Replace with Catalog Version…") { confirmingReset = true }
             }
             Button("Move File to Trash…", role: .destructive) { confirmingRemoval = true }
         }
         .fixedSize()
         .accessibilityLabel("Source file for \(source.deletingPathExtension().lastPathComponent)")
-        .alert("Restore the bundled version of \(source.lastPathComponent)?", isPresented: $confirmingReset) {
+        .alert("Replace \(source.lastPathComponent) with the catalog version?", isPresented: $confirmingReset) {
             Button("Cancel", role: .cancel) {}
-            Button("Restore", role: .destructive) {
-                do { try store.resetBundledComponent(named: source.lastPathComponent) }
-                catch { fileError = error.localizedDescription }
+            Button("Replace", role: .destructive) {
+                let name = source.lastPathComponent
+                guard let entry = AddonCatalogStore.shared.catalog?.file(named: name) else { return }
+                Task {
+                    let failures = await AddonCatalogStore.shared.install([entry], into: store.addonsURL, replacingExisting: true)
+                    fileError = failures[name]
+                    store.reloadComponents()
+                }
             }
         } message: { Text("This replaces your edits in this profile.") }
         .alert("Move \(source.lastPathComponent) to the Trash?", isPresented: $confirmingRemoval) {
@@ -806,7 +833,7 @@ private struct ProfileEditorSheet: View {
                     Text(mode == .create ? "New Profile" : "Edit Profile")
                         .font(.headline)
                     Text(mode == .create
-                         ? "Fresh profiles use the Arc layout. You can change the style in Layout."
+                         ? "A new profile asks which features and layout it should have the first time you open it."
                          : "Update this profile’s display name, icon, and accent color.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -77,13 +77,11 @@ struct BrowserChromeBackground: View {
     let cornerRadius: CGFloat
     var maskedCorners: CACornerMask = .all
     let effect: Effect
-    var accentColor: NSColor?
-    var accentTintAlpha: CGFloat = 0.44
 
     var body: some View {
         if bezelStyle.resolvedForCurrentOS == .simple {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(nsColor: accentColor ?? .black))
+                .fill(Color(nsColor: .windowBackgroundColor))
         } else {
             switch effect {
             case .liquidGlass(let style, let tintColor):
@@ -92,7 +90,7 @@ struct BrowserChromeBackground: View {
                         style: style,
                         cornerRadius: cornerRadius,
                         maskedCorners: maskedCorners,
-                        tintColor: accentColor?.withAlphaComponent(accentTintAlpha) ?? tintColor
+                        tintColor: tintColor
                     )
                 } else {
                     materialFallback
@@ -105,7 +103,7 @@ struct BrowserChromeBackground: View {
 
     @ViewBuilder
     private var materialFallback: some View {
-        let fill = accentColor ?? .windowBackgroundColor
+        let fill = NSColor.windowBackgroundColor
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if fill.alphaComponent >= 0.999 {
             shape.fill(Color(nsColor: fill))

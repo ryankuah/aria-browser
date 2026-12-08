@@ -1,0 +1,13 @@
+# Aria add-on catalog
+
+Installed copies of Aria download the files in this folder when someone picks a feature in setup or in **Settings → Add-ons**. They only accept them through `catalog.json`, which must be signed with the catalog key. Aria never updates a file on its own. It shows **Update available** and waits for the user.
+
+| File | What it is |
+| --- | --- |
+| `features.json` | The features setup offers and the files each one needs. Edit by hand. |
+| `catalog.json`, `catalog.json.sig` | Generated and signed. Each file's version, SHA-256, size, minimum Aria version, contracts and permissions. |
+| `*.js` | Service add-ons (`defineAddon`) and UI components (`defineComponent`). |
+
+After changing anything here, run `node scripts/addon-catalog.mjs build`, then `verify`, and commit the regenerated catalog and app snapshot along with your changes. See [the add-on architecture](../docs/addon-architecture.md#features-catalog--layout-styles-phase-8).
+
+Every add-on is optional. The basic controls (Button, Text, Field, Picker and Divider) are drawn natively by the app, so a profile with no add-ons still has a working window. A file here named after one of them replaces it.

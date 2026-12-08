@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "styles": [
+    {
+      "id": "sidebar",
+      "title": "Sidebar",
+      "summary": "A sidebar that slides in from the left edge, with vertical tabs, a bookmark grid and an edge-to-edge page.",
+      "icon": "sidebar.left",
+      "layout": "sidebar.json",
+      "highlights": [
+        { "icon": "sidebar.left", "text": "Hover the left edge to open the sidebar" },
+        { "icon": "list.bullet", "text": "Vertical tabs with room for long titles" },
+        { "icon": "sparkles", "text": "Minimal chrome, so the page fills the window" }
+      ],
+      "features": {
+        "tabs": ["tabs"],
+        "bookmarks": ["bookmarks"],
+        "history": ["history"],
+        "downloads": ["downloads-btn", "downloads-panel"],
+        "passwords": ["autofill"],
+        "video": ["video"]
+      },
+      "rules": []
+    },
+    {
+      "id": "topbar",
+      "title": "Top Bar",
+      "summary": "A tab strip, toolbar and bookmarks bar above the page that are always visible.",
+      "icon": "rectangle.topthird.inset.filled",
+      "layout": "topbar.json",
+      "highlights": [
+        { "icon": "rectangle.topthird.inset.filled", "text": "Horizontal tab strip" },
+        { "icon": "magnifyingglass", "text": "Full-width address bar" },
+        { "icon": "bookmark", "text": "Bookmarks bar under the toolbar" }
+      ],
+      "recommendedWhen": ["tabs", "bookmarks"],
+      "features": {
+        "tabs": ["tabs", "new-tab", "menu-new-tab", "menu-reopen"],
+        "bookmarks": ["bookmarks", "bookmark-btn"],
+        "history": ["history", "menu-history"],
+        "downloads": ["downloads-btn", "downloads-panel", "menu-downloads"],
+        "passwords": ["autofill"],
+        "video": ["video"],
+        "suggestions": ["suggestions-panel"],
+        "console": ["menu-console"]
+      },
+      "rules": [
+        {
+          "without": ["bookmarks"],
+          "remove": ["bookmarks-bar"],
+          "layout": {
+            "web": { "top": 84 },
+            "zoom-panel": { "top": 92 },
+            "find-panel": { "top": 92 },
+            "downloads-panel": { "top": 144 },
+            "menu-panel": { "top": 144 }
+          }
+        }
+      ]
+    }
+  ]
+}

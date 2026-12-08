@@ -3,6 +3,7 @@ import os
 
 enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Sendable {
     case general
+    case addons
     case layout
     case pages
     case keybinds
@@ -17,6 +18,7 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
     var title: String {
         switch self {
         case .general: "General"
+        case .addons: "Add-ons"
         case .layout: "Layout"
         case .pages: "Pages"
         case .keybinds: "Keybinds"
@@ -27,6 +29,7 @@ enum BrowserSettingsSection: String, CaseIterable, Identifiable, Hashable, Senda
     var iconSystemName: String {
         switch self {
         case .general: "gearshape"
+        case .addons: "puzzlepiece.extension"
         case .layout: "rectangle.3.group"
         case .pages: "doc.on.doc"
         case .keybinds: "command"
