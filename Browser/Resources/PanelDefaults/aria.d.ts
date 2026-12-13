@@ -1310,6 +1310,99 @@ interface KernelFetchResponse {
   readonly json: JSONData;
 }
 
+interface KernelBrowserTab {
+  readonly id: string;
+  readonly title: string;
+  readonly url: string | null;
+  /** The active tab of its window. */
+  readonly active: boolean;
+  readonly loading: boolean;
+  readonly canGoBack: boolean;
+  readonly canGoForward: boolean;
+  /** Which window it's in, counting from 0. */
+  readonly window: number;
+}
+
+interface KernelBrowserTarget {
+  /** A tab id from `tabs()`. Defaults to the active tab of the front window. */
+  tabId?: string;
+}
+
+interface KernelBrowserWait extends KernelBrowserTarget {
+  /** Wait for the page to finish loading (default true). */
+  wait?: boolean;
+  timeoutMs?: number;
+}
+
+/**
+ * Tabs and pages, for add-ons with the `"browser"` permission. Addresses must be http(s) or search words;
+ * Aria's own `browser://` pages can't be opened, read, scripted or captured.
+ */
+interface KernelBrowser {
+  tabs(): Promise<KernelBrowserTab[]>;
+  open(options: { url: string; background?: boolean; wait?: boolean; timeoutMs?: number }): Promise<KernelBrowserTab>;
+  navigate(options: KernelBrowserWait & { url: string }): Promise<KernelBrowserTab>;
+  back(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
+  forward(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
+  reload(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
+  select(options: { tabId: string }): Promise<KernelBrowserTab>;
+  close(options: { tabId: string }): Promise<boolean>;
+  /** Resolves once the tab isn't loading (after a short grace period for a load that hasn't started). */
+  waitForLoad(options?: KernelBrowserTarget & { timeoutMs?: number }): Promise<KernelBrowserTab>;
+  /**
+   * Runs `code` in the page as the body of an async function and resolves with what it returns
+   * (JSON values only). Each key of `args` is a parameter of that function. It runs in a separate
+   * script world shared by `kernel.browser` calls, unless `world` is `"page"`. Default timeout 10 s.
+   */
+  eval(options: KernelBrowserTarget & {
+    code: string;
+    args?: Record<string, JSONData>;
+    world?: "isolated" | "page";
+    timeoutMs?: number;
+  }): Promise<any>;
+  /** A JPEG of what the tab shows, base64-encoded, scaled down to `maxWidth` (default 1280). */
+  screenshot(options?: KernelBrowserTarget & { maxWidth?: number }): Promise<{
+    readonly mimeType: string;
+    readonly data: string;
+    readonly width: number;
+    readonly height: number;
+  }>;
+  /** The latest console messages of the tab's window, oldest first. */
+  console(options?: KernelBrowserTarget & { level?: string; limit?: number }): Promise<Array<{
+    readonly level: string;
+    readonly message: string;
+    readonly url: string | null;
+    readonly source: string;
+    readonly time: number;
+  }>>;
+}
+
+interface KernelHTTPRequest {
+  readonly method: string;
+  /** Without the query, like "/mcp". */
+  readonly path: string;
+  /** What follows "?", or "". */
+  readonly query: string;
+  /** Header names are lowercase. */
+  readonly headers: Readonly<Record<string, string>>;
+  /** The body as UTF-8 text. */
+  readonly body: string;
+}
+
+/**
+ * What a `kernel.http.serve` handler returns: `{ status?, headers?, body? }`, or just a body. A body that
+ * isn't a string is sent as JSON.
+ */
+type KernelHTTPResponse =
+  | { status?: number; headers?: Record<string, string>; body?: string | JSONData }
+  | string
+  | JSONData;
+
+interface KernelHTTPServerHandle {
+  readonly port: number;
+  close(): void;
+}
+
 interface AddonKernel {
   uuid(): string;
   now(): number;
@@ -1352,6 +1445,17 @@ interface AddonKernel {
   /** Requires `"secrets"` permission. Prompts for Touch ID or macOS login password. */
   readonly auth: {
     verifyUser(reason?: string): Promise<boolean>;
+  };
+  /** Requires `"browser"` permission. */
+  readonly browser: KernelBrowser;
+  /** Requires `"serve:<port>"` permission (or `"serve:*"`). */
+  readonly http: {
+    /**
+     * Serves HTTP on `127.0.0.1:<port>` (this Mac only) until `close()` or the add-on reloads. Each request
+     * goes to `handler`; answer within 150 s. Anything on this Mac, including web pages, can reach the port,
+     * so check an `Origin` header and a token yourself.
+     */
+    serve(options: { port: number }, handler: (request: KernelHTTPRequest) => KernelHTTPResponse | Promise<KernelHTTPResponse>): Promise<KernelHTTPServerHandle>;
   };
   /** Requires `"secrets"` permission. Exports legacy sealed ciphertext rows for lossless migration. */
   readonly vault: {
@@ -1403,7 +1507,7 @@ interface AddonSpec {
   readonly requires?: Readonly<Record<string, string>>;
   /** Optional contracts injected as `null` when unavailable. */
   readonly optionalRequires?: Readonly<Record<string, string>>;
-  /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"events"`, or `"net:<host-pattern>"`. */
+  /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"browser"`, `"serve:<port>"`, `"events"`, or `"net:<host-pattern>"`. */
   readonly permissions?: readonly string[];
   /** Page overlay anchors registered by this add-on for discovery in the Layout Editor. */
   readonly anchors?: Readonly<Record<string, AddonAnchorSpec>>;

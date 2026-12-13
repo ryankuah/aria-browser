@@ -105,6 +105,17 @@
       "recommended": false,
       "summary": "Shows each page’s console messages in an overlay (⌥⌘J).",
       "title": "Developer Console"
+    },
+    {
+      "files": [
+        "ClaudeCode.js",
+        "ClaudeCodePage.js"
+      ],
+      "icon": "terminal",
+      "id": "claudeCode",
+      "recommended": false,
+      "summary": "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots. Connect it at browser://claude-code.",
+      "title": "Claude Code"
     }
   ],
   "files": [
@@ -140,6 +151,38 @@
       "sha256": "2b7f679a0171e521d2e99e4ed93f61064cdaa4cf058024e1f5123725a928a9a0",
       "size": 2607,
       "title": "Bookmarks Service",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ClaudeCode",
+      "kind": "addon",
+      "minAppVersion": "1.9.0",
+      "name": "ClaudeCode.js",
+      "optionalRequires": {},
+      "permissions": [
+        "browser",
+        "serve:47823",
+        "sqlite"
+      ],
+      "provides": {},
+      "requires": {},
+      "sha256": "576bb4201e77f1e4826e745018cea1e8e0328fa77f89ac23ae036fc2da4b6992",
+      "size": 28086,
+      "title": "Claude Code",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ClaudeCodePage",
+      "kind": "component",
+      "minAppVersion": "1.9.0",
+      "name": "ClaudeCodePage.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "8cd6952f171cafe10f6f7be1a6bd7b50231e579bc46699873d85284d37a45db3",
+      "size": 5616,
+      "title": "Claude Code",
       "version": "1.0.0"
     },
     {

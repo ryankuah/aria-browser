@@ -1363,6 +1363,36 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     // MARK: - Component Page Scripts & Evaluation
 
+    /// Opens `url` in a new tab for `kernel.browser`, leaving the current tab active when `background` is set.
+    func openKernelTab(url: URL, background: Bool) -> BrowserTab {
+        let previousTabID = selectedTabID
+        let tab = createTab(url: url, persist: true, parentTabID: previousTabID)
+        if background, let previousTabID, tabs.contains(where: { $0.id == previousTabID }) {
+            selectTab(id: previousTabID)
+            loadKernelURL(url, in: tab)
+        }
+        return tab
+    }
+
+    /// Loads `url` in `tab` for `kernel.browser`. Only the active tab's WebView is on screen, so a
+    /// background tab loads offscreen instead of waiting to be shown; an agent can then read it.
+    func loadKernelURL(_ url: URL, in tab: BrowserTab) {
+        guard tab.id != selectedTabID, BrowserNavigation.isAllowedNavigationURL(url) else {
+            load(url, in: tab)
+            return
+        }
+        pendingTabLoads.removeValue(forKey: tab.id)
+        tab.load(url)
+        persistSession()
+    }
+
+    /// Starts the load a restored background tab is waiting to make until it's shown. False if it has none.
+    func startDeferredKernelLoad(for tab: BrowserTab) -> Bool {
+        guard let url = pendingTabLoads.removeValue(forKey: tab.id) else { return false }
+        tab.load(url)
+        return true
+    }
+
     func updateComponentPageScripts(_ scripts: [ComponentPageScript]) {
         guard scripts != componentPageScripts else { return }
         componentPageScripts = scripts

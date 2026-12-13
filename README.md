@@ -70,6 +70,10 @@ export default defineComponent({
 
 Password commands expose login metadata only, and secret handling stays inside Aria. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
 
+## Connect Claude Code
+
+Choose the **Claude Code** feature in setup or **Settings → Add-ons**, then open **browser://claude-code** and click **Copy Command**. Paste it in Terminal, and Claude Code can list and open tabs, read pages, click and type, run scripts and take screenshots in your browser. The whole MCP server is an add-on, [`ClaudeCode.js`](Addons/ClaudeCode.js), built on the kernel’s `kernel.http` and `kernel.browser`, so you (or Claude) can add your own tools. Only this Mac can connect, with your profile’s token, and Aria’s own pages such as saved passwords stay out of reach.
+
 ## Give each profile a different setup
 
 | In Settings | What you can change |
