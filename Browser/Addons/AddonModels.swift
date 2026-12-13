@@ -92,6 +92,10 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
     case sqlite
     case fs
     case secrets
+    /// Drives tabs and pages through `kernel.browser`: opening, navigating, reading and running scripts in them.
+    case browser
+    /// Serves HTTP on `127.0.0.1:<port>` through `kernel.http.serve`; `nil` allows any port from 1024 up.
+    case serve(port: UInt16?)
     case net(pattern: String)
     case events
     case unknown(String)
@@ -102,9 +106,19 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case "sqlite": self = .sqlite
         case "fs": self = .fs
         case "secrets": self = .secrets
+        case "browser": self = .browser
         case "events": self = .events
         default:
-            if trimmed.hasPrefix("net:") {
+            if trimmed.hasPrefix("serve:") {
+                let rawPort = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawPort == "*" {
+                    self = .serve(port: nil)
+                } else if let port = UInt16(rawPort), port >= 1024 {
+                    self = .serve(port: port)
+                } else {
+                    self = .unknown(trimmed)
+                }
+            } else if trimmed.hasPrefix("net:") {
                 let pattern = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
                 self = pattern.isEmpty ? .unknown(trimmed) : .net(pattern: pattern.lowercased())
             } else {
@@ -118,6 +132,8 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case .sqlite: "sqlite"
         case .fs: "fs"
         case .secrets: "secrets"
+        case .browser: "browser"
+        case .serve(let port): "serve:\(port.map(String.init) ?? "*")"
         case .net(let pattern): "net:\(pattern)"
         case .events: "events"
         case .unknown(let raw): raw
@@ -129,6 +145,8 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case .sqlite: "SQLite database"
         case .fs: "Add-on folder files"
         case .secrets: "Sealed secrets & Touch ID"
+        case .browser: "Control tabs and read pages"
+        case .serve(let port): port.map { "Local server (port \($0), this Mac only)" } ?? "Local server (any port, this Mac only)"
         case .net(let pattern): pattern == "*" ? "Network (any host)" : "Network (\(pattern))"
         case .events: "Browser events"
         case .unknown(let raw): raw
@@ -192,6 +210,15 @@ struct AddonManifest: Equatable, Identifiable, Sendable {
     var hasSQLitePermission: Bool { permissions.contains(.sqlite) }
     var hasFSPermission: Bool { permissions.contains(.fs) }
     var hasSecretsPermission: Bool { permissions.contains(.secrets) }
+    var hasBrowserPermission: Bool { permissions.contains(.browser) }
+
+    func allowsServing(port: UInt16) -> Bool {
+        guard port >= 1024 else { return false }
+        return permissions.contains { permission in
+            if case .serve(let allowed) = permission { return allowed == nil || allowed == port }
+            return false
+        }
+    }
 
     func allowsNetwork(url: URL) -> Bool {
         permissions.contains { $0.allowsNetwork(url: url) }

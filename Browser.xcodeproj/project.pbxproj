@@ -55,6 +55,8 @@
 		F1EB00000000000000000019 /* AddonCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000019 /* AddonCatalog.swift */; };
 		F1EB0000000000000000001A /* LayoutStyles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001A /* LayoutStyles.swift */; };
 		F1EB0000000000000000001B /* NativeControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001B /* NativeControls.swift */; };
+		F1EB0000000000000000001C /* KernelHTTPServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001C /* KernelHTTPServer.swift */; };
+		F1EB0000000000000000001D /* KernelBrowserBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA0000000000000000001D /* KernelBrowserBridge.swift */; };
 		F1EB00000000000000000017 /* AddonServiceBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000017 /* AddonServiceBridge.swift */; };
 		F1EB00000000000000000018 /* BrowserAddonsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1EA00000000000000000018 /* BrowserAddonsSettingsSection.swift */; };
 /* End PBXBuildFile section */
@@ -110,6 +112,8 @@
 		F1EA00000000000000000019 /* AddonCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonCatalog.swift; sourceTree = "<group>"; };
 		F1EA0000000000000000001A /* LayoutStyles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutStyles.swift; sourceTree = "<group>"; };
 		F1EA0000000000000000001B /* NativeControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeControls.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000001C /* KernelHTTPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KernelHTTPServer.swift; sourceTree = "<group>"; };
+		F1EA0000000000000000001D /* KernelBrowserBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KernelBrowserBridge.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000017 /* AddonServiceBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddonServiceBridge.swift; sourceTree = "<group>"; };
 		F1EA00000000000000000018 /* BrowserAddonsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserAddonsSettingsSection.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -236,6 +240,8 @@
 				F1EA00000000000000000016 /* AddonRuntime.swift */,
 				F1EA00000000000000000019 /* AddonCatalog.swift */,
 				F1EA00000000000000000017 /* AddonServiceBridge.swift */,
+				F1EA0000000000000000001C /* KernelHTTPServer.swift */,
+				F1EA0000000000000000001D /* KernelBrowserBridge.swift */,
 			);
 			path = Addons;
 			sourceTree = "<group>";
@@ -345,6 +351,8 @@
 				F1EB0000000000000000001A /* LayoutStyles.swift in Sources */,
 				F1EB0000000000000000001B /* NativeControls.swift in Sources */,
 				F1EB00000000000000000017 /* AddonServiceBridge.swift in Sources */,
+				F1EB0000000000000000001C /* KernelHTTPServer.swift in Sources */,
+				F1EB0000000000000000001D /* KernelBrowserBridge.swift in Sources */,
 				F1EB00000000000000000018 /* BrowserAddonsSettingsSection.swift in Sources */,
 					2B336D852C3D4C8700B63C2B /* BrowserModels.swift in Sources */,
 					2B336D892C3D4C8700B63C2B /* BrowserNavigation.swift in Sources */,
@@ -509,7 +517,7 @@
 				CODE_SIGN_ENTITLEMENTS = Browser/Browser.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 48;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -519,7 +527,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.8.0;
+				MARKETING_VERSION = 1.9.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",
@@ -539,7 +547,7 @@
 				CODE_SIGN_IDENTITY = "Developer ID Application";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 47;
+				CURRENT_PROJECT_VERSION = 48;
 				DEVELOPMENT_TEAM = 8H8H5W877U;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -550,7 +558,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 1.8.0;
+				MARKETING_VERSION = 1.9.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lsqlite3",

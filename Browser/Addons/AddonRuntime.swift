@@ -44,6 +44,14 @@ final class AddonVM: @unchecked Sendable {
     private var pendingInvocations: [UInt64: CheckedContinuation<AnyJSON, Error>] = [:]
     private var nextAsyncBridgeID: UInt64 = 0
 
+    /// `kernel.http.serve` servers by id, and requests waiting for the add-on's handler to answer.
+    private let httpLock = NSLock()
+    private var httpServers: [Int: KernelHTTPServer] = [:]
+    private var nextHTTPServerID = 0
+    private var nextHTTPReplyID: UInt64 = 0
+    private var pendingHTTPReplies: [UInt64: CheckedContinuation<KernelHTTPResponse, Never>] = [:]
+    private static let httpHandlerTimeout: TimeInterval = 150
+
     init(
         manifest: AddonManifest,
         sqlite: KernelSQLiteStore,
@@ -125,6 +133,7 @@ final class AddonVM: @unchecked Sendable {
             self.context = nil
             self.vm = nil
             self.sqlite.closeAll(forOwner: self.sqliteOwner)
+            self.stopAllHTTPServers()
 
             self.pendingLock.lock()
             let remaining = self.pendingInvocations
@@ -379,6 +388,41 @@ final class AddonVM: @unchecked Sendable {
         ctx.setObject(secretsOpFn, forKeyedSubscript: "__ariaSecretsOp" as NSString)
         ctx.setObject(verifyUserFn, forKeyedSubscript: "__ariaBridgeVerifyUser" as NSString)
 
+        // 6c. Browser tabs and pages (requires "browser" permission). Runs on the main actor.
+        let browserOpFn: @convention(block) (String, String, Double) -> Void = { [weak self] op, argsJSON, rawBridgeID in
+            guard let self else { return }
+            let bridgeID = UInt64(rawBridgeID)
+            guard self.manifest.hasBrowserPermission else {
+                self.resolveJSBridge(id: bridgeID, ok: false, payload: AddonRuntimeError.permissionDenied(addon: self.manifest.name, permission: "browser").localizedDescription)
+                return
+            }
+            let args = AnyJSON.parseJSONString(argsJSON) ?? .null
+            Task { @MainActor [weak self] in
+                do {
+                    let result = try await KernelBrowserBridge.shared.perform(op, args: args)
+                    self?.resolveJSBridge(id: bridgeID, ok: true, payload: result.jsonString())
+                } catch {
+                    self?.resolveJSBridge(id: bridgeID, ok: false, payload: error.localizedDescription)
+                }
+            }
+        }
+        ctx.setObject(browserOpFn, forKeyedSubscript: "__ariaBridgeBrowser" as NSString)
+
+        // 6d. Local HTTP server (requires "serve:<port>" permission). Requests go to the add-on's handler.
+        let httpServeFn: @convention(block) (String, Double) -> Void = { [weak self] optionsJSON, rawBridgeID in
+            guard let self else { return }
+            self.startHTTPServer(options: AnyJSON.parseJSONString(optionsJSON) ?? .null, bridgeID: UInt64(rawBridgeID))
+        }
+        let httpRespondFn: @convention(block) (Double, String) -> Void = { [weak self] rawReplyID, responseJSON in
+            self?.completeHTTPReply(UInt64(rawReplyID), with: KernelHTTPResponse(json: AnyJSON.parseJSONString(responseJSON) ?? .null))
+        }
+        let httpCloseFn: @convention(block) (Double) -> Void = { [weak self] rawServerID in
+            self?.stopHTTPServer(id: Int(rawServerID))
+        }
+        ctx.setObject(httpServeFn, forKeyedSubscript: "__ariaBridgeHTTPServe" as NSString)
+        ctx.setObject(httpRespondFn, forKeyedSubscript: "__ariaHTTPRespond" as NSString)
+        ctx.setObject(httpCloseFn, forKeyedSubscript: "__ariaHTTPClose" as NSString)
+
         // 7. Install JS runtime prelude inside this isolated context.
         let depsMapJSON = AnyJSON.object(resolvedDeps.mapValues(AnyJSON.string)).jsonString()
         let optionalKeysJSON = AnyJSON.array(manifest.optionalRequires.keys.sorted().map(AnyJSON.string)).jsonString()
@@ -408,6 +452,107 @@ final class AddonVM: @unchecked Sendable {
         ctx.evaluateScript(wrapped, withSourceURL: manifest.sourceURL)
         if let err = lastException {
             throw AddonRuntimeError.executionFailed(addon: manifest.name, message: err)
+        }
+    }
+
+    // MARK: - kernel.http
+
+    private func startHTTPServer(options: AnyJSON, bridgeID: UInt64) {
+        let rawPort = options["port"]?.number ?? 0
+        guard rawPort >= 1024, rawPort <= 65535, rawPort == rawPort.rounded() else {
+            resolveJSBridge(id: bridgeID, ok: false, payload: "kernel.http.serve needs a port from 1024 to 65535.")
+            return
+        }
+        let port = UInt16(rawPort)
+        guard manifest.allowsServing(port: port) else {
+            resolveJSBridge(id: bridgeID, ok: false, payload: AddonRuntimeError.permissionDenied(addon: manifest.name, permission: "serve:\(port)").localizedDescription)
+            return
+        }
+
+        httpLock.lock()
+        nextHTTPServerID += 1
+        let serverID = nextHTTPServerID
+        httpLock.unlock()
+
+        let settled = NSLock()
+        nonisolated(unsafe) var didSettle = false
+        let settle: @Sendable (Bool, String) -> Void = { [weak self] ok, payload in
+            settled.lock()
+            let first = !didSettle
+            didSettle = true
+            settled.unlock()
+            if first {
+                self?.resolveJSBridge(id: bridgeID, ok: ok, payload: payload)
+            } else if !ok {
+                self?.onLog(self?.manifest.name ?? "Addon", "error", "Local server on port \(port) stopped: \(payload)")
+            }
+        }
+
+        let server = KernelHTTPServer(port: port) { [weak self] request in
+            guard let self else { return .text(503, "Add-on stopped") }
+            return await self.dispatchHTTP(request, serverID: serverID)
+        } onState: { [weak self] state in
+            switch state {
+            case .ready:
+                settle(true, AnyJSON.object(["id": AnyJSON(serverID), "port": AnyJSON(Int(port))]).jsonString())
+            case .failed(let message):
+                self?.stopHTTPServer(id: serverID)
+                settle(false, message)
+            }
+        }
+        httpLock.lock()
+        httpServers[serverID] = server
+        httpLock.unlock()
+        server.start()
+    }
+
+    /// Hands a request to the add-on's handler on its queue and waits for `__ariaHTTPRespond`.
+    private func dispatchHTTP(_ request: KernelHTTPRequest, serverID: Int) async -> KernelHTTPResponse {
+        await withCheckedContinuation { (continuation: CheckedContinuation<KernelHTTPResponse, Never>) in
+            httpLock.lock()
+            nextHTTPReplyID += 1
+            let replyID = nextHTTPReplyID
+            pendingHTTPReplies[replyID] = continuation
+            httpLock.unlock()
+
+            let requestJSON = request.json.jsonString()
+            queue.async { [weak self] in
+                guard let self, !self.isDisposed, let ctx = self.context else {
+                    self?.completeHTTPReply(replyID, with: .text(503, "Add-on stopped"))
+                    return
+                }
+                _ = ctx.objectForKeyedSubscript("__ariaHandleHTTP")?.call(withArguments: [Double(serverID), requestJSON, Double(replyID)])
+            }
+            queue.asyncAfter(deadline: .now() + Self.httpHandlerTimeout) { [weak self] in
+                self?.completeHTTPReply(replyID, with: .text(504, "The add-on didn't answer in time."))
+            }
+        }
+    }
+
+    private func completeHTTPReply(_ replyID: UInt64, with response: KernelHTTPResponse) {
+        httpLock.lock()
+        let continuation = pendingHTTPReplies.removeValue(forKey: replyID)
+        httpLock.unlock()
+        continuation?.resume(returning: response)
+    }
+
+    private func stopHTTPServer(id: Int) {
+        httpLock.lock()
+        let server = httpServers.removeValue(forKey: id)
+        httpLock.unlock()
+        server?.stop()
+    }
+
+    private func stopAllHTTPServers() {
+        httpLock.lock()
+        let servers = Array(httpServers.values)
+        httpServers.removeAll()
+        let replies = pendingHTTPReplies
+        pendingHTTPReplies.removeAll()
+        httpLock.unlock()
+        servers.forEach { $0.stop() }
+        for continuation in replies.values {
+            continuation.resume(returning: .text(503, "Add-on stopped"))
         }
     }
 
@@ -508,6 +653,37 @@ final class AddonVM: @unchecked Sendable {
           return parsed.value;
         }
 
+        const __httpHandlers = new Map();
+        globalThis.__ariaHandleHTTP = function(serverId, requestJSON, replyId) {
+          const reply = (res) => {
+            let status = 200, headers = {}, body = "";
+            if (res && typeof res === "object" && !Array.isArray(res) && ("status" in res || "body" in res || "headers" in res)) {
+              status = Number(res.status ?? 200);
+              headers = Object.assign({}, res.headers || {});
+              body = res.body;
+            } else {
+              body = res;
+            }
+            if (body === undefined || body === null) {
+              body = "";
+            } else if (typeof body !== "string") {
+              body = JSON.stringify(body);
+              if (!Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) headers["Content-Type"] = "application/json";
+            }
+            __ariaHTTPRespond(replyId, JSON.stringify({ status, headers, body }));
+          };
+          const handler = __httpHandlers.get(serverId);
+          if (!handler) { reply({ status: 503, body: "No handler." }); return; }
+          let request;
+          try { request = JSON.parse(requestJSON); } catch (e) { reply({ status: 400, body: "Bad request." }); return; }
+          Promise.resolve()
+            .then(() => handler(request))
+            .then(reply, (err) => {
+              __ariaLog("error", "kernel.http handler: " + String(err && err.message ? err.message : err));
+              reply({ status: 500, body: String(err && err.message ? err.message : err) });
+            });
+        };
+
         const __eventListeners = new Map();
         globalThis.__ariaDeliverEvent = function(name, payloadJSON) {
           const set = __eventListeners.get(name);
@@ -584,6 +760,44 @@ final class AddonVM: @unchecked Sendable {
               __ariaBridgeVerifyUser(String(reason || "verify your identity"), id);
             }),
           }),
+          http: Object.freeze({
+            serve: (options, handler) => new Promise((resolve, reject) => {
+              if (typeof handler !== "function") { reject(new Error("kernel.http.serve needs a handler function.")); return; }
+              const id = ++__bridgeSeq;
+              __bridgePending.set(id, {
+                resolve: (info) => {
+                  __httpHandlers.set(info.id, handler);
+                  resolve(Object.freeze({
+                    port: info.port,
+                    close: () => { __httpHandlers.delete(info.id); __ariaHTTPClose(info.id); },
+                  }));
+                },
+                reject,
+              });
+              __ariaBridgeHTTPServe(JSON.stringify(options || {}), id);
+            }),
+          }),
+          browser: (() => {
+            const op = (name) => (args) => new Promise((resolve, reject) => {
+              const id = ++__bridgeSeq;
+              __bridgePending.set(id, { resolve, reject });
+              __ariaBridgeBrowser(name, JSON.stringify(args === undefined ? null : args), id);
+            });
+            return Object.freeze({
+              tabs: op("tabs"),
+              open: op("open"),
+              navigate: op("navigate"),
+              back: op("back"),
+              forward: op("forward"),
+              reload: op("reload"),
+              select: op("select"),
+              close: op("close"),
+              waitForLoad: op("waitForLoad"),
+              eval: op("eval"),
+              screenshot: op("screenshot"),
+              console: op("console"),
+            });
+          })(),
           vault: Object.freeze({
             exportLegacySealedLogins: async () => __unwrapSync(__ariaSecretsOp("exportLegacyLogins", "")),
             exportLegacyNeverSaveOrigins: async () => __unwrapSync(__ariaSecretsOp("exportLegacyNeverSave", "")),

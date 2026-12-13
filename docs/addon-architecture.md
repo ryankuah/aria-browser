@@ -84,6 +84,8 @@ export default defineAddon({
   - `"fs"`: Read/write files inside `<profile>/AddonData/<addonName>/`.
   - `"net:<host-pattern>"` (e.g. `"net:*.supabase.co"`, `"net:localhost"`, `"net:*"`): Outbound HTTP(S) `kernel.fetch`.
   - `"events"`: Subscribe/emit on the kernel event bus (also always available for basic notifications).
+  - `"browser"`: List, open, navigate and close tabs, run scripts in pages and take screenshots via `kernel.browser`. Aria's own `browser://` pages stay out of reach.
+  - `"serve:<port>"` (or `"serve:*"` for any port from 1024 up): Serve HTTP on `127.0.0.1:<port>` via `kernel.http.serve`.
 - `setup({ deps, kernel, addon })`: Async function returning an object keyed by each provided contract name (`{ [contract]: ServiceObject }`), with optional `teardown()` hook.
 
 ---
@@ -96,6 +98,8 @@ export default defineAddon({
 | `kernel.fs` | `"fs"` | `readText(path)`, `writeText(path, text)`, `readJSON(path)`, `writeJSON(path, value)`, `exists(path)`, `remove(path)`, `list(path?)`. Strictly jailed inside `<profile>/AddonData/<addonName>/` with path-traversal rejection. |
 | `kernel.fetch` | `"net:<pattern>"` | `fetch(url, { method?, headers?, body?, timeoutMs? })` → `{ ok, status, statusText, headers, text, json }`. Only `http`/`https` URLs matching a declared `net:` permission are permitted. |
 | `kernel.events` | *(always)* | `emit(name, payload?)`, `on(name, handler)` → unsubscribe fn. |
+| `kernel.browser` | `"browser"` | `tabs()`, `open({ url, background? })`, `navigate({ url, tabId? })`, `back`/`forward`/`reload({ tabId? })`, `select({ tabId })`, `close({ tabId })`, `waitForLoad({ tabId? })`, `eval({ code, args?, world?, tabId? })` (code is an async function body; runs in an isolated script world unless `world: "page"`), `screenshot({ tabId?, maxWidth? })` → base64 JPEG, `console({ level?, limit? })`. Only http(s) addresses; `browser://` pages can't be opened, read, scripted or captured. A background tab loads offscreen so it can be read. |
+| `kernel.http` | `"serve:<port>"` | `serve({ port }, handler)` → `{ port, close() }`. Listens on the loopback interface only, one request per connection. `handler(request)` gets `{ method, path, query, headers (lowercase names), body (text) }` and returns `{ status?, headers?, body? }` or just a body; a non-string body is sent as JSON. Answer within 150 s. Servers close when the add-on reloads. Anything on the Mac, web pages included, can reach the port, so the add-on checks `Origin` and its own token. |
 | `kernel.log` | *(always)* | `info(msg)`, `warn(msg)`, `error(msg)` routed to add-on diagnostics. |
 | `kernel.uuid()` | *(always)* | Returns a lowercase UUIDv4 string. |
 | `kernel.now()` | *(always)* | Returns Unix timestamp in seconds (`number`). |
@@ -187,6 +191,10 @@ Provided alongside `storage@1` by SQLite-backed storage add-ons:
 - `save({ id, position, title, url })` → `StoredBookmarkDoc`
 - `remove({ id, remaining? })` → `boolean`
 
+### Example: the Claude Code add-on (MCP server)
+
+The **Claude Code** feature shows how far an add-on can go with generic kernel bindings. `ClaudeCode.js` is the whole [Model Context Protocol](https://modelcontextprotocol.io) server. It listens with `kernel.http.serve` on `127.0.0.1:47823/mcp`, answers JSON-RPC (`initialize`, `ping`, `tools/list`, `tools/call`) over Streamable HTTP with JSON responses, rejects non-local `Origin`s, and checks a bearer token. Its tools are built on `kernel.browser`. It keeps the token and server status in `addon_kv` (namespace `claudeCode`) through `kernel.sqlite`. `ClaudeCodePage.js` reads them from `state.db.kv` to show the `claude mcp add` command at `browser://claude-code`, and replaces the token with `aria.db.set`. None of this is MCP-specific in Swift.
+
 ---
 
 ## Phased Rollout Roadmap
@@ -200,6 +208,7 @@ Provided alongside `storage@1` by SQLite-backed storage add-ons:
 | **Phase 5** | Engine-neutral `webview()` render primitive, per-WebView `tabId` command targeting, Session (`session@1` in `Session.js`) & extensible Tabs (`tabs@1` in `Tabs.js`) add-ons | **Complete** |
 | **Phase 6** | Kernel `crypto`/`auth`/`vault` (`"secrets"` permission) + Passwords (`passwords@1` in `Passwords.js`) and Passkeys (`passkeys@1` in `Passkeys.js`) storing kernel-sealed ciphertext in `storage@1` | **Complete** |
 | **Phase 7** | Open extensible `PanelSettings.PageAnchor` and dynamic anchor discovery in `LayoutEditor` reading add-on-registered anchors while preserving legacy `ui-config.json` compatibility | **Complete** |
+| **Phase 10** | `kernel.browser` (`"browser"`) and `kernel.http` (`"serve:<port>"`) bindings, and the Claude Code feature: an MCP server written entirely as add-ons (`ClaudeCode.js`, `ClaudeCodePage.js`) | **Complete** |
 | **Phase 8** | Feature setup and the add-on catalog: feature add-ons move out of the app bundle into the repo's `Addons/` folder, published as a signed `catalog.json`; first-run setup picks features, then a layout style that places them; Settings → Add-ons installs, updates and removes features | **Complete** |
 
 ---

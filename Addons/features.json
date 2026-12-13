@@ -107,6 +107,25 @@
         "Console.js"
       ],
       "recommended": false
+    },
+    {
+      "id": "claudeCode",
+      "title": "Claude Code",
+      "icon": "terminal",
+      "summary": "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots. Connect it at browser://claude-code.",
+      "files": [
+        "ClaudeCode.js",
+        "ClaudeCodePage.js"
+      ],
+      "recommended": false
     }
-  ]
+  ],
+  "fileOverrides": {
+    "ClaudeCode.js": {
+      "minAppVersion": "1.9.0"
+    },
+    "ClaudeCodePage.js": {
+      "minAppVersion": "1.9.0"
+    }
+  }
 }
