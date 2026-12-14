@@ -4,7 +4,7 @@
 
 Aria is a macOS browser with an editable interface. Visual edits and code share the same layout document. Add-ons decide how pages appear, how shortcuts work and which suggestions and notifications you see.
 
-This checkout targets Aria 3.0 and uses a new profile directory. Existing Aria 2 data stays untouched. Try the local catalog with [scripts/run-local.sh](scripts/run-local.sh). Published builds and the GitHub catalog can differ from this checkout.
+Aria 3.0 uses a new profile directory (`Aria3`); data from earlier versions stays untouched.
 
 [Download Aria for Mac](https://github.com/ryankuah/aria-browser/releases/latest) · [Build from source](docs/development.md) · [Report an issue](https://github.com/ryankuah/aria-browser/issues)
 
