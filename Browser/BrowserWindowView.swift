@@ -1,3 +1,4 @@
+import WebKit
 import AppKit
 import SwiftUI
 
@@ -21,6 +22,40 @@ private struct PanelPointerRegion: NSViewRepresentable {
         override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
         override func mouseMoved(with event: NSEvent) { moved?(convert(event.locationInWindow, from: nil)) }
         override func mouseExited(with event: NSEvent) { moved?(nil) }
+    }
+}
+
+/// A page and its drag handle both receive AppKit mouse events. Keep the
+/// original window coordinates while the live view moves under the pointer.
+private struct PaneDragHandle: NSViewRepresentable {
+    let focus: () -> Void
+    let change: (CGSize) -> Void
+    let finish: (CGSize) -> Void
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) { view.actions = self }
+
+    final class Handle: NSView {
+        var actions: PaneDragHandle?
+        private var start: CGPoint?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+        override func mouseDown(with event: NSEvent) {
+            start = event.locationInWindow
+            actions?.focus()
+        }
+        private func translation(_ event: NSEvent, _ start: CGPoint) -> CGSize {
+            CGSize(width: event.locationInWindow.x - start.x, height: start.y - event.locationInWindow.y)
+        }
+        override func mouseDragged(with event: NSEvent) {
+            if let start { actions?.change(translation(event, start)) }
+        }
+        override func mouseUp(with event: NSEvent) {
+            guard let start else { return }
+            self.start = nil
+            actions?.finish(translation(event, start))
+        }
     }
 }
 
@@ -77,13 +112,14 @@ private struct BrowserSettingsContext {
 }
 
 private struct BrowserContentView: View {
-    @ObservedObject var tab: BrowserTab
+    @ObservedObject var tab: BrowserPage
     @ObservedObject var browser: BrowserState
     @ObservedObject var layoutStore: LayoutStore
 
     let layoutEnvironment: LayoutEnvironment
     let settingsContext: BrowserSettingsContext?
     let shouldMountWebView: Bool
+    let focused: Bool
     let webCornerRadius: CGFloat
     let occlusionRects: [CGRect]
     let onWebViewMounted: () -> Void
@@ -102,7 +138,7 @@ private struct BrowserContentView: View {
                     layoutEnvironment: layoutEnvironment,
                     settingsContext: settingsContext,
                     onClose: {
-                        browser.closeTab(id: tab.id)
+                        browser.closePage(id: tab.id)
                     }
                 )
                 .id(tab.id)
@@ -114,6 +150,7 @@ private struct BrowserContentView: View {
                 webView: tab.webView,
                 cornerRadius: webCornerRadius,
                 occlusionRects: occlusionRects,
+                focused: focused,
                 onMount: onWebViewMounted
             )
         } else {
@@ -210,6 +247,8 @@ struct BrowserWindowView: View {
 
     @ObservedObject private var layoutStore = LayoutStore.shared
     @ObservedObject private var addonCatalog = AddonCatalogStore.shared
+    @ObservedObject private var services = AddonRuntime.shared
+    @State private var serviceOrders = ServiceOrders()
     /// The system's light or dark mode, which the window and pages follow.
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var keybindStore = KeybindStore.shared
@@ -217,6 +256,7 @@ struct BrowserWindowView: View {
     @ObservedObject private var defaultBrowser = DefaultBrowserController.shared
     @StateObject private var runtime = ComponentRuntime()
     @StateObject private var panelTimers = PanelTimerStorage()
+    @State private var paneDrag: (id: UUID, offset: CGSize)?
     @ObservedObject private var layoutHistory = LayoutEditorHistory.shared
     /// Components open because the pointer is over their hover area or over them,
     /// including for a moment after it leaves.
@@ -224,6 +264,7 @@ struct BrowserWindowView: View {
     /// Panels with `closeAfter` the pointer is over, which don't close themselves yet.
     @State private var pointerOverPanels: Set<String> = []
     @State private var commandKeyMonitor: Any?
+    @State private var pageFocusMonitor: Any?
     @State private var webViewOcclusionRootRects: [CGRect] = []
     @State private var externalURLRegistrationID: UUID?
     private let topChromeHeight: CGFloat = 6
@@ -240,7 +281,7 @@ struct BrowserWindowView: View {
     }
 
     private var isLayoutEditorActive: Bool {
-        if case .settings(section: .layout) = BrowserInternalPage.page(for: browser.activeTab?.url) {
+        if case .settings(section: .layout) = BrowserInternalPage.page(for: browser.focusedPage?.url) {
             return true
         }
         return false
@@ -259,21 +300,91 @@ struct BrowserWindowView: View {
         showsNativeWindowControls ? nativeTitlebarChromeHeight : topChromeHeight
     }
 
-    private var runtimeState: RuntimeState {
-        let uses = Set(layoutStore.userComponents.flatMap(\.uses))
+    /// Invalidate only the collections being reordered, never the whole window
+    /// on each navigation. Never reuse projected records across a profile switch.
+    private struct ServiceOrders: Equatable {
+        var revision: UInt64 = 0
+        var profile = ""
+        var inputs: [String: AnyJSON] = [:]
+        var results: [String: AnyJSON] = [:]
+
+        func applied(to original: RuntimeState, current: Self) -> RuntimeState {
+            guard revision == current.revision, profile == current.profile else { return original }
+            var state = original
+            for (section, value) in results where inputs[section] == current.inputs[section] {
+                state.sections[section] = value
+            }
+            return state
+        }
+    }
+
+    private func orders(for state: RuntimeState) -> ServiceOrders {
+        var result = ServiceOrders(revision: services.revision, profile: browser.activeProfileID)
+        guard services.isReady, services.profileID == browser.activeProfileID else { return result }
+        for (name, spec) in ServiceContract.browser where spec.orderedField != nil {
+            if let section = spec.section, let owner = services.activeProviders[name], owner != ServiceContract.native {
+                result.inputs[section] = state.sections[section]
+            }
+        }
+        return result
+    }
+
+    private func projectServices(_ request: ServiceOrders) async {
+        var result = request
+        for (section, input) in request.inputs {
+            do { result.results[section] = try await services.project("browser." + section, state: input) }
+            catch is CancellationError { return }
+            catch { runtime.report("browser." + section, error.localizedDescription) }
+        }
+        if !Task.isCancelled && serviceOrders != result { serviceOrders = result }
+    }
+
+    /// Some sections change without navigation or a lifecycle event, such as
+    /// field edits, download progress and console messages. Observe only the
+    /// sections requested by consumers, and send a signal without their values.
+    private var serviceSubscriptions: Set<String> {
+        var watched = Set<String>()
+        for component in layoutStore.activeComponents where component.on["serviceChanged"] != nil {
+            for name in component.services.keys {
+                if let section = ServiceContract.browser[name]?.section, component.uses.contains(section) {
+                    watched.insert(section)
+                }
+            }
+        }
+        for record in services.records where record.status.isHealthy && record.manifest.hasBrowserPermission
+            && record.manifest.permissions.contains(.events) {
+            for name in Set(record.manifest.requires.keys).union(record.manifest.optionalRequires.keys) {
+                if let section = ServiceContract.browser[name]?.section, ServiceContract.vmReadable.contains(section) {
+                    watched.insert(section)
+                }
+            }
+        }
+        return watched
+    }
+
+    private func runtimeState(watching sections: Set<String>) -> RuntimeState {
+        let uses = Set(layoutStore.userComponents.flatMap(\.uses)).union(sections)
         let includeHistoryData = isLayoutEditorActive || browser.address.isEditing
             || (layoutStore.userComponents + layoutStore.instanceDefinitions).contains {
-                $0.uses.contains("history") && (isPageTabOpen($0) || isOpen($0.type) || $0.activator(.when) != nil)
+                $0.uses.contains("history") && (isComponentPageOpen($0) || isOpen($0.type) || $0.activator(.when) != nil)
             }
             || LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents).contains {
-                $0.provider.uses.contains("history") && isOpen($0.list.name)
+                isOpen($0.list.name) && Contributions.sources(for: $0.provider, in: layoutStore.userComponents)
+                    .contains { $0.uses.contains("history") }
             }
-        return browser.addonState(
+        var state = browser.addonState(
             isDefaultBrowser: defaultBrowser.isDefaultBrowser,
             isDark: colorScheme == .dark,
             uses: uses,
             includeHistoryData: includeHistoryData
         )
+        if case .object(var pages)? = state.sections["pages"] {
+            pages["workspaces"] = .array(layoutStore.activeComponents.filter { $0.isWorkspace }.map {
+                ["name": AnyJSON($0.type), "title": AnyJSON($0.title), "icon": AnyJSON($0.icon)]
+            })
+            state.sections["pages"] = .object(pages)
+        }
+        return state
     }
 
     private var componentProps: [String: [String: JSONValue]] {
@@ -296,8 +407,8 @@ struct BrowserWindowView: View {
     /// one ↑ and ↓ highlighted marked `selected` (matched by row id so async re-ranks never race).
     private var providedRows: [String: [AnyJSON]] {
         var result: [String: [AnyJSON]] = [:]
-        for (list, _) in LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents) {
-            let rows = (runtime.items[LayoutStore.providerName(of: list)] ?? []).prefix(max(0, list.listSettings.limit))
+        for (list, host) in LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents) {
+            let rows = Contributions.rows(list: list, host: host, components: layoutStore.userComponents, items: runtime.items)
             let selectedID = browser.listSelection[list.id]
             result[list.id] = rows.map { row in
                 guard case .object(var object) = row else { return row }
@@ -313,7 +424,7 @@ struct BrowserWindowView: View {
         if let definition = layoutStore.definition(for: name) {
             switch definition.opensAs {
             case .page:
-                return isPageTabOpen(definition)
+                return isComponentPageOpen(definition)
             case .overlay:
                 return definition.alwaysOpen
                     || runtime.toggled.contains(name)
@@ -338,16 +449,29 @@ struct BrowserWindowView: View {
         }
         let providedListEntries = LayoutStore.providedLists(in: document, components: layoutStore.userComponents)
         for (list, provider) in providedListEntries {
-            let providerKey = LayoutStore.providerName(of: list)
             let readsAddress = provider.provider.map { spec in
                 spec.inputs.contains { spec.input($0.name, in: list.listSettings) == "address" }
             } ?? false
-            if !isOpen(list.name) && !(readsAddress && browser.address.isEditing) {
-                sources.removeValue(forKey: providerKey)
+            if !document.ancestors(of: list.id).filter(\.isPanel).allSatisfy({ isOpen($0.name) }) && !(readsAddress && browser.address.isEditing) {
+                for source in Contributions.sources(for: provider, in: layoutStore.userComponents) {
+                    sources.removeValue(forKey: LayoutDocument.instanceName(source.type, list.id))
+                }
             }
         }
-        var input = RenderInput(sources: sources, props: componentProps, state: state)
-        input.inputs = LayoutStore.providerInputs(in: document, components: layoutStore.userComponents) { browser.inputValue($0) }
+        var input = RenderInput(sources: sources, props: componentProps, state: state, actionSources: layoutStore.sources)
+        let address = browser.address
+        let addressList = address.owner == nil ? nil : address.list ?? ""
+        if let owner = address.owner {
+            for field in layoutStore.nodes(withRole: "address") where field.name != owner {
+                input.inactiveAddressClients.insert(field.name)
+            }
+            for (list, host) in providedListEntries where list.id != addressList {
+                for source in Contributions.sources(for: host, in: layoutStore.userComponents) {
+                    input.inactiveAddressClients.insert(LayoutDocument.instanceName(source.type, list.id))
+                }
+            }
+        }
+        input.inputs = LayoutStore.providerInputs(in: document, components: layoutStore.userComponents, addressList: addressList) { browser.inputValue($0) }
         LayoutStore.addRows(to: &input, sources: layoutStore.sources, in: document,
                             components: layoutStore.userComponents) { list in
             if list.listSettings.source == .component { return provided[list.id] ?? [] }
@@ -356,9 +480,62 @@ struct BrowserWindowView: View {
         return input
     }
 
+    private struct ServiceChanges: Equatable {
+        let bookmarks: [BrowserBookmark]
+        let downloads: [UUID: BrowserDownloadStatus]
+        let history: UInt64
+        let session: [AnyJSON]
+        let credentials: UInt64
+        let profile: UInt64
+        let visible: [UUID]
+        let metadata: [String: [String: AnyJSON]]
+    }
+
+    private var browserEvents: some View {
+        let changes = ServiceChanges(bookmarks: browser.bookmarks,
+            downloads: Dictionary(browser.downloads.map { ($0.id, $0.status) }, uniquingKeysWith: { _, new in new }),
+            history: browser.historyRevision, session: browser.recentlyClosed, credentials: browser.passwordsRevision,
+            profile: browser.profileGeneration, visible: browser.pages.visible, metadata: browser.pages.metadata)
+        return Color.clear.allowsHitTesting(false)
+        .onChange(of: changes) { old, new in
+            if old.bookmarks != new.bookmarks { dispatchEvent("bookmarksChanged", [:]) }
+            if old.downloads != new.downloads { dispatchEvent("downloadsChanged", [:]) }
+            if old.history != new.history { dispatchEvent("historyChanged", [:]) }
+            if old.session != new.session { dispatchEvent("sessionChanged", [:]) }
+            if old.credentials != new.credentials { dispatchEvent("credentialsChanged", [:]) }
+            if old.profile != new.profile { dispatchEvent("profileChanged", [:]) }
+            if old.visible != new.visible { dispatchEvent("visibilityChanged", [:]) }
+            if old.metadata != new.metadata { dispatchEvent("metadataChanged", [:]) }
+        }
+        .onChange(of: browser.pages.open.map(\.id)) { before, after in
+            let old = Set(before), new = Set(after)
+            for id in after where !old.contains(id) { dispatchEvent("pageCreated", ["id": AnyJSON(id.uuidString)]) }
+            for id in before where !new.contains(id) { dispatchEvent("pageClosed", ["id": AnyJSON(id.uuidString)]) }
+            if old == new { dispatchEvent("pagesReordered", [:]) }
+        }
+        .onChange(of: browser.pages.workspace) { _, name in
+            paneDrag = nil
+            if browser.hasLoadedStartupData { browser.persistSession() }
+            dispatchEvent("workspaceChanged", ["name": AnyJSON(name)])
+        }
+        .onChange(of: browser.focusedPageID) { _, id in
+            dispatchEvent(ComponentEvent.pageFocused, ["pageId": AnyJSON(id?.uuidString)])
+        }
+        .onChange(of: browser.activePageCommits) { _, _ in
+            dispatchEvent(ComponentEvent.pageChanged, [
+                "pageId": AnyJSON(browser.focusedPage?.id.uuidString),
+                "url": AnyJSON(browser.focusedPage?.url?.absoluteString),
+            ])
+        }
+    }
+
     var body: some View {
         // Built once per update: avoids recomputing runtimeState, listRows, and providedRows multiple times per body pass.
-        let state = runtimeState
+        let subscribed = serviceSubscriptions
+        let original = runtimeState(watching: subscribed)
+        let watched = original.sections.filter { subscribed.contains($0.key) }
+        let request = orders(for: original)
+        let state = serviceOrders.applied(to: original, current: request)
         let rows = listRows
         let provided = providedRows
         let input = makeRenderInput(state: state, rows: rows, provided: provided)
@@ -393,15 +570,15 @@ struct BrowserWindowView: View {
             hasFindQuery: !browser.findQuery.isEmpty,
             run: { runCommand($0, origin: .userAction) }
         ))
-        .task(id: input) { await runtime.update(input) }
         .onChange(of: profileStore.activeProfileID) { _, newID in
             if let profile = profileStore.profile(withID: newID) {
                 clearHover()
-                runtime.closeAll()
+                runtime.reset()
                 browser.switchProfile(to: profile)
             }
         }
         .onChange(of: layoutStore.document) { previous, current in
+            runtime.cancelListKeys()
             // Close panels whose trigger changed, components no longer placed, and panels that were removed.
             for owner in previous.panels {
                 let next = current.node(owner.id)?.settings
@@ -420,25 +597,41 @@ struct BrowserWindowView: View {
             syncBrowserHooks()
         }
         .onChange(of: layoutStore.sources) { _, _ in
+            if let name = browser.pages.workspace, layoutStore.definition(for: name)?.isWorkspace != true { browser.pages.workspace = nil }
             syncBrowserHooks()
         }
         .onChange(of: layoutStore.activePageScripts) { _, scripts in
             browser.updateComponentPageScripts(scripts)
         }
-        .onChange(of: browser.selectedTabID) { _, id in
-            dispatchEvent(ComponentEvent.tabChanged, ["tabId": AnyJSON(id?.uuidString)])
+        .background(browserEvents)
+        .onChange(of: watched) { before, after in
+            guard browser.activeProfileID == services.profileID else { return }
+            for (section, value) in after where before[section] != value {
+                services.serviceEvent("browser." + section, event: "changed", windowID: browser.eventWindowID)
+            }
         }
-        .onChange(of: browser.activePageCommits) { _, _ in
-            dispatchEvent(ComponentEvent.pageChanged, [
-                "tabId": AnyJSON(browser.activeTab?.id.uuidString),
-                "url": AnyJSON(browser.activeTab?.url?.absoluteString),
-            ])
-        }
+        .task(id: request) { await projectServices(request) }
         .onAppear {
             defaultBrowser.refresh()
             browser.updateComponentPageScripts(layoutStore.activePageScripts)
             syncBrowserHooks()
             installCommandKeyMonitorIfNeeded()
+            if pageFocusMonitor == nil {
+                pageFocusMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+                    guard !isLayoutEditorActive, !isOnboardingPresented, let window = event.window, window === windowReference.window, let content = window.contentView,
+                          let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)) else { return event }
+                    var view: NSView? = hit
+                    while let current = view {
+                        if let web = current as? BrowserWebView, let tab = browser.tab(for: web),
+                           browser.pages.visible.contains(tab.id), browser.focusedPageID != tab.id {
+                            browser.focusPage(id: tab.id)
+                            break
+                        }
+                        view = current.superview
+                    }
+                    return event
+                }
+            }
         }
         .onChange(of: browser.isElementFullscreenActive) { _, isActive in
             guard isActive else {
@@ -449,6 +642,9 @@ struct BrowserWindowView: View {
             webViewOcclusionRootRects = []
         }
         .onDisappear {
+            if let pageFocusMonitor { NSEvent.removeMonitor(pageFocusMonitor) }
+            runtime.cancelListKeys()
+            pageFocusMonitor = nil
             browser.onNoticeAction = nil
             browser.onPageEvent = nil
             panelTimers.cancelAll()
@@ -456,6 +652,79 @@ struct BrowserWindowView: View {
             externalURLRegistrationID = nil
             removeCommandKeyMonitor()
         }
+    }
+
+    private func pageLayer(_ plan: WorkspacePlan?, in area: CGRect, environment: LayoutEnvironment,
+                           settings: BrowserSettingsContext?, radius: CGFloat, fullscreen: Bool) -> some View {
+        let panes = plan?.panes ?? []
+        let multiple = panes.count > 1
+        return ZStack(alignment: .topLeading) {
+            if panes.isEmpty { Color.white }
+            ForEach(panes) { pane in
+                if let tab = browser.pages.open.first(where: { $0.id == pane.id }) {
+                    let rect = pane.frame(in: area)
+                    let focused = tab.id == browser.focusedPageID
+                    let drag = paneDrag?.id == pane.id ? paneDrag?.offset ?? .zero : .zero
+                    BrowserContentView(
+                        tab: tab, browser: browser, layoutStore: layoutStore, layoutEnvironment: environment,
+                        settingsContext: settings, shouldMountWebView: browser.shouldMountWebView(for: tab),
+                        focused: focused, webCornerRadius: radius,
+                        occlusionRects: fullscreen ? [] : webViewOcclusionRects(
+                            rootRects: webViewOcclusionRootRects, webOrigin: rect.origin, webSize: rect.size),
+                        onWebViewMounted: { browser.webViewDidMount(for: tab.id) }
+                    )
+                    .frame(width: rect.width, height: rect.height)
+                    .overlay {
+                        if multiple && focused {
+                            RoundedRectangle(cornerRadius: radius).strokeBorder(Color.accentColor, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if pane.movable == true, let name = browser.pages.workspace,
+                           let action = layoutStore.definition(for: name)?.on["paneMoved"] {
+                            Text(tab.displayTitle)
+                                .font(.caption).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 4)
+                                .background(.regularMaterial, in: Capsule())
+                                .overlay {
+                                    PaneDragHandle(focus: {
+                                        browser.focusPage(id: tab.id)
+                                    }, change: { delta in
+                                        paneDrag = (pane.id, delta)
+                                    }, finish: { delta in
+                                        paneDrag = nil
+                                        guard area.width > 0, area.height > 0, hypot(delta.width, delta.height) >= 3,
+                                              name == browser.pages.workspace else { return }
+                                        let x = min(max(0, pane.x + delta.width / area.width), 1 - pane.width)
+                                        let y = min(max(0, pane.y + delta.height / area.height), 1 - pane.height)
+                                        perform(action, in: name, host: name, origin: .userAction,
+                                                event: ["id": AnyJSON(tab.id.uuidString), "x": .number(x), "y": .number(y)])
+                                    })
+                                }
+                                .webViewOcclusionRegion()
+                                .padding(.top, 4)
+                        }
+                    }
+                    .zIndex(pane.movable == true && focused ? 1 : 0)
+                    .offset(x: rect.minX - area.minX + drag.width, y: rect.minY - area.minY + drag.height)
+                }
+            }
+        }
+        .frame(width: area.width, height: area.height, alignment: .topLeading)
+    }
+
+    private func placingSurfaces(in env: LayoutEnvironment, surfaces: WindowSurfaces, frames: WindowFrames,
+                                 settings: BrowserSettingsContext?, radius: CGFloat) -> LayoutEnvironment {
+        var result = env
+        result.surface = { node in
+            if let id = surfaces.previews[node.id] {
+                return AnyView(embeddedWebView(pageIDString: id.uuidString, cornerRadius: radius))
+            }
+            guard let area = frames.frames[node.id], let plan = surfaces.hosts[node.id] else { return AnyView(Color.clear) }
+            return AnyView(pageLayer(plan, in: area, environment: env, settings: settings,
+                                     radius: node.props?["cornerRadius"]?.number ?? radius, fullscreen: false))
+        }
+        return result
     }
 
     private func windowCanvas(size: CGSize, state: RuntimeState, rows: [ListSource: [AnyJSON]],
@@ -470,27 +739,31 @@ struct BrowserWindowView: View {
         )
         let document = layoutStore.document
         let hidden = closedViews(in: document)
-        let frames = WindowFrames(document, in: bounds, hidden: hidden) { natural($0) }
-        let internalPage = BrowserInternalPage.page(for: browser.activeTab?.url)
+        let sizedInput: RenderInput = {
+            var result = input
+            result.addArrangements(in: document, hidden: hidden, components: layoutStore.userComponents, bounds: bounds) { natural($0) }
+            return result
+        }()
+        let frames = WindowFrames(document, in: bounds, hidden: hidden, arrangements: runtime.arrangements) { natural($0) }
+        let internalPage = BrowserInternalPage.page(for: browser.focusedPage?.url)
         let isShowingInternalPage = internalPage != nil
         let isShowingSettings: Bool = {
             if case .settings = internalPage { return true }
             return false
         }()
-        let webRect: CGRect
-        if isElementFullscreenActive {
-            webRect = bounds
-        } else if let placed = document.webView.flatMap({ frames.frames[$0.id] }) {
-            webRect = placed
-        } else if isShowingInternalPage {
-            // Never render internal pages (Settings / Layout Editor / Add-on pages) at 0x0
-            // even if a custom or empty layout removed the WebView node.
-            webRect = bounds
-        } else {
-            webRect = .zero
+        let workspace = browser.pages.workspace.flatMap { name in
+            layoutStore.definition(for: name)?.isWorkspace == true ? runtime.workspaces[name] : nil
         }
-        let webOrigin = webRect.origin
-        let webSize = webRect.size
+        let surfaces = WindowSurfaces(document: document, frames: frames, hidden: hidden, bounds: bounds,
+            pages: browser.pages, workspace: workspace, fullscreen: isElementFullscreenActive || isLayoutEditorActive,
+            internalPage: isShowingInternalPage)
+        let focusFrame = surfaces.focusedFrame
+        let webRect = focusFrame
+        let rules = surfaces.links.merging(layoutStore.modifierRules) { plan, _ in plan }
+        let overlayNodes = surfaces.focusedHost.flatMap { document.node($0)?.children }
+        let overlays = LayoutDocument(root: overlayNodes?.isEmpty == false ? overlayNodes! : document.pagePanels, props: document.props)
+        let webOrigin = focusFrame.origin
+        let webSize = focusFrame.size
         let webRadius = document.props(of: LayoutDocument.webViewType)["cornerRadius"]?.number.map { CGFloat($0) }
             ?? webCornerRadius
         let liveEnvironment = layoutEnvironment(isPreview: false, rows: rows, provided: provided, input: input)
@@ -522,33 +795,21 @@ struct BrowserWindowView: View {
             .frame(width: size.width, height: size.height, alignment: .top)
             .allowsHitTesting(false)
 
-            Group {
-                if let activeTab = browser.activeTab {
-                    BrowserContentView(
-                        tab: activeTab,
-                        browser: browser,
-                        layoutStore: layoutStore,
-                        layoutEnvironment: liveEnvironment,
-                        settingsContext: settingsContext,
-                        shouldMountWebView: browser.shouldMountWebView(for: activeTab),
-                        webCornerRadius: webRadius,
-                        occlusionRects: isElementFullscreenActive ? [] : webViewOcclusionRects(
-                            rootRects: webViewOcclusionRootRects,
-                            webOrigin: webOrigin,
-                            webSize: webSize
-                        ),
-                        onWebViewMounted: {
-                            browser.webViewDidMount(for: activeTab.id)
-                        }
-                    )
-                } else {
-                    Color.white
-                }
+            if let plan = surfaces.standalone {
+                pageLayer(plan, in: bounds, environment: liveEnvironment, settings: settingsContext,
+                          radius: webRadius, fullscreen: isElementFullscreenActive)
+                    .offset(x: bounds.minX, y: bounds.minY)
+                    .zIndex(2)
             }
-            .frame(width: webSize.width, height: webSize.height, alignment: .topLeading)
-            .offset(x: webOrigin.x, y: webOrigin.y)
-            // Live panels may overlap the WebView. The editor owns input throughout its page.
-            .zIndex(isLayoutEditorActive ? 2 : 0)
+            Color.clear.allowsHitTesting(false)
+                .task(id: sizedInput) { await runtime.update(sizedInput) }
+                .onChange(of: surfaces.visible, initial: true) { _, ids in
+                    if browser.pages.visible != ids { browser.pages.visible = ids }
+                }
+                .onChange(of: surfaces.focusedHost, initial: true) { _, id in browser.pages.focusedHost = id }
+                .onChange(of: surfaces.adjacent, initial: true) { _, id in browser.pages.adjacent = id }
+                .onChange(of: rules, initial: true) { _, value in browser.pages.links = value }
+                .onChange(of: browser.profileGeneration) { _, _ in browser.pages.links = rules }
 
             if !isElementFullscreenActive {
                 let webViewOverlays = overlayComponents.filter { $0.overlayScope == "webview" }
@@ -557,7 +818,7 @@ struct BrowserWindowView: View {
                         .frame(width: webSize.width, height: webSize.height)
                         .clipShape(RoundedRectangle(cornerRadius: webRadius, style: .continuous))
                         .offset(x: webOrigin.x, y: webOrigin.y)
-                        .zIndex(0.5)
+                        .zIndex(1.3)
                 }
 
                 // The window frame: it moves the window, and shows when the page is loading.
@@ -565,7 +826,7 @@ struct BrowserWindowView: View {
                     .frame(width: size.width, height: topInset)
                     .contentShape(Rectangle())
 
-                if browser.activeTab?.isLoading == true {
+                if browser.focusedPage?.isLoading == true {
                     LoadingBezelPill()
                         .frame(width: size.width, height: topChromeHeight)
                         .allowsHitTesting(false)
@@ -576,22 +837,23 @@ struct BrowserWindowView: View {
                     document: document,
                     frames: frames,
                     size: size,
-                    environment: liveEnvironment,
+                    environment: placingSurfaces(in: liveEnvironment, surfaces: surfaces, frames: frames,
+                                                   settings: settingsContext, radius: webRadius),
                     hidden: hidden,
                     occludesWebView: true
                 )
                 .zIndex(1)
 
-                let hasPinnedPageOverlay = document.pagePanels.contains { PageContentLayout.anchor(of: $0) == .page }
+                let hasPinnedPageOverlay = overlays.root.contains { PageContentLayout.anchor(of: $0) == .page }
                 if !isShowingInternalPage && webSize.width > 0 && webSize.height > 0
                     && (browser.autofillOverlay != nil || browser.videoOverlay != nil || hasPinnedPageOverlay) {
                     PageContentOverlayLayer(
-                        document: document.pageOverlayDocument,
+                        document: overlays,
                         autofill: browser.autofillOverlay,
                         video: browser.videoOverlay,
-                        tabID: browser.activeTab?.id,
-                        webRect: webRect,
-                        zoom: browser.activeTab?.pageZoom ?? 1,
+                        pageID: browser.focusedPage?.id,
+                        webRect: focusFrame,
+                        zoom: browser.focusedPage?.pageZoom ?? 1,
                         size: size,
                         environment: liveEnvironment,
                         natural: { natural($0) },
@@ -657,6 +919,12 @@ struct BrowserWindowView: View {
         .animation(.easeInOut(duration: 0.16), value: browser.bezelStyle)
         .animation(.easeInOut(duration: 0.18), value: isOnboardingPresented)
         .onChange(of: openComponents) { before, after in componentsChanged(from: before, to: after) }
+        .onReceive(NotificationCenter.default.publisher(for: AddonRuntime.invalidated)) { notification in
+            guard let contract = notification.object as? String, browser.activeProfileID == profileStore.activeProfileID else { return }
+            let info = notification.userInfo?["change"] as? AnyJSON ?? ["contract": AnyJSON(contract)]
+            if let id = info["windowId"]?.string, id != browser.eventWindowID { return }
+            dispatchEvent("serviceChanged", info)
+        }
     }
 
     /// Open overlay components scoped strictly to the WebView area (e.g. PageFailure)
@@ -840,9 +1108,9 @@ struct BrowserWindowView: View {
         layoutStore.natural(node)
     }
 
-    private func isPageTabOpen(_ definition: ComponentDefinition) -> Bool {
+    private func isComponentPageOpen(_ definition: ComponentDefinition) -> Bool {
         guard definition.opensAs == .page else { return false }
-        return browser.tabs.contains { tab in
+        return browser.pages.open.contains { tab in
             if case .component(let route) = BrowserInternalPage.page(for: tab.url) {
                 return route == definition.pageRoute
             }
@@ -850,9 +1118,9 @@ struct BrowserWindowView: View {
         }
     }
 
-    private func isPageTabActive(_ definition: ComponentDefinition) -> Bool {
+    private func isComponentPageFocused(_ definition: ComponentDefinition) -> Bool {
         guard definition.opensAs == .page,
-              case .component(let route) = BrowserInternalPage.page(for: browser.activeTab?.url) else {
+              case .component(let route) = BrowserInternalPage.page(for: browser.focusedPage?.url) else {
             return false
         }
         return route == definition.pageRoute
@@ -880,7 +1148,7 @@ struct BrowserWindowView: View {
         case .nowhere:
             return false
         case .page:
-            return runtime.trees[name] != nil && isPageTabOpen(definition)
+            return runtime.trees[name] != nil && isComponentPageOpen(definition)
         case .placed, .overlay:
             let placed = definition.opensAs == .placed
             // Panels and the traffic lights have nothing to render first.
@@ -921,9 +1189,12 @@ struct BrowserWindowView: View {
     /// The panels that open on demand around an always-open component. Opening or closing the component
     /// opens or closes them instead, so a panel's contents can open it, like the downloads list.
     private func panelsOpening(_ name: String) -> [LayoutNode] {
+        let document = layoutStore.document
+        if let list = document.node(name), list.isList {
+            return document.ancestors(of: name).filter { $0.isPanel && !$0.settings.alwaysShowing }
+        }
         guard LayoutDocument.panelID(name) == nil, let definition = layoutStore.definition(for: name),
               definition.opensAs == .placed, definition.alwaysOpen else { return [] }
-        let document = layoutStore.document
         var panels: [LayoutNode] = []
         for node in document.allNodes where node.role == .view && (node.name == name || node.type == name) {
             if let panel = document.ancestors(of: node.id).last(where: { !$0.settings.alwaysShowing }),
@@ -936,7 +1207,17 @@ struct BrowserWindowView: View {
 
     /// Every component that is open right now.
     private var openComponents: Set<String> {
-        Set(layoutStore.activeDefinitions.map(\.type).filter { isOpen($0) })
+        var opened = Set(layoutStore.activeDefinitions.map(\.type).filter { isOpen($0) })
+        let document = layoutStore.document
+        for (list, host) in LayoutStore.providedLists(in: document, components: layoutStore.userComponents)
+            where document.ancestors(of: list.id).filter(\.isPanel).allSatisfy({ isOpen($0.name) }) {
+            for provider in Contributions.sources(for: host, in: layoutStore.userComponents)
+                where !list.listSettings.disabledProviders.contains(provider.type) {
+                opened.insert(LayoutDocument.instanceName(provider.type, list.id))
+            }
+        }
+        if let workspace = browser.pages.workspace { opened.insert(workspace) }
+        return opened
     }
 
     /// Runs components' onOpen and onClose, and puts closed components back to their starting state.
@@ -997,17 +1278,10 @@ struct BrowserWindowView: View {
             .fixedSize(horizontal: definition.width == nil, vertical: definition.height == nil)
     }
 
-    /// Finds the active component that handles `command`, prioritizing placed views frontmost-first.
     private func activeHandler(for command: String, excluding component: String) -> ComponentDefinition? {
-        let active = layoutStore.activeComponents.filter { $0.type != component && $0.handles[command] != nil }
-        guard !active.isEmpty else { return nil }
-        let byType = Dictionary(uniqueKeysWithValues: active.map { ($0.type, $0) })
-        for node in layoutStore.document.root.reversed() {
-            for sub in node.flattened.reversed() where sub.role == .view {
-                if let match = byType[sub.name] ?? byType[sub.type] { return match }
-            }
+        layoutStore.behavior.provider("command." + command) {
+            $0.type != LayoutDocument.baseType(component) && $0.handles[command] != nil
         }
-        return active.first
     }
 
     /// Whether a built-in keybind command can run right now, so add-on-only shortcuts pass through
@@ -1026,21 +1300,18 @@ struct BrowserWindowView: View {
     private func isActionActive(_ action: PieceAction) -> Bool {
         if action.kind == .toggle && !action.target.isEmpty {
             if let definition = layoutStore.definition(for: action.target), definition.opensAs == .page {
-                return isPageTabActive(definition)
+                return isComponentPageFocused(definition)
             }
             return isOpen(action.target)
         }
         if action.kind == .command {
             if let handler = activeHandler(for: action.target, excluding: "") {
                 if handler.opensAs == .page {
-                    return isPageTabActive(handler)
+                    return isComponentPageFocused(handler)
                 }
                 return isOpen(handler.type)
             }
-            if action.target == "downloads" {
-                return layoutStore.nodes(withRole: "downloads").contains { isOpen($0.name) }
-                    || (!layoutStore.lists(of: .downloads).isEmpty && isOpen(ListSource.downloads.name))
-            }
+
         }
         return false
     }
@@ -1048,13 +1319,13 @@ struct BrowserWindowView: View {
     /// Runs an action from `component`. `host` is the enclosing window-level component (kept open while
     /// a child opened from its slot stays open). `origin` gates sensitive host actions.
     private func perform(_ action: PieceAction, in component: String, host: String, origin: ActionOrigin,
-                         event: AnyJSON?, handled: Set<String> = []) {
+                         event: AnyJSON?, handled: Set<String> = [], keyItem: AnyJSON? = nil) {
         let target = action.target.isEmpty ? component : action.target
         // A component that's always open inside a panel opens and closes with that panel: the one the
         // action came from, else an open one, else the first.
         let panels = action.kind == .open || action.kind == .toggle || action.kind == .close ? panelsOpening(target) : []
         let panel = panels.first { $0.name == host } ?? panels.first { isOpen($0.name) } ?? panels.first
-        let name = panel?.name ?? target
+        let name = panel?.name ?? layoutStore.document.node(target).flatMap { $0.isList ? $0.name : nil } ?? target
         let ownerHost = host.isEmpty ? component : host
         // A component opened from inside another keeps its enclosing host open until it closes.
         // When opened via keybind/menu (no enclosing host passed), resolve the placed root that slots it.
@@ -1070,8 +1341,9 @@ struct BrowserWindowView: View {
             case .nowhere:
                 return
             case .page:
+                guard AriaSDK.Policy.isAllowed("openPage", origin: origin) else { return }
                 let page = BrowserInternalPage.component(route: definition.pageRoute)
-                if action.kind == .toggle && isPageTabActive(definition) {
+                if action.kind == .toggle && isComponentPageFocused(definition) {
                     browser.closeInternalPage(page)
                 } else {
                     openInternalPage(page)
@@ -1089,6 +1361,7 @@ struct BrowserWindowView: View {
             }
         case .close:
             if let definition = layoutStore.definition(for: name), definition.opensAs == .page {
+                guard AriaSDK.Policy.isAllowed("closePage", origin: origin) else { return }
                 browser.closeInternalPage(.component(route: definition.pageRoute))
             } else {
                 if panels.isEmpty || panels.contains(where: { $0.name == host }) { runtime.close(name) }
@@ -1102,16 +1375,23 @@ struct BrowserWindowView: View {
                 arg = .object(object)
             }
             runCommand(action.target, arg, from: component, host: ownerHost, origin: origin, handled: handled)
-        case .openTab:
-            _ = browser.openNewTab(from: action.target.isEmpty ? event?.string ?? "" : action.target)
+        case .openAddress:
+            guard AriaSDK.Policy.isAllowed("openPage", origin: origin) else { return }
+            _ = browser.openNewPage(from: action.target.isEmpty ? event?.string ?? "" : action.target)
         case .navigate:
+            guard AriaSDK.Policy.isAllowed("navigatePage", origin: origin) else { return }
             _ = browser.navigateAddress(action.target.isEmpty ? event?.string ?? "" : action.target)
         case .set:
             guard !component.isEmpty else { return }
             runtime.setLocal(component, action.target, action.arg ?? event)
         case .fn:
+            let profile = browser.profileGeneration
+            let source = layoutStore.sources[LayoutDocument.baseType(component)]
             Task {
-                for next in await runtime.call(component, action, event: event) where next.kind != .fn {
+                guard profile == browser.profileGeneration else { return }
+                let actions = await runtime.call(component, action, event: event, keyItem: keyItem)
+                guard profile == browser.profileGeneration, source == layoutStore.sources[LayoutDocument.baseType(component)] else { return }
+                for next in actions where next.kind != .fn {
                     perform(next, in: component, host: host, origin: origin, event: nil, handled: handled)
                 }
             }
@@ -1135,7 +1415,72 @@ struct BrowserWindowView: View {
             perform(action, in: handler.type, host: host, origin: origin, event: arg, handled: handled.union([command]))
             return
         }
+        if origin == .userKey, ["moveSelection", "listKey", "chooseSelection"].contains(command),
+           let list = arg?["list"]?.string, let shown = providedList(named: list) {
+            if command == "moveSelection" && !isOpen(shown.list.name) {
+                perform(PieceAction(kind: .open, target: shown.list.id), in: component, host: component, origin: origin, event: nil)
+            }
+            let address = browser.address
+            let values = LayoutStore.boundInputs(for: shown.list, provider: shown.provider,
+                addressList: address.owner == nil ? nil : address.list ?? "", value: browser.inputValue)
+            let instance = LayoutDocument.instanceName(shown.provider.type, shown.list.id)
+            // Plain Return submits free text immediately unless an arrow is still waiting.
+            let needsRows = command != "chooseSelection" || arg?["otherwise"] == nil || browser.listSelection[shown.list.id] != nil
+            if runtime.enqueueIfRendering(instance, inputs: values, needsRows: needsRows, perform: {
+                runCommand(command, arg, from: component, host: host, origin: origin, handled: handled)
+            }) { return }
+        }
+        // Existing command consumers use the selected contract's extension chain, too.
+        if let target = services.hookedContract(for: command), !component.isEmpty {
+            let profile = browser.activeProfileID
+            Task {
+                do {
+                    _ = try await services.callFromComponent(component, windowID: browser.eventWindowID, profile: profile,
+                        contract: target, range: "^1", method: command, payload: arg ?? .null,
+                        origin: origin, uses: callerUses, browser: browser)
+                } catch { if browser.activeProfileID == profile { runtime.report(component, error.localizedDescription) } }
+            }
+            return
+        }
         switch command {
+        case "requestService":
+            guard let contract = arg?["contract"]?.string, let method = arg?["method"]?.string,
+                  let key = arg?["key"]?.string, !key.isEmpty,
+                  let range = layoutStore.definition(for: component)?.services[contract] else { return }
+            let ticket = runtime.beginRequest(component, key: key)
+            let profile = browser.activeProfileID
+            let generation = browser.profileGeneration
+            let source = layoutStore.sources[LayoutDocument.baseType(component)]
+            Task {
+                do {
+                    let reply = try await AddonRuntime.shared.callFromComponent(component, windowID: browser.eventWindowID,
+                        profile: profile, contract: contract, range: range, method: method, payload: arg?["payload"] ?? .null, origin: origin, uses: callerUses, browser: browser)
+                    guard runtime.finishRequest(component, key: key, ticket: ticket), generation == browser.profileGeneration, source == layoutStore.sources[LayoutDocument.baseType(component)] else { return }
+                    runtime.setLocal(component, key, reply)
+                } catch {
+                    if runtime.finishRequest(component, key: key, ticket: ticket), generation == browser.profileGeneration { runtime.report(component, error.localizedDescription) }
+                }
+            }
+        case "useWorkspace":
+            guard let name = arg?.string ?? arg?["name"]?.string else { return }
+            let active = arg?["active"]?.bool ?? (name != browser.pages.workspace)
+            if name.isEmpty || (!active && name == browser.pages.workspace) { browser.pages.workspace = nil }
+            else if active && layoutStore.definition(for: name)?.isWorkspace == true { browser.pages.workspace = name }
+        case "openPage":
+            if let raw = arg?["url"]?.string, let url = URL(string: raw), BrowserNavigation.isAllowedExternalURL(url) {
+                let page = browser.openKernelPage(url: url, background: arg?["background"]?.bool == true)
+                if let metadata = arg?["metadata"], !component.isEmpty {
+                    browser.pages.annotate(metadata, page: page.id.uuidString, owner: LayoutDocument.baseType(component))
+                    browser.persistSession()
+                }
+            }
+        case "pageMetadata":
+            guard let id = arg?["id"]?.string, !component.isEmpty, let value = arg?["value"] else { return }
+            let key = LayoutDocument.baseType(component)
+            if browser.pages.metadata[key]?[id] != value {
+                browser.pages.annotate(value, page: id, owner: key)
+                browser.persistSession()
+            }
         case "autofillChoose" where component.isEmpty:
             if let index = arg?.number.map({ Int($0) }) { browser.chooseAutofill(index) }
         case "videoControl" where component.isEmpty:
@@ -1154,26 +1499,29 @@ struct BrowserWindowView: View {
             try? layoutStore.resetToDefaultLayout()
             layoutHistory.clear(for: profileStore.activeProfileID)
         case "editAddress" where !layoutStore.nodes(withRole: "address").isEmpty:
-            beginAddress(.navigate, text: arg?.string ?? browser.activeTab?.addressText ?? "")
-        case "newTab" where (arg?.string ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+            beginAddress(.navigate, text: arg?.string ?? browser.focusedPage?.addressText ?? "", sender: component)
+        case "newPage" where (arg?.string ?? "").trimmingCharacters(in: .whitespaces).isEmpty
             && !layoutStore.nodes(withRole: "address").isEmpty:
             // A field that's always showing edits in place on a blank tab; one in a panel opens it, and
             // what's typed opens in a new tab. The layout editor covers the window's panels, so from it
             // the new tab opens first and its address is edited there.
             if isLayoutEditorActive || layoutStore.nodes(withRole: "address").contains(where: { panelsOpening($0.name).isEmpty }) {
-                browser.newTab()
+                browser.newPage()
                 beginAddress(.navigate, text: "")
             } else {
-                beginAddress(.newTab, text: "")
+                beginAddress(.newPage, text: "")
             }
         case "focusAddress":
             // The address field took the keyboard: start editing, unless that's already under way.
-            if !browser.address.isEditing {
+            if !browser.address.isEditing || component != browser.address.owner {
                 runCommand("editAddress", nil, from: component, host: host, origin: origin, handled: handled)
             }
         case "typeAddress":
+            if let field = layoutStore.nodes(withRole: "address").first(where: { $0.name == component }), field.name != browser.address.owner {
+                beginAddress(.navigate, text: "", sender: component)
+            }
             browser.typeAddress(arg?.string ?? "")
-            openLinked(by: layoutStore.nodes(withRole: "address"), typed: browser.address.text)
+            openLinked(by: layoutStore.nodes(withRole: "address").filter { $0.name == browser.address.owner }, typed: browser.address.text)
         case "setInput":
             guard let name = arg?["name"]?.string, !name.isEmpty else { return }
             let text = arg?["text"]?.string ?? ""
@@ -1198,28 +1546,30 @@ struct BrowserWindowView: View {
             chooseRow(id, inList: list, action: arg?["action"]?.string, origin: origin)
         case "listKey":
             guard let list = arg?["list"]?.string, let key = arg?["key"]?.string,
-                  let shown = providedList(named: list), let action = shown.provider.onKey else { return }
-            let name = LayoutStore.providerName(of: shown.list)
-            perform(action, in: name, host: name, origin: origin, event: AnyJSON(key))
+                  let shown = providedList(named: list) else { return }
+            // A row can opt into a key (e.g. Tab completion). Only its own provider
+            // receives the row. Without an opt-in keep the original list handler.
+            let selected = browser.listSelection[shown.list.id]
+            let matches = shown.rows.filter { $0["keys"]?.array?.contains(AnyJSON(key)) == true }
+            let item = matches.first { $0["id"]?.string == selected }
+                ?? (shown.provider.merge?.bestKeys?.contains(key) == true ? matches.first : nil)
+            let owner = item?["_source"]?.string.flatMap { layoutStore.definition(for: $0) } ?? shown.provider
+            guard let action = owner.onKey else { return }
+            let name = LayoutDocument.instanceName(owner.type, shown.list.id)
+            perform(action, in: name, host: name, origin: origin, event: AnyJSON(key), keyItem: item.map(Contributions.payload))
         case "submitAddress":
             browser.submitAddress(arg?.string)
             finishAddress(focusPage: true)
         case "endAddress":
             finishAddress(focusPage: true)
         case "blurAddress":
-            blurAddress()
+            if component == browser.address.owner { blurAddress() }
         case "find" where arg == nil && !layoutStore.nodes(withRole: "find").isEmpty:
             for field in layoutStore.nodes(withRole: "find") where !panelsOpening(field.name).isEmpty {
                 perform(PieceAction(kind: .open, target: field.name), in: field.name, host: field.name, origin: origin, event: nil)
             }
             FocusKeyBuffer.start(in: windowReference.window)
             browser.focusFind()
-        case "downloads" where !layoutStore.nodes(withRole: "downloads").isEmpty || !layoutStore.lists(of: .downloads).isEmpty:
-            let names = layoutStore.nodes(withRole: "downloads").map(\.name)
-                + (layoutStore.lists(of: .downloads).isEmpty ? [] : [ListSource.downloads.name])
-            for name in names {
-                perform(PieceAction(kind: .toggle, target: name), in: name, host: name, origin: origin, event: nil)
-            }
         default:
             if !browser.runAddonCommand(
                 command,
@@ -1238,9 +1588,11 @@ struct BrowserWindowView: View {
     /// A field's linked list, like its suggestions, opens once something is typed, and closes when it's
     /// cleared, unless a panel the field itself sits in opens with it (like an Arc-style centered prompt).
     private func openLinked(by fields: [LayoutNode], typed text: String) {
+        runtime.cancelListKeys()
         let typed = !text.trimmingCharacters(in: .whitespaces).isEmpty
         for field in fields {
-            guard let linked = field.props?["linked"]?.string, !linked.isEmpty else { continue }
+            guard let linked = layoutStore.document.linkedList(for: field)?.id else { continue }
+            browser.selectListRow(linked, nil)
             if !typed {
                 let ancestors = Set(layoutStore.document.ancestors(of: field.id).map(\.id))
                 if panelsOpening(linked).contains(where: { ancestors.contains($0.id) }) { continue }
@@ -1279,31 +1631,41 @@ struct BrowserWindowView: View {
         let targetID = next >= 0 && next < count ? shown.rows[next]["id"]?.string : nil
         browser.selectListRow(shown.list.id, targetID)
         // Tell the provider which row the arrow keys are on now, or that they're on none.
-        if let action = shown.provider.onHighlight {
-            var row: AnyJSON = .null
-            if case .object(var object)? = targetID.flatMap({ id in shown.rows.first { $0["id"]?.string == id } }) {
-                object["selected"] = nil
-                row = .object(object)
-            }
-            let name = LayoutStore.providerName(of: shown.list)
-            perform(action, in: name, host: name, origin: .userKey, event: row)
+        let target = targetID.flatMap { id in shown.rows.first { $0["id"]?.string == id } } ?? .null
+        let owner = target["_source"]?.string.flatMap { layoutStore.definition(for: $0) }
+        let previous = shown.rows.first { $0["id"]?.string == currentID }?["_source"]?.string
+        if let previous, previous != owner?.type, let action = layoutStore.definition(for: previous)?.onHighlight {
+            let name = LayoutDocument.instanceName(previous, shown.list.id)
+            perform(action, in: name, host: name, origin: .userKey, event: .null)
+        }
+        if let owner, let action = owner.onHighlight {
+            let name = LayoutDocument.instanceName(owner.type, shown.list.id)
+            perform(action, in: name, host: name, origin: .userKey, event: Contributions.payload(target))
         }
     }
 
-    /// Runs each active component's handler for a browser event (see `ComponentEvent`). A provider runs it
-    /// once, as its first list.
+    /// Each live instance receives its own state and bound inputs.
     private func dispatchEvent(_ event: String, _ payload: AnyJSON) {
+        if event != "serviceChanged" && browser.activeProfileID == profileStore.activeProfileID {
+            AddonRuntime.shared.pageEvent(event, payload: payload, windowID: browser.eventWindowID)
+        }
         let lists = LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents)
         for definition in layoutStore.activeComponents {
             guard let action = definition.on[event] else { continue }
-            let name: String
-            if definition.provider != nil {
-                guard let list = lists.first(where: { $0.provider.type == definition.type })?.list else { continue }
-                name = LayoutStore.providerName(of: list)
-            } else {
-                name = definition.type
+            if event == "serviceChanged" {
+                guard let name = payload["contract"]?.string, let range = definition.services[name],
+                      let spec = services.publicContract(name), AddonSemver(spec.version)?.satisfies(range) == true,
+                      spec.section.map({ definition.uses.contains($0) }) ?? true else { continue }
             }
-            perform(action, in: name, host: name, origin: .lifecycle, event: payload)
+            if definition.provider != nil {
+                for (list, host) in lists where !list.listSettings.disabledProviders.contains(definition.type)
+                    && Contributions.sources(for: host, in: layoutStore.userComponents).contains(where: { $0.type == definition.type }) {
+                    let name = LayoutDocument.instanceName(definition.type, list.id)
+                    perform(action, in: name, host: name, origin: .lifecycle, event: payload)
+                }
+            } else {
+                perform(action, in: definition.type, host: definition.type, origin: .lifecycle, event: payload)
+            }
         }
     }
 
@@ -1321,32 +1683,42 @@ struct BrowserWindowView: View {
     private func chooseRow(_ id: String, inList listID: String, action actionID: String? = nil, origin: ActionOrigin) {
         guard let shown = LayoutStore.providedLists(in: layoutStore.document, components: layoutStore.userComponents)
                 .first(where: { $0.list.id == listID }),
-              let action = shown.provider.onSelect,
-              case .object(var row)? = providedRows[listID]?.first(where: { $0["id"]?.string == id }) else { return }
-        row["selected"] = nil
+              let data = providedRows[listID]?.first(where: { $0["id"]?.string == id }),
+              let source = data["_source"]?.string,
+              let owner = Contributions.sources(for: shown.provider, in: layoutStore.userComponents).first(where: { $0.type == source }),
+              let action = owner.onSelect,
+              case .object(var row) = Contributions.payload(data) else { return }
         if let actionID { row["action"] = AnyJSON(actionID) }
-        let name = LayoutStore.providerName(of: shown.list)
+        let name = LayoutDocument.instanceName(owner.type, shown.list.id)
         perform(action, in: name, host: name, origin: origin, event: .object(row))
     }
 
     // MARK: Address & Inputs
 
     /// Starts typing an address, opening the panels around the address fields.
-    private func beginAddress(_ mode: AddressEditing.Mode, text: String) {
+    private func beginAddress(_ mode: AddressEditing.Mode, text: String, sender: String = "") {
+        runtime.cancelListKeys()
+        let fields = layoutStore.nodes(withRole: "address")
+        guard let field = fields.first(where: { $0.name == sender })
+                ?? fields.first(where: { $0.name == browser.address.owner })
+                ?? fields.first(where: { panelsOpening($0.name).isEmpty }) ?? fields.first else { return }
+        if browser.address.isEditing && browser.address.owner != field.name { finishAddress(focusPage: false) }
         FocusKeyBuffer.start(in: windowReference.window)
-        browser.beginAddress(mode, text: text)
+        browser.beginAddress(mode, text: text, owner: field.name, list: layoutStore.document.linkedList(for: field)?.id)
         browser.refreshHistoryEntries()
-        for field in layoutStore.nodes(withRole: "address") where !panelsOpening(field.name).isEmpty {
+        if !panelsOpening(field.name).isEmpty {
             perform(PieceAction(kind: .open, target: field.name), in: field.name, host: field.name, origin: .userAction, event: nil)
         }
     }
 
     /// Stops typing an address: closes what the address fields opened, and the panels around them.
     private func finishAddress(focusPage: Bool) {
+        runtime.cancelListKeys()
         FocusKeyBuffer.cancel()
+        let owner = browser.address.owner
         browser.endAddress()
-        for field in layoutStore.nodes(withRole: "address") {
-            if let linked = field.props?["linked"]?.string, !linked.isEmpty {
+        for field in layoutStore.nodes(withRole: "address") where field.name == owner {
+            if let linked = layoutStore.document.linkedList(for: field)?.id {
                 perform(PieceAction(kind: .close, target: linked), in: field.name, host: field.name, origin: .userAction, event: nil)
             }
             if !panelsOpening(field.name).isEmpty {
@@ -1381,11 +1753,12 @@ struct BrowserWindowView: View {
 
     /// A named input field lost the keyboard: close its linked panel once any click in progress finishes.
     private func blurInput(_ name: String) {
+        runtime.cancelListKeys()
         let snapshot = browser.inputValue(name)
         afterMouseUp {
             guard browser.inputValue(name) == snapshot else { return }
             for field in layoutStore.nodes(withRole: "input") where field.props?["input"]?.string == name {
-                guard let linked = field.props?["linked"]?.string, !linked.isEmpty else { continue }
+                guard let linked = layoutStore.document.linkedList(for: field)?.id else { continue }
                 let ancestors = Set(layoutStore.document.ancestors(of: field.id).map(\.id))
                 if panelsOpening(linked).contains(where: { ancestors.contains($0.id) }) { continue }
                 perform(PieceAction(kind: .close, target: linked), in: field.name, host: field.name,
@@ -1436,9 +1809,10 @@ struct BrowserWindowView: View {
             local: Dictionary(uniqueKeysWithValues: input.sources.keys.map { ($0, runtime.localState($0)) }),
             setLocal: { name, key, value in runtime.setLocal(name, key, value) },
             favicon: { browser.addonFavicon($0) },
-            webView: { tabIDString, radius in
-                AnyView(embeddedWebView(tabIDString: tabIDString, cornerRadius: radius))
+            webView: { pageIDString, radius in
+                AnyView(embeddedWebView(pageIDString: pageIDString, cornerRadius: radius))
             },
+            arrangements: runtime.arrangements,
             accent: .accentColor,
             listItems: rows,
             providedItems: provided
@@ -1453,40 +1827,12 @@ struct BrowserWindowView: View {
         }
     }
 
-    /// Renders a live WebView primitive for `webview({ tab })` inside add-on UI (e.g. split view or peek panels).
-    /// Keyed by stable tab ID so re-renders preserve page state and never reload the WebView.
+    /// Imperative preview pieces never claim or reparent a live page.
     @ViewBuilder
-    private func embeddedWebView(tabIDString: String?, cornerRadius: CGFloat) -> some View {
-        let targetTab: BrowserTab? = {
-            if let tabIDString, let uuid = UUID(uuidString: tabIDString) {
-                return browser.tabs.first { $0.id == uuid }
-            }
-            return browser.activeTab
-        }()
-        if let tab = targetTab {
-            if let page = BrowserInternalPage.page(for: tab.url) {
-                Color(nsColor: .windowBackgroundColor)
-                    .overlay {
-                        VStack(spacing: 6) {
-                            Image(systemName: page.iconSystemName)
-                                .font(.system(size: 18))
-                                .foregroundStyle(.secondary)
-                            Text(page.title)
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            } else {
-                WebView(
-                    webView: tab.webView,
-                    cornerRadius: cornerRadius,
-                    occlusionRects: [],
-                    onMount: { browser.webViewDidMount(for: tab.id) }
-                )
-                .id(tab.id)
-            }
-        } else {
-            Color.clear
+    private func embeddedWebView(pageIDString: String?, cornerRadius: CGFloat) -> some View {
+        let id = pageIDString.flatMap(UUID.init(uuidString:)) ?? browser.focusedPageID
+        if let page = browser.openWebPages.first(where: { $0.id == id }) {
+            PagePreview(page: page).clipShape(RoundedRectangle(cornerRadius: cornerRadius)).id(page.id)
         }
     }
 
@@ -1606,6 +1952,26 @@ struct BrowserWindowView: View {
                 width: intersection.width,
                 height: intersection.height
             )
+        }
+    }
+}
+
+/// Only the native view can display the image. No pixels cross the add-on bridge.
+private struct PagePreview: View {
+    @ObservedObject var page: BrowserPage
+    @State private var image: NSImage?
+    var body: some View {
+        ZStack {
+            Color(nsColor: .controlBackgroundColor)
+            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            else { Text(page.displayTitle).lineLimit(1) }
+        }
+        .task(id: page.isLoading) {
+            guard !page.isLoading, !page.webView.bounds.isEmpty else { return }
+            let config = WKSnapshotConfiguration()
+            config.snapshotWidth = 480
+            let captured = try? await page.webView.takeSnapshot(configuration: config)
+            if !Task.isCancelled { image = captured }
         }
     }
 }

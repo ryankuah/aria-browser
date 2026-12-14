@@ -11,7 +11,7 @@ typealias PageReply = @MainActor @Sendable (Any?, String?) -> Void
 final class PageContentRuntime {
     struct PasskeyRequest {
         let pageRequestID: String
-        let tabID: BrowserTab.ID
+        let pageID: BrowserPage.ID
         let rpID: String
         let origin: String
         let challenge: Data
@@ -45,27 +45,27 @@ final class PageContentRuntime {
         request.reply(payload, nil)
     }
 
-    fileprivate func conditionalRequest(for tabID: BrowserTab.ID) -> (key: String, request: PasskeyRequest)? {
-        passkeyRequests.first { $0.value.tabID == tabID && $0.value.isConditional }.map { ($0.key, $0.value) }
+    fileprivate func conditionalRequest(for pageID: BrowserPage.ID) -> (key: String, request: PasskeyRequest)? {
+        passkeyRequests.first { $0.value.pageID == pageID && $0.value.isConditional }.map { ($0.key, $0.value) }
     }
 
     /// Ends a tab's passkey requests, when its page goes away or it starts another.
-    func cancelPasskeys(tabID: BrowserTab.ID) {
-        for (key, request) in passkeyRequests where request.tabID == tabID {
+    func cancelPasskeys(pageID: BrowserPage.ID) {
+        for (key, request) in passkeyRequests where request.pageID == pageID {
             finish(key, PageContentErrors.notAllowed)
         }
     }
 
-    func cancel(tabID: BrowserTab.ID) {
-        cancelPasskeys(tabID: tabID)
-        let prefix = tabID.uuidString + "|"
+    func cancel(pageID: BrowserPage.ID) {
+        cancelPasskeys(pageID: pageID)
+        let prefix = pageID.uuidString + "|"
         lastUsernames = lastUsernames.filter { !$0.key.hasPrefix(prefix) }
-        forgetFrames(tabID: tabID)
+        forgetFrames(pageID: pageID)
     }
 
     /// Forgets a tab's frames, as its page goes away.
-    func forgetFrames(tabID: BrowserTab.ID) {
-        guard let webView = browser?.tabs.first(where: { $0.id == tabID })?.webView else { return }
+    func forgetFrames(pageID: BrowserPage.ID) {
+        guard let webView = browser?.pages.open.first(where: { $0.id == pageID })?.webView else { return }
         frames = frames.filter { $0.value.webView != nil && $0.value.webView !== webView }
     }
 
@@ -89,7 +89,7 @@ struct AutofillOverlay: Equatable {
         var message: String
     }
 
-    let tabID: BrowserTab.ID
+    let pageID: BrowserPage.ID
     /// The frame script that asked for it.
     let token: String
     let origin: String?
@@ -101,7 +101,7 @@ struct AutofillOverlay: Equatable {
 
 /// The control showing over a video. `rect` is the video, in the tab's page, in CSS pixels.
 struct VideoOverlay: Equatable {
-    let tabID: BrowserTab.ID
+    let pageID: BrowserPage.ID
     let token: String
     let videoID: String
     var rect: CGRect
@@ -155,7 +155,7 @@ extension BrowserState {
         next.defaultVideoSpeed = PageContentSettings.clampedSpeed(next.defaultVideoSpeed)
         guard next != pageContentSettings else { return }
         Task { [persistence] in
-            await AddonServiceBridge.saveSetting(key: PageContentSettings.settingKey, value: next.encoded, fallback: persistence)
+            await persistence.saveSetting(key: PageContentSettings.settingKey, value: next.encoded)
         }
         for browser in BrowserWindowCoordinator.shared.browsers where browser.activeProfileID == activeProfileID {
             browser.adoptPageContentSettings(next)
@@ -167,7 +167,7 @@ extension BrowserState {
         guard settings != previous else { return }
         pageContentSettings = settings
         if !settings.passkeysEnabled {
-            for tab in tabs { pageContentRuntime.cancelPasskeys(tabID: tab.id) }
+            for tab in pages.open { pageContentRuntime.cancelPasskeys(pageID: tab.id) }
         }
         // Only rebuild WKUserScripts on open tabs when passkeys injection changes or non-speed settings change;
         // speed-only updates (e.g. clicking +/- with remembersVideoSpeed) are already applied live below.
@@ -176,10 +176,10 @@ extension BrowserState {
         previousWithoutSpeed.defaultVideoSpeed = 1
         nextWithoutSpeed.defaultVideoSpeed = 1
         if previousWithoutSpeed != nextWithoutSpeed {
-            applyPageScriptsToOpenTabs()
+            applyPageScriptsToOpenPages()
         }
         let update = PageContentScripts.liveUpdate(settings)
-        for tab in tabs {
+        for tab in pages.open {
             tab.webView.evaluateJavaScript(update, in: nil, in: PageContentScripts.world) { _ in }
         }
     }
@@ -188,8 +188,8 @@ extension BrowserState {
     func refreshPageContentData() {
         let generation = profileGeneration
         Task { @MainActor [weak self, persistence] in
-            let passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
-            let never = await AddonServiceBridge.loadNeverSaveOrigins(fallback: persistence)
+            let passkeys = await persistence.loadPasskeys()
+            let never = await persistence.loadNeverSaveOrigins()
             guard let self, self.profileGeneration == generation else { return }
             self.passkeys = passkeys
             self.neverSaveOrigins = never
@@ -203,12 +203,12 @@ extension BrowserState {
         } else {
             neverSaveOrigins.removeAll { $0 == origin }
         }
-        Task { [persistence] in await AddonServiceBridge.setNeverSave(origin: origin, isNeverSaved, fallback: persistence) }
+        Task { [persistence] in await persistence.setNeverSave(origin: origin, isNeverSaved) }
     }
 
     func deletePasskey(id: String) {
         passkeys.removeAll { $0.id == id }
-        Task { [persistence] in await AddonServiceBridge.deletePasskey(id: id, fallback: persistence) }
+        Task { [persistence] in await persistence.deletePasskey(id: id) }
     }
 
     // MARK: - Autofill and video messages
@@ -217,7 +217,7 @@ extension BrowserState {
         _ type: String,
         _ body: [String: Any],
         frame: WKFrameInfo,
-        tab: BrowserTab,
+        tab: BrowserPage,
         reply: @escaping PageReply
     ) {
         let origin = Self.loginOrigin(of: frame)
@@ -235,16 +235,18 @@ extension BrowserState {
                 let matches = await self.autofillRows(kind: kind, typed: typed, maxLength: maxLength, origin: origin,
                                                    frame: frame, tab: tab)
                 guard ticket == self.pageContentRuntime.autofillTicket else { return reply(["count": 0], nil) }
-                let list = LayoutStore.shared.document.pagePanels
+                let document = LayoutStore.shared.document
+                let panels = self.pages.focusedHost.flatMap { document.node($0)?.children }
+                let list = (panels?.isEmpty == false ? panels! : document.pagePanels)
                     .first(where: { PageContentLayout.anchor(of: $0) == .field })?
                     .children.first(where: \.isList)
                 let rows = Array(matches.prefix(max(0, list?.listSettings.limit ?? 0)))
                 self.pageContentRuntime.autofillHide?.cancel()
-                if rows.isEmpty || tab.id != self.selectedTabID {
+                if rows.isEmpty || tab.id != self.focusedPageID {
                     if self.autofillOverlay?.token == token { self.autofillOverlay = nil }
                     return reply(["count": 0], nil)
                 }
-                self.autofillOverlay = AutofillOverlay(tabID: tab.id, token: token, origin: origin, rect: rect, rows: rows)
+                self.autofillOverlay = AutofillOverlay(pageID: tab.id, token: token, origin: origin, rect: rect, rows: rows)
                 reply(["count": rows.count], nil)
             }
         case "autofillMove":
@@ -272,9 +274,9 @@ extension BrowserState {
         case "video":
             reply(nil, nil)
             guard pageContentSettings.showsVideoController, let token, let id = body["id"] as? String,
-                  let rect = Self.rect(body["rect"]), tab.id == selectedTabID else { return }
+                  let rect = Self.rect(body["rect"]), tab.id == focusedPageID else { return }
             let overlay = VideoOverlay(
-                tabID: tab.id, token: token, videoID: id, rect: rect,
+                pageID: tab.id, token: token, videoID: id, rect: rect,
                 speed: (body["speed"] as? Double) ?? 1,
                 canPictureInPicture: pageContentSettings.showsPictureInPicture && body["pip"] as? Bool == true
             )
@@ -331,9 +333,9 @@ extension BrowserState {
     // MARK: - Overlays
 
     /// Hides the autofill list and video control a tab is showing, as its page goes away.
-    func hidePageContentOverlays(tabID: BrowserTab.ID) {
-        if autofillOverlay?.tabID == tabID { hideAutofill() }
-        if videoOverlay?.tabID == tabID { videoOverlay = nil }
+    func hidePageContentOverlays(pageID: BrowserPage.ID) {
+        if autofillOverlay?.pageID == pageID { hideAutofill() }
+        if videoOverlay?.pageID == pageID { videoOverlay = nil }
     }
 
     /// Hides the autofill list and tells its page, so the arrow keys go back to the field.
@@ -342,7 +344,7 @@ extension BrowserState {
         pageContentRuntime.cachedOriginLogins = nil
         guard let overlay = autofillOverlay else { return }
         autofillOverlay = nil
-        callPageContent("globalThis.__ariaAutofill && __ariaAutofill.hidden()", [:], token: overlay.token, tabID: overlay.tabID)
+        callPageContent("globalThis.__ariaAutofill && __ariaAutofill.hidden()", [:], token: overlay.token, pageID: overlay.pageID)
     }
 
     private func scheduleAutofillHide(after delay: TimeInterval) {
@@ -368,11 +370,11 @@ extension BrowserState {
     }
 
     /// The pointer moved onto or off an overlay. Each stays while the pointer is over it.
-    func pageContentOverlayHovered(_ panel: String, _ isHovered: Bool) {
-        if panel == PageContentLayout.videoPanelID {
+    func pageContentOverlayHovered(_ anchor: PanelSettings.PageAnchor, _ isHovered: Bool) {
+        if anchor == .video {
             pageContentRuntime.isPointerOverVideo = isHovered
             if isHovered { pageContentRuntime.videoHide?.cancel() } else if videoOverlay != nil { scheduleVideoHide(after: 0.9) }
-        } else {
+        } else if anchor == .field {
             pageContentRuntime.isPointerOverAutofill = isHovered
             if !isHovered, pageContentRuntime.hidesAutofillOnExit {
                 pageContentRuntime.hidesAutofillOnExit = false
@@ -384,7 +386,7 @@ extension BrowserState {
     /// Fills, or signs in with, a row of the autofill list.
     func chooseAutofill(_ index: Int) {
         guard let overlay = autofillOverlay, overlay.rows.indices.contains(index),
-              let tab = tabs.first(where: { $0.id == overlay.tabID }) else { return }
+              let tab = pages.open.first(where: { $0.id == overlay.pageID }) else { return }
         let row = overlay.rows[index]
         pageContentRuntime.hidesAutofillOnExit = false
         hideAutofill()
@@ -398,14 +400,14 @@ extension BrowserState {
             Task { @MainActor in await self.signIn(with: passkey, requestKey: pending.key) }
         case "generate":
             callPageContent("globalThis.__ariaAutofill && __ariaAutofill.fillNew(password)", ["password": row.message],
-                            token: overlay.token, tabID: tab.id)
+                            token: overlay.token, pageID: tab.id)
         default:
             guard let origin = overlay.origin, let id = UUID(uuidString: row.id) else { return }
             Task { @MainActor in
                 guard let login = await self.autofillLogin(id: id, origin: origin) else { return }
                 self.callPageContent("globalThis.__ariaAutofill && __ariaAutofill.fill(username, password)",
                                      ["username": login.username, "password": login.password],
-                                     token: overlay.token, tabID: tab.id)
+                                     token: overlay.token, pageID: tab.id)
             }
         }
     }
@@ -415,7 +417,7 @@ extension BrowserState {
         guard let overlay = videoOverlay,
               ["slower", "faster", "toggle", "pip", "back", "forward"].contains(action) else { return }
         callPageContent("return globalThis.__ariaVideo ? __ariaVideo.command(id, action) : null",
-                        ["id": overlay.videoID, "action": action], token: overlay.token, tabID: overlay.tabID) { [weak self] result in
+                        ["id": overlay.videoID, "action": action], token: overlay.token, pageID: overlay.pageID) { [weak self] result in
             guard let self, let state = result as? [String: Any], self.videoOverlay?.token == overlay.token,
                   self.videoOverlay?.videoID == overlay.videoID else { return }
             if let speed = state["speed"] as? Double { self.videoOverlay?.speed = speed }
@@ -423,9 +425,9 @@ extension BrowserState {
     }
 
     /// Runs `body` in the page content world of the frame that sent `token`.
-    private func callPageContent(_ body: String, _ arguments: [String: Any], token: String, tabID: BrowserTab.ID,
+    private func callPageContent(_ body: String, _ arguments: [String: Any], token: String, pageID: BrowserPage.ID,
                                  completion: (@MainActor (Any?) -> Void)? = nil) {
-        guard let tab = tabs.first(where: { $0.id == tabID }), let frame = pageContentRuntime.frames[token] else { return }
+        guard let tab = pages.open.first(where: { $0.id == pageID }), let frame = pageContentRuntime.frames[token] else { return }
         var args = arguments
         args["frameToken"] = token
         let script = "if (globalThis.__ariaFrame?.token !== frameToken) return;\n" + body
@@ -455,7 +457,7 @@ extension BrowserState {
     /// What the autofill list offers for a field: `kind` is "username", "password" (one that's empty,
     /// unless `typed` says otherwise) or "new", for sign-up and change-password forms.
     private func autofillRows(kind: String, typed: String, maxLength: Int, origin: String?, frame: WKFrameInfo,
-                              tab: BrowserTab) async -> [AutofillOverlay.Row] {
+                              tab: BrowserPage) async -> [AutofillOverlay.Row] {
         if kind == "new" {
             guard pageContentSettings.suggestsStrongPasswords else { return [] }
             return [AutofillOverlay.Row(kind: "generate", id: "generate", title: "Use Strong Password",
@@ -476,7 +478,7 @@ extension BrowserState {
                 matching = cached.logins
             } else {
                 let generation = profileGeneration
-                matching = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: persistence)
+                matching = await persistence.loadLoginCredentials(forOrigin: origin)
                 guard profileGeneration == generation else { return [] }
                 pageContentRuntime.cachedOriginLogins = (origin, matching)
             }
@@ -509,17 +511,16 @@ extension BrowserState {
     private func autofillLogin(id: UUID, origin: String) async -> (username: String, password: String)? {
         let generation = profileGeneration
         let store = persistence
-        let profileID = activeProfileID
-        let matching = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: store)
+        let matching = await store.loadLoginCredentials(forOrigin: origin)
         guard profileGeneration == generation, pageContentSettings.fillsPasswords,
               let login = matching.first(where: { $0.id == id }),
-              let password = await AddonServiceBridge.loginPassword(id: id, profileID: profileID, fallback: store),
+              let password = await store.loginPassword(id: id),
               profileGeneration == generation else { return nil }
         markLoginCredentialUsed(id: id)
         return (login.username, password)
     }
 
-    private func offerToSavePassword(origin: String, username typed: String, password: String, generated: Bool, tab: BrowserTab) {
+    private func offerToSavePassword(origin: String, username typed: String, password: String, generated: Bool, tab: BrowserPage) {
         guard pageContentSettings.offersToSavePasswords,
               !password.isEmpty, password.count <= 512,
               !neverSaveOrigins.contains(origin),
@@ -533,14 +534,13 @@ extension BrowserState {
         let window = tab.webView.window
         let generation = profileGeneration
 
-        let profileID = activeProfileID
         Task { @MainActor [weak self, persistence] in
-            let onSite = await AddonServiceBridge.loadLoginCredentials(forOrigin: origin, fallback: persistence)
+            let onSite = await persistence.loadLoginCredentials(forOrigin: origin)
             let saved = onSite.first { $0.username == username }
                 ?? onSite.first { $0.username.lowercased() == username.lowercased() }
             // An update keeps the saved login's own spelling, so it changes that login instead of adding another.
             let savedUsername = saved?.username ?? username
-            if let saved, await AddonServiceBridge.loginPassword(id: saved.id, profileID: profileID, fallback: persistence) == password { return }
+            if let saved, await persistence.loginPassword(id: saved.id) == password { return }
             guard let self, self.profileGeneration == generation else { return }
 
             let isUpdate = saved != nil
@@ -565,7 +565,7 @@ extension BrowserState {
             let never = { [weak self] in self?.setNeverSave(origin: origin, true) }
             let cardID = self.ask(
                 title: title, message: message, icon: "key.fill", source: "Passwords",
-                actions: actions, tabID: nil,
+                actions: actions, pageID: nil,
                 fallback: {
                     Self.runPageContentAlert(
                         title: title, message: message,
@@ -590,7 +590,7 @@ extension BrowserState {
         _ type: String,
         _ body: [String: Any],
         frame: WKFrameInfo,
-        tab: BrowserTab,
+        tab: BrowserPage,
         reply: @escaping PageReply
     ) {
         guard pageContentSettings.passkeysEnabled else { return reply(["native": true], nil) }
@@ -613,7 +613,7 @@ extension BrowserState {
         }
         if type == "abort" {
             if let pending = pageContentRuntime.passkeyRequests.first(where: {
-                $0.value.tabID == tab.id && $0.value.pageRequestID == requestID
+                $0.value.pageID == tab.id && $0.value.pageRequestID == requestID
             }) {
                 pageContentRuntime.finish(pending.key, PageContentErrors.error("AbortError", "The operation was aborted."))
             }
@@ -624,7 +624,7 @@ extension BrowserState {
         Self.passkeyLog.info("Passkey \(type, privacy: .public) request from \(security.host, privacy: .private)")
         // Pages rarely say why a passkey request failed, so Aria does, unless it was a quiet autofill request.
         func fail(_ name: String, _ message: String) {
-            if !isConditional { reportPasskeyFailure(message, host: security.host, tabID: tab.id) }
+            if !isConditional { reportPasskeyFailure(message, host: security.host, pageID: tab.id) }
             reply(PageContentErrors.error(name, message), nil)
         }
         guard isPageOrigin else {
@@ -656,11 +656,11 @@ extension BrowserState {
             }
 
             // A page asks for one passkey at a time; a new request ends the one before.
-            self.pageContentRuntime.cancelPasskeys(tabID: tab.id)
+            self.pageContentRuntime.cancelPasskeys(pageID: tab.id)
             // An old prompt must never complete a replacement request, even if a page reuses an ID.
             let key = UUID().uuidString
             self.pageContentRuntime.passkeyRequests[key] = PageContentRuntime.PasskeyRequest(
-                pageRequestID: requestID, tabID: tab.id, rpID: rpID, origin: origin, challenge: challenge,
+                pageRequestID: requestID, pageID: tab.id, rpID: rpID, origin: origin, challenge: challenge,
                 allow: allow, isConditional: isConditional, reply: reply
             )
             if let createBody {
@@ -668,7 +668,7 @@ extension BrowserState {
             } else if !isConditional {
                 await self.choosePasskey(requestKey: key, tab: tab)
             } else {
-                self.passkeys = await AddonServiceBridge.loadPasskeys(fallback: self.persistence)
+                self.passkeys = await self.persistence.loadPasskeys()
             }
         }
     }
@@ -677,7 +677,7 @@ extension BrowserState {
         guard let request = pageContentRuntime.passkeyRequests[key] else { return }
         let algorithms = ((body["algorithms"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.intValue }
         func fail(_ name: String, _ message: String) {
-            reportPasskeyFailure(message, host: request.rpID, tabID: request.tabID)
+            reportPasskeyFailure(message, host: request.rpID, pageID: request.pageID)
             pageContentRuntime.finish(key, PageContentErrors.error(name, message))
         }
         guard algorithms.isEmpty || algorithms.contains(WebAuthn.es256) else {
@@ -691,7 +691,7 @@ extension BrowserState {
         let displayName = String(((body["userDisplayName"] as? String) ?? "").prefix(256))
         let exclude = Set((body["exclude"] as? [String]) ?? [])
 
-        let stored = await AddonServiceBridge.loadPasskeys(fallback: persistence)
+        let stored = await persistence.loadPasskeys()
         if stored.contains(where: { $0.rpID == request.rpID && exclude.contains($0.id) }) {
             return fail("InvalidStateError", "A passkey for this account is already saved in Aria.")
         }
@@ -722,10 +722,10 @@ extension BrowserState {
             createdAt: Date(),
             lastUsedAt: nil
         )
-        if let failure = await AddonServiceBridge.savePasskey(passkey, privateKey: privateKey.rawRepresentation, profileID: activeProfileID, fallback: persistence) {
+        if let failure = await persistence.savePasskey(passkey, privateKey: privateKey.rawRepresentation) {
             return fail("UnknownError", "Aria couldn't save the passkey: \(failure)")
         }
-        passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
+        passkeys = await persistence.loadPasskeys()
         pageContentRuntime.finish(key, ["credential": WebAuthn.registration(
             credentialID: credentialID,
             key: privateKey,
@@ -738,9 +738,9 @@ extension BrowserState {
     }
 
     /// Picks which saved passkey signs in, asking when there's more than one, then signs in with it.
-    private func choosePasskey(requestKey key: String, tab: BrowserTab) async {
+    private func choosePasskey(requestKey key: String, tab: BrowserPage) async {
         guard let request = pageContentRuntime.passkeyRequests[key] else { return }
-        let stored = await AddonServiceBridge.loadPasskeys(fallback: persistence)
+        let stored = await persistence.loadPasskeys()
         passkeys = stored
         let candidates = stored.filter { $0.rpID == request.rpID && (request.allow.isEmpty || request.allow.contains($0.id)) }
         guard !candidates.isEmpty else {
@@ -748,7 +748,7 @@ extension BrowserState {
             ask(title: "No passkey for \(request.rpID)",
                 message: "Aria can only use passkeys it saved itself. Passkeys in Apple Passwords or on your phone can't be used here. Sign in another way, then add a passkey from Aria.",
                 icon: "person.badge.key", source: "Passkeys",
-                actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], tabID: tab.id,
+                actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], pageID: tab.id,
                 fallback: {}, answer: { _, _ in })
             return
         }
@@ -769,7 +769,7 @@ extension BrowserState {
                     title: title, message: "Pick an account.", icon: "person.badge.key", source: "Passkeys",
                     actions: [BrowserNoticeAction(id: "cancel", label: "Cancel")]
                         + names.enumerated().map { BrowserNoticeAction(id: "\($0.offset)", label: $0.element, primary: $0.offset == 0) },
-                    tabID: tab.id,
+                    pageID: tab.id,
                     fallback: {
                         Self.runPageContentAlert(title: title, message: "Pick an account.", buttons: names + ["Cancel"], window: window) { index in
                             resume(index.flatMap { $0 < names.count ? $0 : nil })
@@ -795,7 +795,7 @@ extension BrowserState {
               pageContentRuntime.passkeyRequests[key] != nil else {
             return pageContentRuntime.finish(key, PageContentErrors.notAllowed)
         }
-        guard let raw = await AddonServiceBridge.passkeyPrivateKey(id: passkey.id, profileID: activeProfileID, fallback: persistence),
+        guard let raw = await persistence.passkeyPrivateKey(id: passkey.id),
               pageContentRuntime.passkeyRequests[key] != nil,
               let privateKey = try? P256.Signing.PrivateKey(rawRepresentation: raw),
               let assertion = try? WebAuthn.assertion(
@@ -809,7 +809,7 @@ extension BrowserState {
               ) else {
             return pageContentRuntime.finish(key, PageContentErrors.error("UnknownError", "This passkey couldn't be read."))
         }
-        await AddonServiceBridge.markPasskeyUsed(id: passkey.id, signCount: 0, fallback: persistence)
+        await persistence.markPasskeyUsed(id: passkey.id, signCount: 0)
         if let index = passkeys.firstIndex(where: { $0.id == passkey.id }) { passkeys[index].lastUsedAt = Date() }
         pageContentRuntime.finish(key, ["credential": assertion])
     }
@@ -817,12 +817,12 @@ extension BrowserState {
     fileprivate static let passkeyLog = Logger(subsystem: "com.ryankuah.browser", category: "Passkeys")
 
     /// Says why a site's passkey request stopped, since the page itself usually shows nothing.
-    private func reportPasskeyFailure(_ message: String, host: String, tabID: BrowserTab.ID) {
+    private func reportPasskeyFailure(_ message: String, host: String, pageID: BrowserPage.ID) {
         Self.passkeyLog.error("Passkey request failed: \(message, privacy: .public)")
         let title = host.isEmpty ? "Passkey not saved" : "Passkey for \(host)"
-        let window = tabs.first { $0.id == tabID }?.webView.window
+        let window = pages.open.first { $0.id == pageID }?.webView.window
         ask(title: title, message: message, icon: "person.badge.key", source: "Passkeys",
-            actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], tabID: tabID,
+            actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], pageID: pageID,
             fallback: {
                 Self.runPageContentAlert(title: title, message: message, buttons: ["OK"], window: window) { _ in }
             },
@@ -878,7 +878,7 @@ extension BrowserState {
         case .failure(let error):
             return .failure(error)
         case .success(let entries):
-            let added = await AddonServiceBridge.saveLoginCredentialsBatch(entries, profileID: activeProfileID, fallback: persistence)
+            let added = await persistence.saveLoginCredentialsBatch(entries)
             guard profileGeneration == generation else { return .failure(.interrupted) }
             refreshLoginCredentials()
             return .success(added)

@@ -15,7 +15,7 @@ final class KernelBrowserBridge {
 
     enum BridgeError: LocalizedError {
         case noWindow
-        case unknownTab(String)
+        case unknownPage(String)
         case invalidAddress(String)
         case internalPage
         case notLoaded
@@ -26,7 +26,7 @@ final class KernelBrowserBridge {
         var errorDescription: String? {
             switch self {
             case .noWindow: "No Aria window is open."
-            case .unknownTab(let id): "No open tab has the id \"\(id)\"."
+            case .unknownPage(let id): "No open tab has the id \"\(id)\"."
             case .invalidAddress(let address): "\"\(address)\" isn't a web address Aria can open (only http and https)."
             case .internalPage: "Aria’s own pages (browser://) can’t be read, scripted or captured."
             case .notLoaded: "That tab hasn’t loaded a page yet. Select it or navigate it first."
@@ -39,15 +39,15 @@ final class KernelBrowserBridge {
 
     func perform(_ op: String, args: AnyJSON) async throws -> AnyJSON {
         switch op {
-        case "tabs":
+        case "pages":
             return .array(windows().flatMap { window in
-                window.browser.tabs.map { describe($0, in: window) }
+                window.browser.pages.open.map { describe($0, in: window) }
             })
 
         case "open":
             let browser = try frontBrowser()
             let url = try webURL(args["url"]?.string ?? "", browser: browser)
-            let tab = browser.openKernelTab(url: url, background: args["background"]?.bool == true)
+            let tab = browser.openKernelPage(url: url, background: args["background"]?.bool == true)
             if args["wait"]?.bool != false {
                 try await waitForLoad(tab, timeout: timeout(args, default: 20))
             }
@@ -65,9 +65,9 @@ final class KernelBrowserBridge {
         case "back", "forward", "reload":
             let (browser, tab) = try resolve(args)
             switch op {
-            case "back": browser.goBack(tabID: tab.id)
-            case "forward": browser.goForward(tabID: tab.id)
-            default: browser.reloadOrStop(tabID: tab.id)
+            case "back": browser.goBack(pageID: tab.id)
+            case "forward": browser.goForward(pageID: tab.id)
+            default: browser.reloadOrStop(pageID: tab.id)
             }
             if args["wait"]?.bool != false {
                 try await waitForLoad(tab, timeout: timeout(args, default: 20))
@@ -76,12 +76,12 @@ final class KernelBrowserBridge {
 
         case "select":
             let (browser, tab) = try resolve(args, requireID: true)
-            browser.selectTab(id: tab.id)
+            browser.focusPage(id: tab.id)
             return describe(tab)
 
         case "close":
             let (browser, tab) = try resolve(args, requireID: true)
-            browser.closeTab(id: tab.id)
+            browser.closePage(id: tab.id)
             return .bool(true)
 
         case "waitForLoad":
@@ -161,38 +161,38 @@ final class KernelBrowserBridge {
     /// The window the user is working in: the key or main window, else the first one.
     private func frontBrowser() throws -> BrowserState {
         let all = windows().map(\.browser)
-        let front = all.first { $0.activeTab?.webView.window?.isKeyWindow == true }
-            ?? all.first { $0.activeTab?.webView.window?.isMainWindow == true }
+        let front = all.first { $0.focusedPage?.webView.window?.isKeyWindow == true }
+            ?? all.first { $0.focusedPage?.webView.window?.isMainWindow == true }
             ?? all.first
         guard let front else { throw BridgeError.noWindow }
         return front
     }
 
     /// The tab named by `args.tabId`, or the front window's active tab.
-    private func resolve(_ args: AnyJSON, requireID: Bool = false) throws -> (browser: BrowserState, tab: BrowserTab) {
+    private func resolve(_ args: AnyJSON, requireID: Bool = false) throws -> (browser: BrowserState, tab: BrowserPage) {
         if let raw = args["tabId"]?.string, !raw.isEmpty {
-            guard let id = UUID(uuidString: raw) else { throw BridgeError.unknownTab(raw) }
+            guard let id = UUID(uuidString: raw) else { throw BridgeError.unknownPage(raw) }
             for window in windows() {
-                if let tab = window.browser.tabs.first(where: { $0.id == id }) {
+                if let tab = window.browser.pages.open.first(where: { $0.id == id }) {
                     return (window.browser, tab)
                 }
             }
-            throw BridgeError.unknownTab(raw)
+            throw BridgeError.unknownPage(raw)
         }
-        if requireID { throw BridgeError.unknownTab("") }
+        if requireID { throw BridgeError.unknownPage("") }
         let browser = try frontBrowser()
-        guard let tab = browser.activeTab else { throw BridgeError.script("The front window has no active tab.") }
+        guard let tab = browser.focusedPage else { throw BridgeError.script("The front window has no active tab.") }
         return (browser, tab)
     }
 
-    private func describe(_ tab: BrowserTab, in window: Window? = nil) -> AnyJSON {
-        let owner = window?.browser ?? windows().first { $0.browser.tabs.contains { $0 === tab } }?.browser
+    private func describe(_ tab: BrowserPage, in window: Window? = nil) -> AnyJSON {
+        let owner = window?.browser ?? windows().first { $0.browser.pages.open.contains { $0 === tab } }?.browser
         let index = window?.index ?? windows().first { $0.browser === owner }?.index ?? 0
         return [
             "id": .string(tab.id.uuidString.lowercased()),
             "title": .string(tab.displayTitle),
             "url": AnyJSON(tab.currentURL?.absoluteString),
-            "active": .bool(owner?.selectedTabID == tab.id),
+            "active": .bool(owner?.focusedPageID == tab.id),
             "loading": .bool(tab.isLoading),
             "canGoBack": .bool(tab.canGoBack),
             "canGoForward": .bool(tab.canGoForward),
@@ -211,7 +211,7 @@ final class KernelBrowserBridge {
     }
 
     /// Refuses Aria's own pages, and loads a restored background tab that hasn't loaded its page yet.
-    private func requireWebPage(_ tab: BrowserTab, in browser: BrowserState) async throws {
+    private func requireWebPage(_ tab: BrowserPage, in browser: BrowserState) async throws {
         if BrowserNavigation.isInternalPageURL(tab.currentURL) || BrowserInternalPage.page(for: tab.url) != nil {
             throw BridgeError.internalPage
         }
@@ -232,7 +232,7 @@ final class KernelBrowserBridge {
 
     /// Waits until `tab` finishes loading. A load that hasn't started yet gets a short grace period
     /// (longer for a tab whose WebView is still being mounted).
-    private func waitForLoad(_ tab: BrowserTab, timeout: Double) async throws {
+    private func waitForLoad(_ tab: BrowserPage, timeout: Double) async throws {
         let start = Date()
         let grace: TimeInterval = tab.webView.url == nil ? 3 : 0.5
         var sawLoading = tab.isLoading
@@ -256,7 +256,7 @@ final class KernelBrowserBridge {
     private func evaluate(
         _ code: String,
         arguments: [String: AnyJSON],
-        in tab: BrowserTab,
+        in tab: BrowserPage,
         world: WKContentWorld,
         timeout: Double
     ) async throws -> AnyJSON {

@@ -53,6 +53,12 @@ enum BrowserSecretBox {
         return text
     }
 
+    /// An add-on key cannot open a native credential or another package's ciphertext.
+    static func addonKey(profileID: String, owner: String) throws -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: try keyData(for: profileID)),
+                               info: Data(("aria.addon.v2/" + owner).utf8), outputByteCount: 32)
+    }
+
     /// Forgets a deleted profile's key, which makes anything left in its database unreadable.
     static func deleteKey(for profileID: String) {
         keys.withLock { _ = $0.removeValue(forKey: profileID) }

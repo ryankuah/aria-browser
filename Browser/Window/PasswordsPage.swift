@@ -10,6 +10,8 @@ struct PasswordsPage: View {
     let onOpenSettings: () -> Void
 
     @State private var search = ""
+    @State private var pending: [CredentialImport] = []
+    @State private var reviewError: String?
     @State private var editor: LoginEditor?
     @State private var revealed: [UUID: String] = [:]
     @State private var importMessage: String?
@@ -24,8 +26,31 @@ struct PasswordsPage: View {
             Button("Autofill Settings…", action: onOpenSettings)
                 .help("Choose whether Aria fills, saves and suggests passwords, in the layout editor's WebView settings")
         } content: {
+            if !pending.isEmpty {
+                SettingsCard(title: "Review earlier add-on records", icon: "lock.shield") {
+                    Text("Only import accounts and sites you recognize. Existing credentials stay unchanged.")
+                    if let reviewError { Text(reviewError).foregroundStyle(.red) }
+                    ForEach(pending) { entry in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(entry.site ?? "Unreadable record").bold()
+                                Text(entry.kind + (entry.account.isEmpty ? "" : " · " + entry.account))
+                            }
+                            Spacer()
+                            Button("Discard", role: .destructive) { review(entry, include: false) }
+                            Button("Import") { review(entry, include: true) }.disabled(entry.site == nil)
+                        }
+                    }
+                }
+            }
             savedPasswordsCard
             passkeysCard
+        }
+        .task(id: profile.id) {
+            pending = []
+            reviewError = nil
+            let items = await browser.persistence.pendingImports()
+            if !Task.isCancelled { pending = items }
         }
         .onAppear { browser.refreshPageContentData() }
         .onChange(of: profile.id) { _, _ in revealed.removeAll(); editor = nil }
@@ -54,6 +79,21 @@ struct PasswordsPage: View {
             }
         } message: {
             Text("You won't be able to sign in to \(deletingPasskey?.rpID ?? "the site") with it. The site may still list it until you remove it there too.")
+        }
+    }
+
+    private func review(_ entry: CredentialImport, include: Bool) {
+        let store = browser.persistence
+        Task { @MainActor in
+            guard await BrowserState.authenticateOwner(reason: include ? "import this credential" : "discard this record"),
+                  store === browser.persistence else { return }
+            let failure = await store.reviewImport(entry, include: include)
+            let items = await store.pendingImports()
+            guard store === browser.persistence else { return }
+            pending = items
+            reviewError = failure
+            browser.refreshPageContentData()
+            browser.refreshLoginCredentials()
         }
     }
 

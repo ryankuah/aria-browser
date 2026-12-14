@@ -9,7 +9,10 @@ private final class DirectoryEventWatcher {
     private let queue = DispatchQueue(label: "com.aria.browser.components-watcher", qos: .utility)
     private let onChange: @Sendable () -> Void
 
-    init(path: String, onChange: @escaping @Sendable () -> Void) {
+    private let file: String?
+
+    init(path: String, file: String? = nil, onChange: @escaping @Sendable () -> Void) {
+        self.file = file
         self.onChange = onChange
         start(path: path)
     }
@@ -30,9 +33,13 @@ private final class DirectoryEventWatcher {
         )
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
-            { _, info, _, _, _, _ in
+            { _, info, _, paths, _, _ in
                 guard let info else { return }
                 let watcher = Unmanaged<DirectoryEventWatcher>.fromOpaque(info).takeUnretainedValue()
+                if let target = watcher.file {
+                    let names = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
+                    guard names.contains(where: { $0.hasSuffix("/" + target) }) else { return }
+                }
                 watcher.onChange()
             },
             &context,
@@ -73,6 +80,7 @@ final class LayoutStore: ObservableObject {
         didSet {
             documentRevision &+= 1
             invalidateCaches()
+            if oldValue.routing != document.routing && hasLoadedComponents { exportCapabilities() }
         }
     }
     @Published private(set) var userComponents: [ComponentDefinition] = [] {
@@ -108,8 +116,23 @@ final class LayoutStore: ObservableObject {
         cachedActiveDefinitions = nil
     }
 
-    /// Starting layouts setup offers, from `PanelDefaults/Styles/styles.json`.
-    let styles: [LayoutStyle]
+    /// Remote shells are discoverable before installation. A local JS file is sufficient too.
+    var styles: [LayoutStyle] {
+        var styles = AddonCatalogStore.shared.catalog?.styles ?? []
+        for component in userComponents {
+            guard let shell = component.shell, let file = component.source?.lastPathComponent else { continue }
+            if let index = styles.firstIndex(where: { $0.id == shell.id }) {
+                guard styles[index].layout == file else { continue }
+                styles[index].features = shell.features ?? [:]
+                styles[index].rules = shell.rules
+            } else {
+                styles.append(LayoutStyle(id: shell.id, title: component.title, summary: component.summary,
+                                          icon: component.icon, layout: file, highlights: [],
+                                          features: shell.features ?? [:], rules: shell.rules))
+            }
+        }
+        return styles.isEmpty ? [.recovery] : styles
+    }
     private let defaults: URL?
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
     private var legacyPageContentURL: URL { directory.appendingPathComponent(PageContentLayout.legacyFileName) }
@@ -119,17 +142,18 @@ final class LayoutStore: ObservableObject {
     var componentsURL: URL { addonsURL }
     private var legacyComponentsURL: URL { directory.appendingPathComponent("Components", isDirectory: true) }
     private var diskWriteTask: Task<Void, Never>?
+    private var packageTitles: [String: String] = [:]
     private var fileSources: [String: String] = [:]
     private var unreadableFiles: [String] = []
     private var componentTask: Task<Void, Never>?
+    private var observedConfig: Data?
+    private(set) var externalRevision: UInt64 = 0
+    private var layoutWatcher: DirectoryEventWatcher?
     private var componentsWatcher: DirectoryEventWatcher?
     private var watcherDebounceTask: Task<Void, Never>?
 
     init(directory: URL? = nil, defaults: URL? = Bundle.main.url(forResource: "PanelDefaults", withExtension: nil)) {
         self.defaults = defaults
-        styles = defaults
-            .flatMap { try? Data(contentsOf: $0.appendingPathComponent("Styles/styles.json")) }
-            .flatMap { try? JSONDecoder().decode(LayoutStyleManifest.self, from: $0) }?.styles ?? []
         self.directory = directory ?? ProfileStore.shared.activeDirectory
         loadCurrentDirectory()
     }
@@ -162,10 +186,48 @@ final class LayoutStore: ObservableObject {
                 self?.scheduleWatchedReload()
             }
         }
+        let watched = configURL
+        layoutWatcher = DirectoryEventWatcher(path: directory.path, file: watched.lastPathComponent) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.configURL == watched else { return }
+                self.acceptExternalEdit()
+            }
+        }
         isWatchingComponents = componentsWatcher != nil
     }
 
+    /// A pending drag and an external save must never silently clobber one another.
+    func preserveConflict(_ draft: LayoutDocument) throws {
+        let conflict = directory.appendingPathComponent("ui-config.local-\(UUID().uuidString).json")
+        try JSONEncoder().encode(draft).write(to: conflict, options: .atomic)
+        migrationNotice = "Layout changed outside Aria. Your unsaved layout is in \(conflict.lastPathComponent)."
+    }
+
+    func acceptExternalEdit(pending: LayoutDocument? = nil) {
+        guard let data = try? Data(contentsOf: configURL), data != observedConfig else { return }
+        do {
+            let incoming = try JSONDecoder().decode(LayoutDocument.self, from: data)
+            guard incoming.version == LayoutDocument.currentVersion else { throw CocoaError(.fileReadCorruptFile) }
+            try incoming.validate()
+            if let local = pending ?? (diskWriteTask != nil ? document : nil), local != incoming {
+                try preserveConflict(local)
+            }
+            externalRevision &+= 1
+            diskWriteTask?.cancel()
+            diskWriteTask = nil
+            observedConfig = data
+            document = incoming
+            fileError = nil
+            hasConfigReadError = false
+        } catch {
+            fileError = "External layout rejected. \(error.localizedDescription)"
+            hasConfigReadError = true
+        }
+    }
+
     private func stopWatchingComponents() {
+        layoutWatcher?.stop()
+        layoutWatcher = nil
         watcherDebounceTask?.cancel()
         watcherDebounceTask = nil
         componentsWatcher?.stop()
@@ -241,10 +303,10 @@ final class LayoutStore: ObservableObject {
     /// Reads the profile's layout. A new profile, or one whose layout is from another version,
     /// starts from the standard layout; saving backs up the file it replaces.
     private func loadCurrentDirectory() {
+        observedConfig = try? Data(contentsOf: configURL)
         do {
             guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-            guard let style = styles.first else { throw CocoaError(.fileNoSuchFile) }
-            document = try template(for: style)
+            document = .recovery
             try migrateComponentsFolderIfNeeded()
             if let types = try? Data(contentsOf: defaults.appendingPathComponent("aria.d.ts")) {
                 try? types.write(to: directory.appendingPathComponent("aria.d.ts"), options: .atomic)
@@ -301,7 +363,23 @@ final class LayoutStore: ObservableObject {
             migrationNotice = "Layout v\(storedVersion) couldn’t be migrated automatically and was reset to the default layout. Backups were saved in \(backup.lastPathComponent)."
             return
         }
+        // The v2 ABI has no alternate execution path. Archive unchanged catalog copies
+        // and retain local files, including edited packages, for the user to update.
+        adoptPreviouslyBundledFiles()
+        let state = AddonRuntime.shared.stateFile
+        let backup = directory.appendingPathComponent("Addons.v1-" + UUID().uuidString)
+        for (file, install) in state.catalogInstalls where URL(fileURLWithPath: file).lastPathComponent == file {
+            let source = addonsURL.appendingPathComponent(file)
+            guard let data = try? Data(contentsOf: source), AddonCatalogStore.sha256(data) == install.sha256 else { continue }
+            try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            try fm.moveItem(at: source, to: backup.appendingPathComponent(file))
+        }
+        AddonRuntime.shared.updateState {
+            $0.featureSetupPending = true
+            $0.pendingCatalogFiles = []
+        }
         try save(migrated, allowOverwriteAfterBackup: true)
+        migrationNotice = "Your layout was upgraded. Select compatible packages in setup. Edited files stay in Addons."
     }
 
     /// Reads a legacy `page-content.json` once during migration to v16.
@@ -314,22 +392,34 @@ final class LayoutStore: ObservableObject {
 
     /// A style's template, with every feature it can place.
     func template(for style: LayoutStyle) throws -> LayoutDocument {
-        guard let defaults else { throw CocoaError(.fileNoSuchFile) }
-        return try LayoutDocument.read(from: defaults.appendingPathComponent("Styles").appendingPathComponent(style.layout))
+        guard style.id != LayoutStyle.recovery.id else { return .recovery }
+        guard let shell = userComponents.first(where: {
+            $0.shell?.id == style.id && $0.source?.lastPathComponent == style.layout
+        })?.shell else { throw CocoaError(.fileNoSuchFile) }
+        return shell.document
     }
 
     /// A style's layout with only `features` placed.
     func layout(style: LayoutStyle, features: Set<String>) throws -> LayoutDocument {
-        let composed = LayoutComposer.compose(try template(for: style), style: style, features: features)
+        var base = try template(for: style)
+        let catalog = AddonCatalogStore.shared
+        let files = Set(catalog.files(for: features.sorted()).map(\.name)).union([style.layout])
+        let chosen = userComponents.filter { component in
+            guard let name = component.source?.lastPathComponent else { return false }
+            return files.contains(name) || (catalog.catalog?.file(named: name) == nil && component.shell == nil)
+        }
+        let rejected = base.place(chosen, style: style.id)
+        if !rejected.isEmpty { migrationNotice = "Skipped invalid layout defaults for " + rejected.joined(separator: ", ") }
+        var composed = LayoutComposer.compose(base, style: style, features: features)
+        composed.installTemplates(userComponents)
         try composed.validate()
         return composed
     }
 
     /// The layout used when there's nothing to keep: the profile's style and features.
     func fallbackLayout() throws -> LayoutDocument {
-        guard let style = styles.first(where: { $0.id == currentStyleID }) ?? styles.first else {
-            throw CocoaError(.fileNoSuchFile)
-        }
+        guard let style = styles.first(where: { $0.id == currentStyleID }),
+              (try? template(for: style)) != nil else { return .recovery }
         return try layout(style: style, features: Set(currentFeatures))
     }
 
@@ -390,10 +480,36 @@ final class LayoutStore: ObservableObject {
     /// are remembered and retried later.
     func prepareFeatureSetup(features: [String], styleID: String, keepingPagePanelsFrom current: LayoutDocument? = nil)
         async throws -> (layout: LayoutDocument, failures: [String: String]) {
-        guard let style = styles.first(where: { $0.id == styleID }) else { throw CocoaError(.fileNoSuchFile) }
+        guard let requested = styles.first(where: { $0.id == styleID }) else { throw CocoaError(.fileNoSuchFile) }
         let chosen = Set(features)
+        let previousFeatures = Set(currentFeatures)
+        let sameStyle = AddonRuntime.shared.stateFile.layoutStyle == styleID
+        let previous = sameStyle ? try? layout(style: requested, features: previousFeatures) : nil
+        let directory = directory
+        let catalog = AddonCatalogStore.shared
+        await catalog.refreshIfStale()
+        guard self.directory == directory else { throw CancellationError() }
+        var files = catalog.files(for: features)
+        if let shell = catalog.catalog?.file(named: requested.layout), !files.contains(shell) { files.append(shell) }
+        let failures = await catalog.install(files, into: addonsURL)
+        guard self.directory == directory else { throw CancellationError() }
+        reloadComponents(force: true, selecting: chosen)
+        await componentTask?.value
+        guard self.directory == directory else { throw CancellationError() }
+        let style = styles.first { $0.id == requested.id && $0.layout == requested.layout } ?? requested
+        // Never replace a customized shell with an empty document on a failed download.
+        if style.id != LayoutStyle.recovery.id, (try? template(for: style)) == nil {
+            let message = failures[style.layout] ?? componentErrors[style.layout] ?? "The layout could not be loaded."
+            throw NSError(domain: "Aria.Shell", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
         var layout = try layout(style: style, features: chosen)
-        if let current, let web = layout.webView, !current.pagePanels.isEmpty {
+        if let previous = previous ?? (sameStyle && document != .recovery && needsFeatureSetup ? layout : nil) {
+            var edited = current ?? document
+            edited.reconcile(from: previous, to: layout)
+            edited.installTemplates(userComponents)
+            try edited.validate()
+            layout = edited
+        } else if let current, let web = layout.webView, !current.pagePanels.isEmpty {
             // Keep the current overlays (they may be customized), minus unchosen features' ones, and add
             // the template's overlays for newly chosen features unless one showing the same thing is kept.
             let dropped = Set(style.features.filter { !chosen.contains($0.key) }.flatMap(\.value))
@@ -409,13 +525,6 @@ final class LayoutStore: ObservableObject {
             candidate.update(web.id) { $0.children = panels }
             if (try? candidate.validate()) != nil { layout = candidate }
         }
-
-        let directory = directory
-        let catalog = AddonCatalogStore.shared
-        await catalog.refreshIfStale()
-        let failures = await catalog.install(catalog.files(for: features), into: addonsURL)
-        // The profile may have changed while downloading; don't record the choice on another one.
-        guard self.directory == directory else { throw CancellationError() }
 
         AddonRuntime.shared.updateState { state in
             state.selectedFeatures = features
@@ -466,6 +575,13 @@ final class LayoutStore: ObservableObject {
     func removeComponentFile(named fileName: String) throws {
         let target = componentsURL.appendingPathComponent(fileName)
         guard FileManager.default.fileExists(atPath: target.path) else { return }
+        let owners = Set(userComponents.filter { $0.source?.lastPathComponent == fileName }.map(\.type))
+        var changed = document
+        changed.removePlacements(ownedBy: owners)
+        if changed != document {
+            guard backupConfigIfPresent() != nil else { throw CocoaError(.fileWriteUnknown) }
+            try save(changed)
+        }
         try FileManager.default.trashItem(at: target, resultingItemURL: nil)
         reloadComponents()
     }
@@ -517,6 +633,7 @@ final class LayoutStore: ObservableObject {
         case .version:
             do {
                 document = try LayoutDocument.read(from: configURL)
+                observedConfig = try? Data(contentsOf: configURL)
                 fileError = nil
                 hasConfigReadError = false
             } catch {
@@ -541,6 +658,7 @@ final class LayoutStore: ObservableObject {
                 guard backupConfigIfPresent() != nil || !FileManager.default.fileExists(atPath: configURL.path) else {
                     throw CocoaError(.fileWriteUnknown)
                 }
+                observedConfig = try? Data(contentsOf: configURL)
             }
         }
         diskWriteTask?.cancel()
@@ -565,7 +683,7 @@ final class LayoutStore: ObservableObject {
                 }
             }
         } else {
-            try writeDocumentToDisk(edited, at: configURL)
+            try writeDocumentToDisk(document, at: configURL)
         }
     }
 
@@ -580,7 +698,14 @@ final class LayoutStore: ObservableObject {
     private func writeDocumentToDisk(_ edited: LayoutDocument, at url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(edited).write(to: url, options: .atomic)
+        guard (try? Data(contentsOf: url)) == observedConfig else {
+            acceptExternalEdit(pending: edited)
+            throw NSError(domain: "Aria.LayoutStore", code: 11, userInfo: [NSLocalizedDescriptionKey:
+                "The layout changed outside Aria. Check the reloaded layout before applying your edit."])
+        }
+        let data = try encoder.encode(edited)
+        try data.write(to: url, options: .atomic)
+        observedConfig = data
     }
 
     /// What a name opens: a component, something built in, or a panel ("panel:<id>") placed in the layout.
@@ -620,7 +745,9 @@ final class LayoutStore: ObservableObject {
                 guard let node = document.node(instance.id),
                       let base = components.first(where: { $0.type == instance.type }) else { return nil }
                 // A provider runs once for each list showing it, as "<Provider>#<list id>".
-                if node.isList, node.listSettings.provider == instance.type, base.provider != nil {
+                if node.isList, base.provider != nil,
+                   let owner = components.first(where: { $0.type == node.listSettings.provider }),
+                   Contributions.sources(for: owner, in: components).contains(where: { $0.type == base.type }) {
                     var definition = base
                     definition.type = name
                     definition.baseType = base.type
@@ -649,7 +776,10 @@ final class LayoutStore: ObservableObject {
             if let source = sources[node.type] { result[node.name] = source }
         }
         for (list, provider) in providedLists(in: document, components: components) {
-            if let source = sources[provider.type] { result[providerName(of: list)] = source }
+            for source in Contributions.sources(for: provider, in: components)
+            where !list.listSettings.disabledProviders.contains(source.type) {
+                result[LayoutDocument.instanceName(source.type, list.id)] = sources[source.type]
+            }
         }
         return result
     }
@@ -704,26 +834,42 @@ final class LayoutStore: ObservableObject {
         let byType = Dictionary(components.map { ($0.type, $0) }) { first, _ in first }
         let inRows = rowComponentIDs(in: document)
         for node in document.allNodes where node.isInstance && !inRows.contains(node.id) {
-            if let base = byType[node.type] { result[node.name] = base.resolved(node.props ?? [:]) }
+            if let base = byType[node.type] {
+                result[node.name] = base.resolved(node.props ?? [:])
+                if let link = document.linkedList(for: node) { result[node.name]?["linked"] = .string(link.id) }
+            }
         }
         // A provider's settings for one list sit on that list.
         for (list, provider) in providedLists(in: document, components: components) {
-            result[providerName(of: list)] = provider.resolved(list.props ?? [:])
+            for source in Contributions.sources(for: provider, in: components) {
+                result[LayoutDocument.instanceName(source.type, list.id)] = source.resolved(list.props ?? [:])
+            }
         }
         return result
     }
 
     /// What each provided list's provider reads from the inputs, by its name for them, by the name it runs under.
     nonisolated static func providerInputs(in document: LayoutDocument, components: [ComponentDefinition],
-                                           value: (String) -> String) -> [String: [String: AnyJSON]] {
+                                           addressList: String? = nil, value: (String) -> String) -> [String: [String: AnyJSON]] {
         var result: [String: [String: AnyJSON]] = [:]
         for (list, provider) in providedLists(in: document, components: components) {
-            guard let spec = provider.provider else { continue }
-            result[providerName(of: list)] = Dictionary(uniqueKeysWithValues: spec.inputs.map { input in
-                (input.name, AnyJSON(value(spec.input(input.name, in: list.listSettings))))
-            })
+            let values = boundInputs(for: list, provider: provider, addressList: addressList, value: value)
+            for source in Contributions.sources(for: provider, in: components) {
+                result[LayoutDocument.instanceName(source.type, list.id)] = values
+            }
         }
         return result
+    }
+
+    /// The host owns the bindings. Contributors see only the inputs it exposes.
+    nonisolated static func boundInputs(for list: LayoutNode, provider: ComponentDefinition, addressList: String?,
+                                       value: (String) -> String) -> [String: AnyJSON] {
+        guard let spec = provider.provider else { return [:] }
+        return Dictionary(uniqueKeysWithValues: spec.inputs.map { input in
+            let binding = spec.input(input.name, in: list.listSettings)
+            let inactive = binding == "address" && addressList != nil && list.id != addressList
+            return (input.name, AnyJSON(inactive ? "" : value(binding)))
+        })
     }
 
     /// The size a node takes when nothing pins two opposite edges.
@@ -744,6 +890,18 @@ final class LayoutStore: ObservableObject {
     }
 
     /// Installed component files that are active, and each placed instance.
+    var modifierRules: [String: LinkDestination] {
+        let graph = behavior
+        let modifiers = Set(graph.components.flatMap { $0.linkRules.keys })
+        var rules: [String: LinkDestination] = [:]
+        for key in modifiers {
+            rules[key] = graph.provider("link." + key) { !$0.isWorkspace && $0.linkRules[key] != nil }?.linkRules[key]
+        }
+        return rules
+    }
+
+    func waitForDefinitions() async { await componentTask?.value }
+
     var activeComponents: [ComponentDefinition] {
         if let cachedActiveComponents { return cachedActiveComponents }
         let computed = userComponents.filter { !$0.instanced && isActive($0) } + instanceDefinitions
@@ -797,7 +955,6 @@ final class LayoutStore: ObservableObject {
         switch command {
         case "editAddress": return !nodes(withRole: "address").isEmpty
         case "find": return !nodes(withRole: "find").isEmpty
-        case "downloads": return !nodes(withRole: "downloads").isEmpty || !lists(of: .downloads).isEmpty
         default: return false
         }
     }
@@ -807,8 +964,8 @@ final class LayoutStore: ObservableObject {
     }
 
     /// Rereads all add-on files (UI components and service add-ons) from the unified `Addons/` folder.
-    func reloadComponents() {
-        let loaded: (files: [String: String], unreadable: [String])
+    func reloadComponents(force: Bool = false, selecting: Set<String>? = nil) {
+        let loaded: (files: [String: String], unreadable: [String], packages: [String: String])
         do {
             loaded = try Self.readFiles(in: addonsURL)
         } catch {
@@ -816,17 +973,25 @@ final class LayoutStore: ObservableObject {
             hasLoadedComponents = true
             return
         }
-        guard loaded.files != fileSources || loaded.unreadable != unreadableFiles || componentTask == nil else {
+        guard force || loaded.packages != packageTitles || loaded.files != fileSources || loaded.unreadable != unreadableFiles || componentTask == nil else {
             hasLoadedComponents = true
             return
         }
+        packageTitles = loaded.packages
         fileSources = loaded.files
         unreadableFiles = loaded.unreadable
 
         // Partition `defineAddon(...)` service add-ons from `defineComponent(...)` UI components.
         var serviceSources: [AddonSourceFile] = []
         var componentFiles: [String: String] = [:]
+        let catalog = AddonCatalogStore.shared
+        let installed = AddonRuntime.shared.stateFile.catalogInstalls
+        let selected = selecting.map { Array($0) } ?? AddonRuntime.shared.stateFile.selectedFeatures
+        let available = Set(catalog.catalog?.features.flatMap(\.files) ?? [])
+        let wanted = Set(catalog.files(for: selected ?? []).map(\.name))
         for (fileName, source) in loaded.files.sorted(by: { $0.key < $1.key }) {
+            // Local files stay usable offline. Shared dependencies remain active while requested.
+            if selected != nil, installed[fileName] != nil, available.contains(fileName), !wanted.contains(fileName) { continue }
             let url = addonsURL.appendingPathComponent(fileName)
             switch AddonRuntime.classifyFile(source: source, fileName: fileName, sourceURL: url, isBundled: false) {
             case .addon, .addonError:
@@ -836,11 +1001,13 @@ final class LayoutStore: ObservableObject {
             }
         }
         AddonRuntime.shared.reload(with: serviceSources)
+        if AddonRuntime.shared.safeMode { componentFiles.removeAll() }
 
         componentTask?.cancel()
         if componentFiles.isEmpty {
             (userComponents, sources) = Self.addingNativeControls(to: [], sources: [:])
             componentErrors = Dictionary(uniqueKeysWithValues: loaded.unreadable.map { ($0, "Can’t be read as UTF-8 text.") })
+            exportCapabilities()
             BrowserInternalPage.registerComponentPages([])
             hasLoadedComponents = true
             return
@@ -854,7 +1021,10 @@ final class LayoutStore: ObservableObject {
             for (file, result) in results.sorted(by: { $0.key < $1.key }) {
                 do {
                     let spec = try JSONDecoder().decode(ComponentCatalog.UserSpec.self, from: Data(try result.get().utf8))
-                    let definition = try ComponentCatalog.definition(from: spec, source: directory.appendingPathComponent(file))
+                    var definition = try ComponentCatalog.definition(from: spec, source: directory.appendingPathComponent(file))
+                    definition.package = self.packageTitles[file] ?? AddonCatalogStore.shared.catalog?.features.first {
+                        $0.files.contains(file)
+                    }?.title ?? definition.group ?? definition.title
                     if definitions.contains(where: { $0.type == definition.type }) {
                         throw NSError(domain: "Aria.Components", code: 2,
                                       userInfo: [NSLocalizedDescriptionKey: "Another file already defines \(definition.type)."])
@@ -872,7 +1042,15 @@ final class LayoutStore: ObservableObject {
                     errors[file] = error.localizedDescription
                 }
             }
-            (self.userComponents, self.sources) = Self.addingNativeControls(to: definitions, sources: sources)
+            (self.userComponents, self.sources) = Self.addingNativeControls(to: Contributions.compose(definitions), sources: sources)
+            var updated = self.document
+            if selecting == nil, let style = AddonRuntime.shared.stateFile.layoutStyle {
+                let rejected = updated.place(self.userComponents.filter { $0.shell == nil || $0.shell?.id == style }, style: style)
+                if !rejected.isEmpty { self.migrationNotice = "Skipped invalid placements for " + rejected.joined(separator: ", ") }
+            }
+            updated.installTemplates(self.userComponents)
+            if updated != self.document { self.document = updated }
+            self.exportCapabilities()
             self.componentErrors = errors
             BrowserInternalPage.registerComponentPages(definitions)
             self.hasLoadedComponents = true
@@ -886,7 +1064,16 @@ final class LayoutStore: ObservableObject {
         var definitions = definitions
         var sources = sources
         for native in NativeControls.definitions where !definitions.contains(where: { $0.type == native.type }) {
-            definitions.append(native)
+            var control = native
+            if native.type == "Button", let index = native.props.firstIndex(where: { $0.name == "action" }),
+               case .choice(let builtIns) = native.props[index].kind {
+                let available = Set(definitions.flatMap { $0.handles.keys })
+                    .subtracting(AriaSDK.Policy.protectedHostCommands).sorted().map { "command." + $0 }
+                let old = native.props[index]
+                control.props[index] = PropSpec(name: old.name, label: old.label, kind: .choice(builtIns + available),
+                                               defaultValue: old.defaultValue)
+            }
+            definitions.append(control)
             sources[native.type] = NativeControls.source(for: native.type)
         }
         return (definitions, sources)
@@ -901,8 +1088,8 @@ final class LayoutStore: ObservableObject {
         }
     }
 
-    static func readFiles(in folder: URL) throws -> (files: [String: String], unreadable: [String]) {
-        guard FileManager.default.fileExists(atPath: folder.path) else { return ([:], []) }
+    static func readFiles(in folder: URL) throws -> (files: [String: String], unreadable: [String], packages: [String: String]) {
+        guard FileManager.default.fileExists(atPath: folder.path) else { return ([:], [], [:]) }
         let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                                options: [.skipsHiddenFiles])
         var files: [String: String] = [:]
@@ -915,7 +1102,34 @@ final class LayoutStore: ObservableObject {
                 unreadable.append(url.lastPathComponent)
             }
         }
-        return (files, unreadable)
+        // A local package explicitly lists its entry points. Never enumerate
+        // unlisted scripts, hidden paths or paths outside the package root.
+        struct Package: Decodable { let title: String; let files: [String]; let schema: Int }
+        var packages: [String: String] = [:]
+        for dir in urls {
+            let manifest = dir.appendingPathComponent("manifest.json")
+            guard FileManager.default.fileExists(atPath: manifest.path) else { continue }
+            do {
+                let root = dir.resolvingSymlinksInPath().path + "/"
+                guard root.hasPrefix(folder.resolvingSymlinksInPath().path + "/"),
+                      manifest.resolvingSymlinksInPath().path.hasPrefix(root) else { throw CocoaError(.fileReadNoPermission) }
+                let spec = try JSONDecoder().decode(Package.self, from: Data(contentsOf: manifest))
+                guard spec.schema == 1, !spec.title.isEmpty, !spec.files.isEmpty, Set(spec.files).count == spec.files.count else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                var entries: [String: String] = [:]
+                for file in spec.files {
+                    let url = dir.appendingPathComponent(file)
+                    guard !file.hasPrefix("/"), !file.components(separatedBy: "/").contains(where: { $0.hasPrefix(".") || $0.isEmpty }),
+                          url.pathExtension == "js", url.resolvingSymlinksInPath().path.hasPrefix(root) else {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
+                    entries[dir.lastPathComponent + "/" + file] = try String(contentsOf: url, encoding: .utf8)
+                }
+                for (path, source) in entries { files[path] = source; packages[path] = spec.title }
+            } catch { unreadable.append(dir.lastPathComponent + "/manifest.json") }
+        }
+        return (files, unreadable, packages)
     }
 }
 
@@ -1106,6 +1320,11 @@ struct RuntimeState: Equatable, Sendable {
             dbObj["kv"] = .object(scoped)
             filtered["db"] = .object(dbObj)
         }
+        if case .object(var pages)? = filtered["pages"] {
+            let byOwner = pages.removeValue(forKey: "annotations")
+            pages["metadata"] = componentName.flatMap { byOwner?[LayoutDocument.baseType($0)] } ?? [:]
+            filtered["pages"] = .object(pages)
+        }
         return base.merging(filtered) { first, _ in first }
     }
 }
@@ -1116,6 +1335,9 @@ struct RenderInput: Equatable {
     /// Prop values with defaults filled in, by component name.
     var props: [String: [String: JSONValue]]
     var state: RuntimeState
+    /// Declared handlers can run even when the component has no visible rendering.
+    var actionSources: [String: String] = [:]
+    var inactiveAddressClients: Set<String> = []
     /// The row each copy of a component inside a list item shows, by the copy's name.
     var rows: [String: AnyJSON] = [:]
     /// What each list's provider reads from the inputs, by the name it runs under for that list.
@@ -1125,6 +1347,8 @@ struct RenderInput: Equatable {
 /// Renders component files, keeps each one's own state, and tracks which are open.
 @MainActor
 final class ComponentRuntime: ObservableObject {
+    @Published private(set) var arrangements: Arrangements = [:]
+    @Published private(set) var workspaces: [String: WorkspacePlan] = [:]
     @Published private(set) var trees: [String: Piece] = [:]
     /// Whether any of a component's when() activators currently returns true.
     @Published private(set) var conditions: [String: Bool] = [:]
@@ -1145,6 +1369,65 @@ final class ComponentRuntime: ObservableObject {
     /// Looks up a component's definition, for what it uses and its starting state.
     var definition: (String) -> ComponentDefinition? = { LayoutStore.shared.definition(for: $0) }
 
+    private var requests: [String: [String: UUID]] = [:]
+
+    func beginRequest(_ component: String, key: String) -> UUID {
+        let id = UUID()
+        requests[component, default: [:]][key] = id
+        return id
+    }
+
+    func finishRequest(_ component: String, key: String, ticket: UUID) -> Bool {
+        guard requests[component]?[key] == ticket else { return false }
+        requests[component]?[key] = nil
+        return true
+    }
+
+    // Keep the order of arrow, completion and submit while the workers render
+    // a new field value. Never apply those keys to the previous set of rows.
+    private struct ListKey {
+        var provider: String
+        var inputs: [String: AnyJSON]
+        var perform: () -> Void
+    }
+    private var listKeys: [ListKey] = []
+
+    func cancelListKeys() { listKeys.removeAll() }
+
+    func enqueueIfRendering(_ provider: String, inputs: [String: AnyJSON], needsRows: Bool,
+                            perform: @escaping () -> Void) -> Bool {
+        guard !inputs.isEmpty, rendered[provider]?.input != inputs,
+              needsRows || listKeys.contains(where: { $0.provider == provider && $0.inputs == inputs }) else { return false }
+        listKeys.append(ListKey(provider: provider, inputs: inputs, perform: perform))
+        return true
+    }
+
+    private func deliverListKeys() {
+        guard !listKeys.isEmpty else { return }
+        let ready = listKeys.filter { rendered[$0.provider]?.input == $0.inputs }
+        listKeys.removeAll { rendered[$0.provider]?.input == $0.inputs }
+        for key in ready { key.perform() }
+    }
+
+    private var generation = 0
+    func reset() {
+        generation &+= 1
+        cancelListKeys()
+        requests.removeAll()
+        latest = nil
+        errors = [:]
+        settled = false
+        rendered = [:]
+        trees = [:]
+        items = [:]
+        conditions = [:]
+        arrangements = [:]
+        workspaces = [:]
+        local = [:]
+        holds = [:]
+        closeAll()
+    }
+
     private var latest: RenderInput?
     /// What each component last rendered from. It renders again only when this changes.
     private var rendered: [String: Inputs] = [:]
@@ -1163,6 +1446,8 @@ final class ComponentRuntime: ObservableObject {
     private struct Rendered: Decodable {
         var tree: Piece?
         var conditions: [Bool]
+        var workspace: WorkspacePlan?
+        var arrangements: Arrangements?
         var items: [AnyJSON]?
     }
 
@@ -1181,6 +1466,7 @@ final class ComponentRuntime: ObservableObject {
                 self.dirty = false
                 guard let input = self.latest else { break }
                 await self.renderChanged(input)
+                self.deliverListKeys()
             }
             self?.loop = nil
         }
@@ -1203,6 +1489,7 @@ final class ComponentRuntime: ObservableObject {
 
     /// Back to the starting values, as when the component closes.
     func resetLocal(_ name: String) {
+        requests[name] = nil
         guard local[name] != nil else { return }
         local[name] = nil
         schedule()
@@ -1212,6 +1499,9 @@ final class ComponentRuntime: ObservableObject {
         guard let source = input.sources[name] else { return nil }
         var state = input.state.slice(definition(LayoutDocument.baseType(name))?.uses ?? [],
                                       componentName: LayoutDocument.baseType(name))
+        if input.inactiveAddressClients.contains(name), state["address"] != nil {
+            state["address"] = ["editing": false, "mode": "navigate", "text": "", "query": "", "focus": 0, "pageId": .null]
+        }
         if let row = input.rows[name] { state["item"] = row }
         return Inputs(source: source, props: input.props[name] ?? [:], local: localState(name), state: state,
                       input: input.inputs[name] ?? [:])
@@ -1226,14 +1516,23 @@ final class ComponentRuntime: ObservableObject {
     }
 
     private func renderChanged(_ input: RenderInput) async {
+        let started = generation
         var changed: [String: Inputs] = [:]
         for name in input.sources.keys {
             if let next = inputs(name, input), rendered[name] != next { changed[name] = next }
         }
         let gone = Set(rendered.keys).subtracting(input.sources.keys)
         guard !changed.isEmpty || !gone.isEmpty else { settled = true; return }
+        var workspaces = self.workspaces
+        var nextLayouts = self.arrangements
         var trees = self.trees, conditions = self.conditions, errors = self.errors, items = self.items
+        for (owner, old) in rendered where changed[owner] != nil || gone.contains(owner) {
+            for panel in old.input["$containers"]?.array ?? [] {
+                if let id = panel["id"]?.string { nextLayouts[id] = nil }
+            }
+        }
         for name in gone {
+            workspaces[name] = nil
             close(name)
             resetLocal(name)
             holds = holds.filter { $0.value != name }
@@ -1251,9 +1550,11 @@ final class ComponentRuntime: ObservableObject {
         let scripted = changed.filter { !NativeControls.isNativeSource($0.value.source) }
         do {
             let rows = scripted.isEmpty ? [] : try await ScriptSandbox.shared.run(scripted.map { job($0.key, $0.value, mode: "render") })
+            guard started == generation else { return }
             errors["engine"] = nil
             for row in rows {
                 guard let name = row["id"] else { continue }
+                workspaces[name] = nil
                 rendered[name] = changed[name]
                 trees[name] = nil
                 conditions[name] = nil
@@ -1265,6 +1566,12 @@ final class ComponentRuntime: ObservableObject {
                         trees[name] = result.tree ?? Piece(kind: "column")
                         conditions[name] = result.conditions.contains(true)
                         items[name] = result.items
+                        workspaces[name] = result.workspace
+                        if let layouts = result.arrangements {
+                            for container in changed[name]?.input["$containers"]?.array ?? [] {
+                                if let id = container["id"]?.string { nextLayouts[id] = layouts[id] }
+                            }
+                        }
                     } catch {
                         errors[name] = "render returned pieces Aria doesn’t understand."
                     }
@@ -1275,6 +1582,9 @@ final class ComponentRuntime: ObservableObject {
         } catch {
             errors["engine"] = error.localizedDescription
         }
+        guard started == generation else { return }
+        if self.arrangements != nextLayouts { self.arrangements = nextLayouts }
+        if self.workspaces != workspaces { self.workspaces = workspaces }
         if self.trees != trees { self.trees = trees }
         if self.conditions != conditions { self.conditions = conditions }
         if self.errors != errors { self.errors = errors }
@@ -1285,8 +1595,16 @@ final class ComponentRuntime: ObservableObject {
     /// Runs a function from a component file and returns what it asked for. `action` is the
     /// fn action: a button's (by index) or one the spec keeps (by path). `event` is what
     /// happened, like the text typed or what was dropped.
-    func call(_ name: String, _ action: PieceAction, event: AnyJSON? = nil) async -> [PieceAction] {
-        guard let input = latest, let inputs = inputs(name, input) else { return [] }
+    func call(_ name: String, _ action: PieceAction, event: AnyJSON? = nil, keyItem: AnyJSON? = nil) async -> [PieceAction] {
+        guard var input = latest else { return [] }
+        // A named command or shortcut belongs to its component. Only rendered
+        // closures need a displayed snapshot, and they must never use a fallback.
+        if action.index == nil, input.sources[name] == nil {
+            let type = LayoutDocument.baseType(name)
+            guard definition(type) != nil else { return [] }
+            input.sources[name] = input.actionSources[type]
+        }
+        guard let inputs = inputs(name, input) else { return [] }
         var job = job(name, inputs, mode: "action")
         if let index = action.index {
             guard let displayed = rendered[name], displayed.source == inputs.source else { return [] }
@@ -1298,6 +1616,7 @@ final class ComponentRuntime: ObservableObject {
             job["path"] = action.target
         }
         if let event { job["event"] = event.foundation }
+        if let keyItem { job["keyItem"] = keyItem.foundation }
         do {
             guard let row = try await ScriptSandbox.shared.run([job]).first else { return [] }
             if let error = row["error"] { report(name, error); return [] }
@@ -1335,5 +1654,30 @@ final class ComponentRuntime: ObservableObject {
 
     func closeAll() {
         for name in toggled { close(name) }
+    }
+}
+
+extension RenderInput {
+    mutating func addArrangements(in document: LayoutDocument, hidden: Set<String>, components: [ComponentDefinition],
+                                  bounds: CGRect = .zero, natural: (LayoutNode) -> CGSize = { _ in .zero }) {
+        let providers = Set(components.filter(\.isLayoutProvider).map(\.type))
+        guard !providers.isEmpty else { return }
+        let frames = WindowFrames(document, in: bounds, hidden: hidden, natural: natural)
+        var containers: [String: [AnyJSON]] = [:]
+        for panel in document.panels {
+            guard let name = panel.panel?.layoutProvider, providers.contains(name) else { continue }
+            let nodes = panel.children.filter { $0.role != .hover && !hidden.contains($0.id) }
+            let children: [AnyJSON] = nodes.map { child in
+                ["id": AnyJSON(child.id), "type": AnyJSON(child.type),
+                 "width": child.layout.width.map(AnyJSON.number) ?? .null,
+                 "height": child.layout.height.map(AnyJSON.number) ?? .null]
+            }
+            let rect = frames.frames[panel.id] ?? .zero
+            let area: AnyJSON = ["id": AnyJSON(panel.id), "children": .array(children),
+                "width": AnyJSON(Double(rect.width)), "height": AnyJSON(Double(rect.height)),
+                "spacing": AnyJSON(Double(panel.settings.spacing)), "splitRatio": AnyJSON(Double(panel.settings.splitRatio))]
+            containers[name, default: []].append(area)
+        }
+        for (name, list) in containers { inputs[name, default: [:]]["$containers"] = .array(list) }
     }
 }

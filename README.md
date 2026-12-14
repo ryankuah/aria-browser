@@ -2,7 +2,9 @@
 
 # Aria
 
-A macOS browser where native functionality runs on editable JS add-ons, allowing users to bring their own coding agent to customize browser behavior on the fly. Built on SwiftUI and WebKit, it ships with a layout editor that connects custom sidebar, navigation, and password behaviors directly to app UI layouts.
+Aria is a macOS browser with an editable interface. Visual edits and code share the same layout document. Add-ons decide how pages appear, how shortcuts work and which suggestions and notifications you see.
+
+This checkout targets Aria 2.0. Try the local catalog with [scripts/run-local.sh](scripts/run-local.sh). Published builds and the GitHub catalog can differ from this checkout.
 
 [Download Aria for Mac](https://github.com/ryankuah/aria-browser/releases/latest) · [Build from source](docs/development.md) · [Report an issue](https://github.com/ryankuah/aria-browser/issues)
 
@@ -12,14 +14,14 @@ A macOS browser where native functionality runs on editable JS add-ons, allowing
 
 ## How it fits together
 
-- **A small native core.** Aria draws the window, the WebView and the basic controls (buttons, labels, the address and Find fields, pickers and dividers) itself, so a window works before any add-on is installed.
-- **Features are add-ons.** Tabs, bookmarks, history, downloads, passwords and passkeys, address suggestions, storage, error pages and the rest are JavaScript files in your profile’s `Addons/` folder. They come from Aria’s [signed add-on catalog](Addons), and Aria never updates or overwrites them on its own.
-- **Edit while it runs.** The folder is watched, so a saved change applies straight away. Point your coding agent at `Addons/` with the typed API in `aria.d.ts`, and it can change how the browser behaves without a rebuild.
-- **Layouts connect it all.** The layout editor places what add-ons provide, such as the tab list, the suggestions list and the autofill panel, into the window’s panels.
+- Swift and WebKit manage live pages, navigation, profiles, sessions, permissions, downloads, credentials, history and saved sites. A recovery layout works with no packages.
+- Install a window layout and optional features from the [signed catalog](Addons). Tabs, pinned sites, page arrangements, session rules, suggestions and activity cards use the public add-on API.
+- Edit the recursive layout, its templates and behavior connections in Settings. A coding agent can read `capabilities.json` in your profile, edit the same `ui-config.json` or add a script under `Addons/`. The [typed API](Browser/Resources/PanelDefaults/aria.d.ts) is also copied into the profile.
+- A page can appear in a sidebar, a tree and a canvas at once. Aria owns its native view and routes input to the focused pane. Removing a tab list leaves the pages open.
 
 ## Choose features and a layout
 
-The first time you open a profile, Aria asks which features it should have, then suggests a **Sidebar** or **Top Bar** layout that places them. Each feature’s add-ons download from the catalog as you finish. To change either choice later, choose **Features & Layout…** in **Settings → Layout**. To install, update or remove one feature, use **Settings → Add-ons**.
+The first time you open a profile, Aria asks which features to install, then offers a layout from the signed catalog. **Sidebar** and **Top Bar** recreate the original browser. **Workbench** puts a toolbar above the page and a flexible rail on the right. The shell and chosen features download together. To change either choice later, choose **Features & Layout…** in **Settings → Layout**. To install, update or remove one feature, use **Settings → Add-ons**.
 
 ## Edit the layout
 
@@ -39,6 +41,16 @@ In the layout editor, the WebView shows an example page with a sign-in form and 
 - **Video control.** Drag it anywhere on the sample video, or pick a corner. The live control keeps its distance from the nearest video corner as the player resizes.
 
 Saved logins and passkeys are on their own page, **browser://passwords**, where you can also import logins from CSV.
+
+## Try the optional add-ons
+
+- Enable **Page Layouts** and press **⌥⌘K** to switch between single page, split view, a comparison grid, link follower, link peek and a draggable page canvas. **⌥⌘A** keeps a reference page beside the others. **⌘-click** opens a link in a new background tab even without a Tabs package.
+- Enable **Spaces** and press **⌥⌘X** to group open pages. **Space Templates** adds suggested names. Choose a provider in **Settings → Add-ons → Service Contracts**. See [public services](docs/services.md) for a replacement that keeps your data.
+- Enable **Page Stacks** in Workbench. Type a group name in the right rail and choose **Add current page**. **Page Tree** opens with **⌥⌘T**.
+- Enable **Address Suggestions** and **Calculator and Units**. Type `6 * 7` or `10 ft to m`, highlight the answer and press Return to copy it. Tab inserts a calculation result.
+- **⌥⌘P** opens the profile switcher and **⌥⌘R** opens the reading list when their features are installed. With Address Suggestions, try `@read` for the reading list or enable Search Closed Pages and try `@closed`.
+
+The [composition guide](docs/composition.md) covers shell slots, editable row templates, services, permissions and current limits.
 
 ## Write an add-on
 
@@ -63,12 +75,12 @@ export default defineComponent({
 });
 ```
 
-- **Components** (`defineComponent`) draw controls, provide lists, add shortcuts and internal pages, inject `pageScripts` into matching sites, and react to the browser with `on: { pageChanged, tabChanged }`.
-- **Service add-ons** (`defineAddon`) provide contracts like `storage@1` or `history@1`. Swap one for another that provides the same contract, such as storage backed by a cloud database, and the add-ons built on it keep working.
+- **Components** (`defineComponent`) draw controls, provide lists, add shortcuts and internal pages, inject `pageScripts` into matching sites, and react to the browser with `on: { pageChanged, pageFocused }`.
+- **Service add-ons** (`defineAddon`) can introduce versioned services such as `spaces@1` and `shelf@1`. The [public API](docs/services.md) also exposes native services such as `browser.bookmarks@1`. Consumers declare the version they understand. A replacement uses the same profile records.
 - **Behavior is add-on code too.** In the address bar, the arrow keys fill in the highlighted suggestion, and the address closes when you go to another page or tab. Both come from [`Suggestions.js`](Addons/Suggestions.js) through its `highlight` and `on` handlers and `aria.address.preview`.
 - **Replace a basic control.** A file named `Button.js`, `Text.js`, `Field.js`, `Picker.js` or `Divider.js` draws that control everywhere it’s placed. Remove the file and the native control comes back.
 
-Password commands expose login metadata only, and secret handling stays inside Aria. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
+Password components request native operations. Ordinary component state contains login metadata. When upgrading a profile, review pending earlier records on **browser://passwords**. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
 
 ## Connect Claude Code
 
@@ -85,4 +97,4 @@ Choose the **Claude Code** feature in setup or **Settings → Add-ons**, then op
 | **Keybinds** | Reassign browser actions and commands provided by add-ons. |
 | **Profiles** | Keep separate features, layouts, add-ons, shortcuts, browsing data and website sessions. Copy a setup into another profile as a starting point. |
 
-For example, a reading profile can keep tabs behind a hover zone and show Find only on **⌘F**. A work profile can have an always-visible tab bar, bookmarks, and a Downloads panel anchored at the bottom. Switch between them from the **Profiles** menu.
+For example, a reading profile can keep tabs behind a hover zone and show Find only on **⌘F**. A work profile can have an always-visible tab bar, bookmarks, and a Downloads panel anchored at the bottom. Switch between them from the **Profiles** menu. A profile change affects all Aria windows.

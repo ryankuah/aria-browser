@@ -35,7 +35,8 @@ struct KeybindEntry: Codable, Equatable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         keys = try container.decode(String.self, forKey: .keys)
-        command = try container.decode(String.self, forKey: .command)
+        let name = try container.decode(String.self, forKey: .command)
+        command = LayoutDocument.importedCommands[name] ?? name
         arg = try container.decodeIfPresent(AnyJSON.self, forKey: .arg)
         shortcut = KeyShortcut(keys)
     }
@@ -61,10 +62,10 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
     }
 
     static let all: [KeybindCommandOption] = [
-        .init(command: "newTab", arg: nil, label: "New Tab"),
+        .init(command: "newPage", arg: nil, label: "New Tab"),
         .init(command: "editAddress", arg: nil, label: "Open Location"),
-        .init(command: "reopenTab", arg: nil, label: "Reopen Closed Tab"),
-        .init(command: "closeTab", arg: nil, label: "Close Tab"),
+        .init(command: "reopenPage", arg: nil, label: "Reopen Closed Tab"),
+        .init(command: "closePage", arg: nil, label: "Close Tab"),
         .init(command: "reload", arg: nil, label: "Reload Page"),
         .init(command: "back", arg: nil, label: "Back"),
         .init(command: "forward", arg: nil, label: "Forward"),
@@ -81,13 +82,13 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "zoomIn", arg: nil, label: "Zoom In"),
         .init(command: "zoomOut", arg: nil, label: "Zoom Out"),
         .init(command: "resetZoom", arg: nil, label: "Actual Size"),
-        .init(command: "muteTab", arg: nil, label: "Mute Tab"),
-        .init(command: "bookmarkTab", arg: nil, label: "Bookmark Tab"),
+        .init(command: "mutePage", arg: nil, label: "Mute Tab"),
+        .init(command: "saveBookmark", arg: nil, label: "Bookmark Tab"),
     ]
 
     /// Commands that can't be bound to keys: they're reached from menus instead, or have been retired.
     static func isRetired(_ command: String) -> Bool {
-        command == "selectItem" || command == "customize" || command == "quickSettings"
+        command == "customize" || command == "quickSettings"
     }
 
     static func label(for command: String, arg: AnyJSON?) -> String {
@@ -168,9 +169,9 @@ final class KeybindStore: ObservableObject {
     private var lastLoadedData: Data?
 
     static let defaultKeybinds: [KeybindEntry] = [
-        KeybindEntry(keys: "cmd+t", command: "newTab"),
-        KeybindEntry(keys: "cmd+shift+t", command: "reopenTab"),
-        KeybindEntry(keys: "cmd+w", command: "closeTab"),
+        KeybindEntry(keys: "cmd+t", command: "newPage"),
+        KeybindEntry(keys: "cmd+shift+t", command: "reopenPage"),
+        KeybindEntry(keys: "cmd+w", command: "closePage"),
         KeybindEntry(keys: "cmd+l", command: "editAddress"),
         KeybindEntry(keys: "cmd+r", command: "reload"),
         KeybindEntry(keys: "cmd+[", command: "back"),
@@ -442,7 +443,7 @@ enum ShortcutGroup {
 
     static func forCommand(_ name: String) -> String? {
         switch name {
-        case "newTab", "reopenTab", "closeTab", "muteTab", "bookmarkTab", "selectTab", "moveTab": "Tabs"
+        case "newPage", "reopenPage", "closePage", "mutePage", "saveBookmark", "focusPage", "movePage": "Tabs"
         case "editAddress", "back", "forward", "reload", "history", "copyLink", "navigate": "Navigation"
         case "find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom": "Page tools"
         case "downloads": "Downloads"
@@ -483,7 +484,7 @@ struct ComponentShortcutRow: Identifiable {
         case .open: "Open \(target)"
         case .close: "Close \(target)"
         case .command: KeybindCommandOption.label(for: action.target, arg: action.arg)
-        case .openTab: "Open Tab"
+        case .openAddress: "Open Tab"
         case .navigate: "Navigate"
         case .set: "Update \(action.target)"
         case .fn: title
@@ -513,7 +514,7 @@ struct KeybindsEditorContent: View {
     @State private var recorderID = UUID()
     @State private var hostWindowNumber: Int?
     @State private var recordingTarget: RecordingTarget?
-    @State private var selectedOptionID: String = KeybindCommandOption.all.first?.id ?? "newTab"
+    @State private var selectedOptionID: String = KeybindCommandOption.all.first?.id ?? "newPage"
     @State private var newKeys: String = ""
     @State private var keyMonitor: Any?
 

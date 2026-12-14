@@ -63,7 +63,7 @@ const TOOLS = {
     description: "Lists the open tabs in every Aria window, with their ids, titles and addresses. The active tab of each window is marked with *.",
     readOnly: true,
     async run(_args, browser) {
-      const tabs = await browser.tabs();
+      const tabs = await browser.pages();
       if (tabs.length === 0) return text("No tabs are open.");
       const byWindow = new Map();
       for (const tab of tabs) {

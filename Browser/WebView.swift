@@ -6,16 +6,19 @@ struct WebView: NSViewRepresentable {
     let cornerRadius: CGFloat
     let occlusionRects: [CGRect]
     let onMount: (() -> Void)?
+    let focused: Bool
 
     init(
         webView: BrowserWebView?,
         cornerRadius: CGFloat = 0,
         occlusionRects: [CGRect] = [],
+        focused: Bool = true,
         onMount: (() -> Void)? = nil
     ) {
         self.webView = webView
         self.cornerRadius = cornerRadius
         self.occlusionRects = occlusionRects
+        self.focused = focused
         self.onMount = onMount
     }
 
@@ -24,6 +27,7 @@ struct WebView: NSViewRepresentable {
         containerView.cornerRadius = cornerRadius
         containerView.occlusionRects = occlusionRects
         containerView.onWebViewMounted = onMount
+        containerView.isFocusedPane = focused
         containerView.setWebView(webView)
         return containerView
     }
@@ -32,6 +36,7 @@ struct WebView: NSViewRepresentable {
         nsView.cornerRadius = cornerRadius
         nsView.occlusionRects = occlusionRects
         nsView.onWebViewMounted = onMount
+        nsView.isFocusedPane = focused
         nsView.setWebView(webView)
     }
 }
@@ -44,6 +49,14 @@ final class BrowserWebContainerView: NSView {
     private var hasPendingWebView = false
     private var fullscreenObservation: NSKeyValueObservation?
 
+    var isFocusedPane = false {
+        didSet {
+            hostedWebView?.isFocusedPane = isFocusedPane
+            if isFocusedPane && !oldValue && !isEditingTextOutsidePage {
+                focusHostedContent()
+            }
+        }
+    }
     var onWebViewMounted: (() -> Void)?
     var occlusionRects: [CGRect] = [] {
         didSet {
@@ -101,7 +114,7 @@ final class BrowserWebContainerView: NSView {
         pendingWebView = nil
         hasPendingWebView = false
         fullscreenObservation = nil
-        hostedWebView?.removeFromSuperview()
+        if hostedWebView?.superview === webViewHost { hostedWebView?.removeFromSuperview() }
         hostedWebView = targetWebView
         isMountNotificationPending = false
 
@@ -109,6 +122,7 @@ final class BrowserWebContainerView: NSView {
             return
         }
 
+        targetWebView.isFocusedPane = isFocusedPane
         targetWebView.occlusionRects = occlusionRects
         targetWebView.removeFromSuperview()
         targetWebView.translatesAutoresizingMaskIntoConstraints = true
@@ -190,7 +204,7 @@ final class BrowserWebContainerView: NSView {
         hostedWebView.layoutSubtreeIfNeeded()
         // A newly shown tab shouldn't take the keyboard from a field being typed in, like an
         // address bar focused by New Tab.
-        if !isEditingTextOutsidePage {
+        if isFocusedPane && !isEditingTextOutsidePage {
             focusHostedContent()
         }
 
@@ -229,6 +243,7 @@ final class BrowserWebContainerView: NSView {
 }
 
 final class BrowserWebView: WKWebView {
+    var isFocusedPane = false
     private static let defaultInitialFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
     // Safari deliberately freezes the macOS token at 10_15_7. Keep the Safari
     // version current, though: compatibility-sensitive apps such as Google Docs
@@ -382,7 +397,7 @@ final class BrowserWebView: WKWebView {
             userContentController.add(consoleMessageHandler, name: "browserConsole")
         }
         if let pageEventMessageHandler {
-            userContentController.add(pageEventMessageHandler, contentWorld: .defaultClient, name: "ariaPageEvent")
+            configureWorlds(userContentController, scripts: pageScripts, handler: pageEventMessageHandler)
         }
         if let mediaMessageHandler {
             userContentController.add(mediaMessageHandler, name: "browserMedia")
@@ -402,6 +417,18 @@ final class BrowserWebView: WKWebView {
             pageScripts: pageScripts,
             builtInScripts: builtInScripts
         )
+    }
+
+    static func componentWorld(_ name: String) -> WKContentWorld { .world(name: "aria.component." + name) }
+
+    static func configureWorlds(_ controller: WKUserContentController, scripts: [ComponentPageScript],
+                                handler: WKScriptMessageHandler, previous: Set<String> = []) {
+        let active = Set(scripts.filter(\.isRunnable).map(\.component))
+        for name in previous.union(active) {
+            let world = componentWorld(name)
+            controller.removeScriptMessageHandler(forName: "ariaPageEvent", contentWorld: world)
+            if active.contains(name) { controller.add(handler, contentWorld: world, name: "ariaPageEvent") }
+        }
     }
 
     static func replaceConfiguredScripts(
@@ -606,7 +633,7 @@ final class BrowserWebView: WKWebView {
                 source: wrappedPageScriptSource(for: script),
                 injectionTime: webKitInjectionTime(for: script.runAt),
                 forMainFrameOnly: !script.allFrames,
-                in: .defaultClient
+                in: componentWorld(script.component)
             ))
         }
     }
@@ -1051,11 +1078,12 @@ final class BrowserPageEventScriptMessageHandler: NSObject, WKScriptMessageHandl
         let body = message.body
         let webView = message.webView as? BrowserWebView
         let frameInfo = message.frameInfo
+        let world = message.world.name
         Task { @MainActor [weak browser] in
             browser?.receivePageEventMessage(
                 body,
                 webView: webView,
-                frameInfo: frameInfo
+                frameInfo: frameInfo, world: world
             )
         }
     }

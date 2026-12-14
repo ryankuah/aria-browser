@@ -4,7 +4,7 @@ import Foundation
 /// The signed list of features and add-on files Aria can download, generated from the repository's
 /// `Addons/` folder by `scripts/addon-catalog.mjs`.
 struct AddonCatalog: Codable, Equatable, Sendable {
-    static let supportedSchema = 1
+    static let supportedSchema = 2
 
     /// Something a person chooses in setup, made of one or more add-on files.
     struct Feature: Codable, Equatable, Identifiable, Sendable {
@@ -37,6 +37,7 @@ struct AddonCatalog: Codable, Equatable, Sendable {
     var schema: Int
     var features: [Feature]
     var files: [File]
+    var styles: [LayoutStyle]?
 
     func file(named name: String) -> File? { files.first { $0.name == name } }
     func feature(_ id: String) -> Feature? { features.first { $0.id == id } }
@@ -175,6 +176,13 @@ final class AddonCatalogStore: ObservableObject {
         for file in decoded.files where file.name.range(of: Self.fileNamePattern, options: .regularExpression) == nil {
             throw AddonCatalogError.invalidName(file.name)
         }
+        var ids = Set<String>()
+        for style in decoded.styles ?? [] {
+            guard style.id != LayoutStyle.recovery.id, ids.insert(style.id).inserted,
+                  decoded.file(named: style.layout)?.kind == "component" else {
+                throw AddonCatalogError.invalidName(style.layout)
+            }
+        }
         return decoded
     }
 
@@ -209,7 +217,7 @@ final class AddonCatalogStore: ObservableObject {
         while index < names.count {
             if let file = catalog.file(named: names[index]) {
                 let provided = Set(names.compactMap(catalog.file(named:)).flatMap(\.provides.keys))
-                for contract in file.requires.keys.sorted() where !provided.contains(contract) {
+                for contract in file.requires.keys.sorted() where !provided.contains(contract) && ServiceContract.browser[contract] == nil {
                     if let provider = catalog.files.first(where: { $0.provides[contract] != nil }), !names.contains(provider.name) {
                         names.append(provider.name)
                     }

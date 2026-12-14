@@ -44,6 +44,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         !BrowserExternalURLRouter.shared.focusExistingWindow()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        LayoutStore.shared.flushPendingSave()
+        Task { @MainActor in
+            await BrowserExternalURLRouter.shared.flushSessions()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         LayoutStore.shared.reloadConfigIfErrored()
         KeybindStore.shared.reload()
@@ -124,11 +133,11 @@ private struct BrowserCommands: Commands {
                 .disabled(!updater.canCheck)
         }
         CommandGroup(replacing: .newItem) {
-            command("New Tab", "newTab", componentBindings: componentBindings)
+            command("New Tab", "newPage", componentBindings: componentBindings)
             Divider()
             command("Open Location…", "editAddress", componentBindings: componentBindings, requiresPanel: true)
-            command("Reopen Closed Tab", "reopenTab", componentBindings: componentBindings)
-            command("Close Tab", "closeTab", componentBindings: componentBindings)
+            command("Reopen Closed Tab", "reopenPage", componentBindings: componentBindings)
+            command("Close Tab", "closePage", componentBindings: componentBindings)
             command("Copy Page Link", "copyLink", componentBindings: componentBindings)
             command("Reload Page", "reload", componentBindings: componentBindings)
             command("Show History", "history", componentBindings: componentBindings, requiresPanel: true)

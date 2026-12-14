@@ -9,6 +9,7 @@ struct BrowserStartupData: Sendable {
     var neverSaveOrigins: [String] = []
     var passkeys: [StoredPasskey] = []
     var session: StoredBrowserSession?
+    var presentation: AnyJSON?
     var databaseOverview: StoredDatabaseOverview?
 }
 
@@ -91,17 +92,23 @@ actor BrowserPersistenceStore {
         }
         data.neverSaveOrigins = load(default: []) { try $0.loadNeverSaveOrigins() }
         data.passkeys = load(default: []) { try $0.loadPasskeys() }
+        data.presentation = load(default: AnyJSON?.none) { try $0.loadPresentation(sessionID: sessionID) }
         data.session = load(default: StoredBrowserSession?.none) { try $0.loadSession(sessionID: sessionID) }
+        // Import the pre-page-registry selection encoding once. New snapshots only contain page IDs.
+        if let session = data.session, let selected = session.focusedPageID,
+           !session.pages.contains(where: { $0.id == selected }),
+           let saved = data.bookmarks.first(where: { $0.id == selected }) {
+            let page = StoredBrowserPage(id: UUID(), position: session.pages.count, title: saved.title,
+                                        url: saved.url, faviconData: nil)
+            data.session = StoredBrowserSession(focusedPageID: page.id, pages: session.pages + [page])
+        }
         return data
     }
 
-    func saveSession(
-        sessionID: String = BrowserDatabase.defaultSessionID,
-        tabs: [BrowserTabSnapshot],
-        selectedTabID: UUID?
-    ) {
-        save("Browser session save failed") {
-            try $0.saveSession(sessionID: sessionID, tabs: tabs, selectedTabID: selectedTabID)
+    func saveSession(_ snapshot: WindowSnapshot, sessionID: String, replacing previous: String? = nil) {
+        save("Window snapshot save failed") {
+            try $0.saveSession(sessionID: sessionID, tabs: snapshot.pages, focusedPageID: snapshot.focused,
+                               presentation: snapshot.presentation, replacing: previous)
         }
     }
 
@@ -121,6 +128,21 @@ actor BrowserPersistenceStore {
     func saveMediaPermissionDecision(origin: String, deviceKind: String, isAllowed: Bool) {
         save("Browser media permission decision save failed") {
             try $0.saveMediaPermissionDecision(origin: origin, deviceKind: deviceKind, isAllowed: isAllowed)
+        }
+    }
+
+    func pendingImports() -> [CredentialImport] { load(default: []) { try $0.pendingImports() } }
+
+    func reviewImport(_ item: CredentialImport, include: Bool) -> String? {
+        save("Could not import credential") { db in
+            if include, item.collection != "password_never_save" {
+                let key = item.collection == "sealed_logins" ? "sealedPassword" : "sealedPrivateKey"
+                guard let data = item.row?[key]?.string.flatMap({ Data(base64Encoded: $0) }) else {
+                    throw BrowserSecretBox.Failure.unreadable
+                }
+                _ = try BrowserSecretBox.open(data, profileID: profileID)
+            }
+            try db.reviewImport(item, include: include)
         }
     }
 
@@ -304,7 +326,7 @@ actor BrowserPersistenceStore {
     func recordHistoryVisit(
         url: URL,
         title: String,
-        tabID: UUID?,
+        pageID: UUID?,
         journeyID: UUID?,
         parentVisitID: Int64?
     ) -> Int64? {
@@ -312,7 +334,7 @@ actor BrowserPersistenceStore {
             try database.recordHistoryVisit(
                 url: url,
                 title: title,
-                tabID: tabID,
+                pageID: pageID,
                 journeyID: journeyID,
                 parentVisitID: parentVisitID
             )

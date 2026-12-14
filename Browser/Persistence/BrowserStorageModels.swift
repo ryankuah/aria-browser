@@ -1,11 +1,17 @@
 import Foundation
 
-struct StoredBrowserSession: Sendable {
-    let selectedTabID: UUID?
-    let tabs: [StoredBrowserTab]
+struct WindowSnapshot: Sendable {
+    let pages: [BrowserPageSnapshot]
+    let focused: UUID?
+    let presentation: AnyJSON
 }
 
-struct StoredBrowserTab: Sendable {
+struct StoredBrowserSession: Sendable {
+    let focusedPageID: UUID?
+    let pages: [StoredBrowserPage]
+}
+
+struct StoredBrowserPage: Sendable {
     let id: UUID
     let position: Int
     let title: String
@@ -13,7 +19,7 @@ struct StoredBrowserTab: Sendable {
     let faviconData: Data?
 }
 
-struct BrowserTabSnapshot: Sendable {
+struct BrowserPageSnapshot: Sendable {
     let id: UUID
     let position: Int
     let title: String
@@ -188,6 +194,29 @@ enum BrowserDatabaseError: LocalizedError {
             return message
         case .invalidApplicationSupportDirectory:
             return "Could not locate the Application Support directory."
+        }
+    }
+}
+
+struct CredentialImport: Identifiable, Equatable, Sendable {
+    let id: Int64
+    let collection: String
+    let row: AnyJSON?
+    var site: String? {
+        if collection == "sealed_passkeys" {
+            guard let rp = row?["rpId"]?.string, !rp.isEmpty, URL(string: "https://" + rp)?.host == rp else { return nil }
+            return rp
+        }
+        guard let text = row?["origin"]?.string, let url = URL(string: text),
+              StoredLoginCredential.normalizedOrigin(for: url) == text else { return nil }
+        return text
+    }
+    var account: String { row?["username"]?.string ?? row?["userName"]?.string ?? "" }
+    var kind: String {
+        switch collection {
+        case "sealed_logins": "Password"
+        case "sealed_passkeys": "Passkey"
+        default: "Never save"
         }
     }
 }

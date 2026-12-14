@@ -9,9 +9,21 @@ import WebKit
 @MainActor
 final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDelegate {
     private static let consoleMessageLimit = 500
-    private static let recentlyClosedTabLimit = 20
+    private static let recentlyClosedPageLimit = 20
 
-    @Published private(set) var tabs: [BrowserTab] = []
+    /// Pages live for the lifetime of the window, independently of the layout.
+    @Published var pages = PageRegistry()
+    private var behavior: BehaviorGraph { LayoutStore.shared.behavior }
+    var focusedPageID: UUID? {
+        get { pages.focused }
+        set {
+            guard pages.focused != newValue else { return }
+            pages.focused = newValue
+            refreshElementFullscreenState()
+            syncPageMediaPolling()
+        }
+    }
+    func parentPage(of id: UUID) -> UUID? { pages.parents[id] }
     @Published private(set) var bookmarks: [BrowserBookmark] = []
     @Published private(set) var historyVisits: [BrowserHistoryVisit] = []
     @Published private(set) var historyJourneys: [BrowserHistoryJourney] = []
@@ -27,12 +39,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
     @Published private(set) var toasts: [BrowserToast] = []
     @Published private(set) var zoomHUD: BrowserZoomHUD?
-    @Published var selectedTabID: BrowserTab.ID? {
-        didSet {
-            refreshElementFullscreenState()
-            syncTabMediaPolling()
-        }
-    }
     @Published private(set) var hasLoadedStartupData = false
     /// Counts up each time the active tab commits a navigation, so components can hear about page changes.
     @Published private(set) var activePageCommits = 0
@@ -58,7 +64,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// under the pointer. Their layout is `LayoutStore.pageContent`.
     @Published var autofillOverlay: AutofillOverlay?
     @Published var videoOverlay: VideoOverlay?
-    @Published private var mountRequestedTabIDs: Set<BrowserTab.ID> = []
+    @Published private var mountRequestedPageIDs: Set<BrowserPage.ID> = []
     @Published private var tabStateRevision = 0
     @Published private var mediaPermissionDecisionsByOrigin: [String: [BrowserMediaDeviceKind: Bool]] = [:]
     @Published private(set) var isElementFullscreenActive = false
@@ -98,6 +104,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     private let downloadDirectory: URL
     private(set) var profileGeneration: UInt64 = 0
     private var windowRegistrationID: UUID?
+    let eventWindowID = UUID().uuidString
     private var windowSessionID: String = BrowserDatabase.defaultSessionID
     private var windowCloseObserver: NSObjectProtocol?
     private weak var observedWindow: NSWindow?
@@ -106,8 +113,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     private var databaseRefreshTask: Task<Void, Never>?
     private var passwordRefreshTask: Task<Void, Never>?
     private var sessionPersistenceTask: Task<Void, Never>?
-    private var mountedTabIDs: Set<BrowserTab.ID> = []
-    private var pendingTabLoads: [BrowserTab.ID: URL] = [:]
+    private var mountedPageIDs: Set<BrowserPage.ID> = []
+    private var pendingPageLoads: [BrowserPage.ID: URL] = [:]
     private var bookmarkFaviconTasks: [BrowserBookmark.ID: Task<Void, Never>] = [:]
     private var activeDownloads: [BrowserDownload.ID: WKDownload] = [:]
     private var activeDownloadProgressObservations: [BrowserDownload.ID: [NSKeyValueObservation]] = [:]
@@ -126,31 +133,26 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     private struct PendingDialog {
         /// The tab that asked, so closing it answers for it.
-        let tabID: BrowserTab.ID?
+        let pageID: BrowserPage.ID?
         /// Takes the button picked, or nil when dismissed, and what was typed into each field.
         let answer: (String?, [String: String]) -> Void
     }
     private var externalApplicationPromptURLs: Set<String> = []
     private var toastDismissalTasks: [BrowserToast.ID: Task<Void, Never>] = [:]
     private var zoomHUDDismissalTask: Task<Void, Never>?
-    private var recentlyClosedTabs: [RecentlyClosedTab] = []
+    private var recentlyClosedPages: [RecentlyClosedPage] = []
     private var isApplyingStoredState = false
-    private var historyCursorByTabID: [BrowserTab.ID: BrowserHistoryCursor] = [:]
-    private var historyURLByTabID: [BrowserTab.ID: String] = [:]
-    private var historyRecordTasksByTabID: [BrowserTab.ID: Task<Void, Never>] = [:]
-    private var historyCursorSourceByTabID: [BrowserTab.ID: BrowserTab.ID] = [:]
-    private var parentTabIDByTabID: [BrowserTab.ID: BrowserTab.ID] = [:]
+    private var historyCursorByPageID: [BrowserPage.ID: BrowserHistoryCursor] = [:]
+    private var historyURLByPageID: [BrowserPage.ID: String] = [:]
+    private var historyRecordTasksByPageID: [BrowserPage.ID: Task<Void, Never>] = [:]
+    private var historyCursorSourceByPageID: [BrowserPage.ID: BrowserPage.ID] = [:]
 
     var activeDownloadIDs: Set<UUID> {
         Set(activeDownloads.keys).union(pendingDownloadRequests.keys)
     }
 
-    var activeTab: BrowserTab? {
-        tabs.first { $0.id == selectedTabID }
-    }
-
-    var visibleTabs: [BrowserTab] {
-        tabs.filter { bookmarkID(owning: $0.id) == nil }
+    var focusedPage: BrowserPage? {
+        pages.open.first { $0.id == focusedPageID }
     }
 
     var activeMediaPermissionSnapshot: BrowserMediaPermissionSnapshot {
@@ -207,7 +209,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         windowSessionID = registration.sessionID
         AddonRuntime.shared.onDetectorsChanged = {
             for browser in BrowserWindowCoordinator.shared.browsers {
-                browser.applyPageScriptsToOpenTabs()
+                browser.applyPageScriptsToOpenPages()
             }
         }
         loadPersistedState()
@@ -258,10 +260,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         cancelLoadsAndTimers()
         for task in bookmarkFaviconTasks.values { task.cancel() }
         bookmarkFaviconTasks.removeAll()
-        for task in historyRecordTasksByTabID.values { task.cancel() }
-        historyRecordTasksByTabID.removeAll()
+        for task in historyRecordTasksByPageID.values { task.cancel() }
+        historyRecordTasksByPageID.removeAll()
         pageContentRuntime.cancelAll()
-        for tab in tabs {
+        for tab in pages.open {
             tab.prepareForClose()
         }
 
@@ -272,7 +274,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let successor = BrowserWindowCoordinator.shared.unregister(id: registrationID)
 
         if closingSessionID != BrowserDatabase.defaultSessionID {
-            // Only the primary session is restored at launch, so a closed secondary window's tabs go with it.
+            // Only the primary session is restored at launch, so a closed secondary window's pages go with it.
             sessionPersistenceTask?.cancel()
             sessionPersistenceTask = nil
             Task { await store.deleteSession(sessionID: closingSessionID) }
@@ -283,7 +285,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    /// Moves this window's tabs into the primary session after the primary window closed.
+    /// Moves this window's pages into the primary session after the primary window closed.
     func adoptPrimarySession() {
         let previous = windowSessionID
         guard previous != BrowserDatabase.defaultSessionID else { return }
@@ -294,13 +296,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let snapshot = hasLoadedStartupData ? sessionSnapshot() : nil
         Task {
             if let snapshot {
-                await store.saveSession(
-                    sessionID: BrowserDatabase.defaultSessionID,
-                    tabs: snapshot.tabs,
-                    selectedTabID: snapshot.selectedTabID
-                )
+                await store.saveSession(snapshot, sessionID: BrowserDatabase.defaultSessionID, replacing: previous)
             }
-            await store.deleteSession(sessionID: previous)
         }
     }
 
@@ -338,11 +335,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 await outgoingPersistence.saveDownload(item)
             }
             if let outgoingSnapshot {
-                await outgoingPersistence.saveSession(
-                    sessionID: outgoingSessionID,
-                    tabs: outgoingSnapshot.tabs,
-                    selectedTabID: outgoingSnapshot.selectedTabID
-                )
+                await outgoingPersistence.saveSession(outgoingSnapshot, sessionID: outgoingSessionID)
             }
         } : nil
 
@@ -370,7 +363,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
         cancelAllDialogs()
 
-        for tab in tabs {
+        for tab in pages.open {
             tab.prepareForClose()
         }
 
@@ -410,6 +403,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         address = AddressEditing()
         inputs = [:]
         listSelection = [:]
+        pages = PageRegistry()
         hasLoadedStartupData = false
 
         activeProfileID = profile.id
@@ -428,8 +422,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         passwordRefreshTask?.cancel()
         sessionPersistenceTask?.cancel()
         bookmarkFaviconTasks.values.forEach { $0.cancel() }
-        historyRecordTasksByTabID.values.forEach { $0.cancel() }
-        historyCursorSourceByTabID.removeAll()
+        historyRecordTasksByPageID.values.forEach { $0.cancel() }
+        historyCursorSourceByPageID.removeAll()
         toastDismissalTasks.values.forEach { $0.cancel() }
         zoomHUDDismissalTask?.cancel()
         if let registrationID = windowRegistrationID {
@@ -439,38 +433,38 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    func newTab(url: URL? = nil) {
-        _ = createTab(url: url, persist: true)
+    func newPage(url: URL? = nil) {
+        _ = createPage(url: url, persist: true)
     }
 
     func openInternalPage(_ page: BrowserInternalPage) {
         if page.isSettings {
-            if let existingSettingsTab = tabs.first(where: { BrowserInternalPage.page(for: $0.url)?.isSettings == true }) {
-                if BrowserInternalPage.page(for: existingSettingsTab.url) != page {
-                    existingSettingsTab.load(page.url)
+            if let existingSettingsPage = pages.open.first(where: { BrowserInternalPage.page(for: $0.url)?.isSettings == true }) {
+                if BrowserInternalPage.page(for: existingSettingsPage.url) != page {
+                    existingSettingsPage.load(page.url)
                 }
-                selectTab(id: existingSettingsTab.id)
+                focusPage(id: existingSettingsPage.id)
                 return
             }
         }
-        if let existing = tabs.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
-            selectTab(id: existing.id)
+        if let existing = pages.open.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
+            focusPage(id: existing.id)
             return
         }
-        _ = createTab(
+        _ = createPage(
             url: page.url,
             persist: true,
-            parentTabID: selectedTabID
+            parentPageID: focusedPageID
         )
     }
 
     func closeInternalPage(_ page: BrowserInternalPage) {
-        if let activeTab, BrowserInternalPage.page(for: activeTab.url) == page {
-            closeTab(id: activeTab.id)
+        if let focusedPage, BrowserInternalPage.page(for: focusedPage.url) == page {
+            closePage(id: focusedPage.id)
             return
         }
-        if let existing = tabs.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
-            closeTab(id: existing.id)
+        if let existing = pages.open.first(where: { BrowserInternalPage.page(for: $0.url) == page }) {
+            closePage(id: existing.id)
         }
     }
 
@@ -479,10 +473,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return
         }
 
-        newTab(url: url)
+        newPage(url: url)
     }
 
-    private func promptToOpenExternalApplication(_ url: URL, from tab: BrowserTab, sourceURL: URL?) {
+    private func promptToOpenExternalApplication(_ url: URL, from tab: BrowserPage, sourceURL: URL?) {
         let promptURLString = url.absoluteString
         guard !externalApplicationPromptURLs.contains(promptURLString),
               let applicationURL = NSWorkspace.shared.urlForApplication(toOpen: url) else {
@@ -500,7 +494,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         ask(kind: .mediaPermission, title: title, message: message, icon: "arrow.up.forward.app",
             source: sourceDescription,
             actions: [BrowserNoticeAction(id: "cancel", label: "Cancel"), BrowserNoticeAction(id: "open", label: "Open", primary: true)],
-            tabID: tab.id,
+            pageID: tab.id,
             fallback: {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
@@ -521,20 +515,20 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     @discardableResult
-    private func createTab(
+    private func createPage(
         url: URL?,
         persist: Bool,
-        parentTabID: BrowserTab.ID? = nil
-    ) -> BrowserTab {
-        let sourceTabID = selectedTabID
-        let tab = makeTab(url: url)
-        historyCursorByTabID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
-        if let parentTabID,
-           tabs.contains(where: { $0.id == parentTabID }) {
-            parentTabIDByTabID[tab.id] = parentTabID
+        parentPageID: BrowserPage.ID? = nil
+    ) -> BrowserPage {
+        let sourcePageID = focusedPageID
+        let tab = makePage(url: url)
+        historyCursorByPageID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
+        if let parentPageID,
+           pages.open.contains(where: { $0.id == parentPageID }) {
+            pages.parents[tab.id] = parentPageID
         }
-        insertTab(tab, after: sourceTabID)
-        selectedTabID = tab.id
+        pages.insert(tab, source: sourcePageID, graph: behavior)
+        focusedPageID = tab.id
 
         if persist {
             persistSession()
@@ -547,85 +541,87 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         return tab
     }
 
-    func closeTab(id: BrowserTab.ID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else {
+    func closePage(id: BrowserPage.ID) {
+        guard let index = pages.open.firstIndex(where: { $0.id == id }) else {
             return
         }
 
-        let closingTab = tabs[index]
-        cancelDialogs(forTab: id)
-        pageContentRuntime.cancel(tabID: id)
-        hidePageContentOverlays(tabID: id)
-        rememberClosedTab(closingTab, position: index)
-        closingTab.prepareForClose()
-
-        let wasSelected = selectedTabID == id
-        let parentTabID = parentTabIDByTabID.removeValue(forKey: id)
-        mountRequestedTabIDs.remove(id)
-        mountedTabIDs.remove(id)
-        pendingTabLoads.removeValue(forKey: id)
-        historyCursorByTabID.removeValue(forKey: id)
-        historyURLByTabID.removeValue(forKey: id)
-        historyRecordTasksByTabID.removeValue(forKey: id)?.cancel()
-        historyCursorSourceByTabID.removeValue(forKey: id)
-        clearBookmarkTabBinding(for: id)
-
-        tabs.remove(at: index)
-
-        if wasSelected {
-            if let parentTabID,
-               tabs.contains(where: { $0.id == parentTabID }) {
-                selectedTabID = parentTabID
-            } else {
-                selectedTabID = replacementSelectedTabID(closedIndex: index)
-            }
+        let closingPage = pages.open[index]
+        cancelDialogs(forPage: id)
+        pageContentRuntime.cancel(pageID: id)
+        hidePageContentOverlays(pageID: id)
+        let graph = behavior
+        let next = pages.successor(after: index, graph: graph)
+        if pages.decision("page.remember", for: closingPage, graph: graph) != "skip" {
+            rememberClosedPage(closingPage, position: index)
         }
+        closingPage.prepareForClose()
+
+        let wasSelected = focusedPageID == id
+        _ = pages.forget(id)
+        mountRequestedPageIDs.remove(id)
+        mountedPageIDs.remove(id)
+        pendingPageLoads.removeValue(forKey: id)
+        historyCursorByPageID.removeValue(forKey: id)
+        historyURLByPageID.removeValue(forKey: id)
+        historyRecordTasksByPageID.removeValue(forKey: id)?.cancel()
+        historyCursorSourceByPageID.removeValue(forKey: id)
+
+        pages.open.remove(at: index)
+
+        if wasSelected { focusedPageID = next }
 
         refreshElementFullscreenState()
         persistSession()
     }
 
-    func closeActiveTab() {
-        guard let activeTab else {
+    func closeFocusedPage() {
+        guard let focusedPage else {
             return
         }
 
-        closeTab(id: activeTab.id)
+        closePage(id: focusedPage.id)
     }
 
-    func reopenLastClosedTab() {
-        guard let closedTab = recentlyClosedTabs.popLast() else {
-            return
+    var recentlyClosed: [AnyJSON] {
+        recentlyClosedPages.reversed().map { page in
+            ["id": AnyJSON(page.id.uuidString), "url": AnyJSON(page.url?.absoluteString),
+             "title": AnyJSON(page.title), "position": AnyJSON(page.position)]
         }
+    }
 
-        let tab = makeTab(
-            id: closedTab.id,
-            title: closedTab.title,
-            url: closedTab.url
+    func restoreClosedPage(_ id: UUID) {
+        guard let index = recentlyClosedPages.firstIndex(where: { $0.id == id }),
+              !pages.open.contains(where: { $0.id == id }) else { return }
+        let closedPage = recentlyClosedPages.remove(at: index)
+        let tab = makePage(
+            id: closedPage.id,
+            title: closedPage.title,
+            url: closedPage.url
         )
-        historyCursorByTabID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
-        if let parentTabID = closedTab.parentTabID {
-            parentTabIDByTabID[tab.id] = parentTabID
+        historyCursorByPageID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
+        if let parentPageID = closedPage.parentPageID, pages.open.contains(where: { $0.id == parentPageID }) {
+            pages.parents[tab.id] = parentPageID
         }
 
-        let insertionIndex = min(closedTab.position, tabs.count)
-        tabs.insert(tab, at: insertionIndex)
-        selectedTabID = tab.id
+        let insertionIndex = min(closedPage.position, pages.open.count)
+        pages.open.insert(tab, at: insertionIndex)
+        focusedPageID = tab.id
 
-        if let url = closedTab.url {
+        if let url = closedPage.url {
             load(url, in: tab)
         }
 
         persistSession()
     }
 
-    private func resolvedTab(id: BrowserTab.ID?) -> BrowserTab? {
-        guard let id else { return activeTab }
-        return tabs.first { $0.id == id }
+    private func resolvedPage(id: BrowserPage.ID?) -> BrowserPage? {
+        guard let id else { return focusedPage }
+        return pages.open.first { $0.id == id }
     }
 
-    func copyActivePageLink(tabID: BrowserTab.ID? = nil) {
-        guard let url = resolvedTab(id: tabID)?.currentURL else {
+    func copyActivePageLink(pageID: BrowserPage.ID? = nil) {
+        guard let url = resolvedPage(id: pageID)?.currentURL else {
             return
         }
 
@@ -633,55 +629,20 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
 
-    func selectTab(id: BrowserTab.ID) {
-        guard tabs.contains(where: { $0.id == id }) else {
+    func focusPage(id: BrowserPage.ID) {
+        guard pages.open.contains(where: { $0.id == id }) else {
             return
         }
 
-        selectedTabID = id
+        focusedPageID = id
         persistSession()
     }
 
-    func selectNavigationItem(atShortcutIndex shortcutIndex: Int) {
-        guard (1...9).contains(shortcutIndex) else {
-            return
-        }
-
-        if bookmarks.indices.contains(shortcutIndex - 1) {
-            openBookmark(id: bookmarks[shortcutIndex - 1].id)
-            return
-        }
-
-        let tabIndex = shortcutIndex - bookmarks.count - 1
-        let selectableTabs = visibleTabs
-        guard selectableTabs.indices.contains(tabIndex) else {
-            return
-        }
-
-        selectTab(id: selectableTabs[tabIndex].id)
-    }
-
-    func moveVisibleTab(id: BrowserTab.ID, before targetID: BrowserTab.ID?) {
-        guard id != targetID,
-              bookmarkID(owning: id) == nil,
-              let sourceIndex = tabs.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-
-        let tab = tabs.remove(at: sourceIndex)
-        let insertionIndex: Int
-
-        if let targetID,
-           bookmarkID(owning: targetID) == nil,
-           let targetIndex = tabs.firstIndex(where: { $0.id == targetID }) {
-            insertionIndex = targetIndex
-        } else if let lastVisibleIndex = tabs.lastIndex(where: { bookmarkID(owning: $0.id) == nil }) {
-            insertionIndex = tabs.index(after: lastVisibleIndex)
-        } else {
-            insertionIndex = tabs.endIndex
-        }
-
-        tabs.insert(tab, at: insertionIndex)
+    func movePage(id: UUID, before target: UUID?) {
+        guard id != target, let index = pages.open.firstIndex(where: { $0.id == id }),
+              target == nil || pages.open.contains(where: { $0.id == target }) else { return }
+        let page = pages.open.remove(at: index)
+        pages.open.insert(page, at: pages.open.firstIndex { $0.id == target } ?? pages.open.count)
         persistSession()
     }
 
@@ -690,104 +651,37 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return false
         }
 
-        if let activeTab {
-            load(url, in: activeTab)
+        if let focusedPage {
+            load(url, in: focusedPage)
         } else {
-            newTab(url: url)
+            newPage(url: url)
         }
 
         return true
     }
 
-    func openNewTab(from address: String) -> Bool {
+    func openNewPage(from address: String) -> Bool {
         guard let url = BrowserNavigation.url(from: address, searchEngine: searchEngine) else {
             return false
         }
 
-        newTab(url: url)
+        newPage(url: url)
         return true
     }
 
-    func openBookmark(id: BrowserBookmark.ID) {
-        guard let bookmarkIndex = bookmarks.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-
-        if let tabID = bookmarks[bookmarkIndex].tabID,
-           tabs.contains(where: { $0.id == tabID }) {
-            selectedTabID = tabID
-            persistSession()
-            return
-        }
-
-        let bookmark = bookmarks[bookmarkIndex]
-        let tab = makeTab(title: bookmark.displayTitle, url: bookmark.url)
-        historyCursorByTabID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
-        bookmarks[bookmarkIndex].tabID = tab.id
-        tabs.insert(tab, at: insertionIndexForBookmark(at: bookmarkIndex))
-        selectedTabID = tab.id
-        persistSession()
-        load(bookmark.url, in: tab)
+    /// Saving a URL never changes the open pages, their order or their presentation.
+    func saveBookmark(url: URL, title: String, favicon: NSImage? = nil) {
+        guard BrowserNavigation.isAllowedExternalURL(url) else { return }
+        if bookmarks.contains(where: { BrowserNavigation.isSameBookmarkPage($0.url, url) }) { return }
+        let value = BrowserBookmark(id: UUID(), title: title, url: url, favicon: favicon)
+        bookmarks.append(value)
+        persistBookmark(value, position: bookmarks.count - 1)
+        loadBookmarkFaviconIfNeeded(value)
     }
 
-    func bookmarkTab(id: BrowserTab.ID) {
-        guard let tab = tabs.first(where: { $0.id == id }),
-              let url = tab.currentURL,
-              BrowserNavigation.isAllowedNavigationURL(url) else {
-            return
-        }
-
-        clearBookmarkTabBinding(for: id)
-
-        if let bookmarkIndex = bookmarks.firstIndex(where: { BrowserNavigation.isSameBookmarkPage($0.url, url) }) {
-            bookmarks[bookmarkIndex].tabID = id
-            bookmarks[bookmarkIndex].title = tab.displayTitle
-            if bookmarks[bookmarkIndex].favicon == nil {
-                bookmarks[bookmarkIndex].favicon = tab.favicon
-            }
-            persistBookmark(bookmarks[bookmarkIndex], position: bookmarkIndex)
-            persistSession()
-            return
-        }
-
-        let bookmark = BrowserBookmark(
-            id: UUID(),
-            title: tab.displayTitle,
-            url: url,
-            favicon: tab.favicon,
-            tabID: id
-        )
-
-        bookmarks.append(bookmark)
-        persistBookmark(bookmark, position: bookmarks.count - 1)
-        loadBookmarkFaviconIfNeeded(bookmark)
-        persistSession()
-    }
-
-    func unpinTab(id: BrowserTab.ID) {
-        if let bookmarkID = bookmarkID(owning: id) {
-            removeBookmark(id: bookmarkID)
-            persistSession()
-            return
-        }
-
-        guard let tab = tabs.first(where: { $0.id == id }),
-              let url = tab.currentURL,
-              let bookmark = bookmark(for: url) else {
-            return
-        }
-
-        removeBookmark(id: bookmark.id)
-        persistSession()
-    }
-
-    func unpinBookmark(id: BrowserBookmark.ID) {
-        guard bookmarks.contains(where: { $0.id == id }) else {
-            return
-        }
-
-        removeBookmark(id: id)
-        persistSession()
+    func savePageBookmark(id: UUID) {
+        guard let page = pages.open.first(where: { $0.id == id }), let url = page.currentURL else { return }
+        saveBookmark(url: url, title: page.displayTitle, favicon: page.favicon)
     }
 
     func promptToEditBookmarkURL(id: BrowserBookmark.ID) {
@@ -802,100 +696,100 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         copyToPasteboard(bookmark.url.absoluteString)
     }
 
-    func shouldMountWebView(for tab: BrowserTab) -> Bool {
+    func shouldMountWebView(for tab: BrowserPage) -> Bool {
         if BrowserNavigation.isInternalPageURL(tab.url) {
             return false
         }
 
-        return tab.url != nil || mountRequestedTabIDs.contains(tab.id) || mountedTabIDs.contains(tab.id)
+        return tab.url != nil || mountRequestedPageIDs.contains(tab.id) || mountedPageIDs.contains(tab.id)
     }
 
-    func webViewDidMount(for tabID: BrowserTab.ID) {
-        mountedTabIDs.insert(tabID)
+    func webViewDidMount(for pageID: BrowserPage.ID) {
+        mountedPageIDs.insert(pageID)
 
-        guard let tab = tabs.first(where: { $0.id == tabID }) else {
+        guard let tab = pages.open.first(where: { $0.id == pageID }) else {
             return
         }
 
-        tab.setActiveForMediaPolling(tab.id == selectedTabID)
+        tab.setActiveForMediaPolling(tab.id == focusedPageID)
         tab.startMediaPlaybackMonitoring()
 
-        if let url = pendingTabLoads.removeValue(forKey: tabID) {
+        if let url = pendingPageLoads.removeValue(forKey: pageID) {
             load(url, in: tab)
         }
     }
 
-    private func syncTabMediaPolling() {
-        for tab in tabs {
-            tab.setActiveForMediaPolling(tab.id == selectedTabID)
+    private func syncPageMediaPolling() {
+        for tab in pages.open {
+            tab.setActiveForMediaPolling(tab.id == focusedPageID)
         }
     }
 
-    func goBack(tabID: BrowserTab.ID? = nil) {
-        resolvedTab(id: tabID)?.goBack()
+    func goBack(pageID: BrowserPage.ID? = nil) {
+        resolvedPage(id: pageID)?.goBack()
     }
 
-    func goForward(tabID: BrowserTab.ID? = nil) {
-        resolvedTab(id: tabID)?.goForward()
+    func goForward(pageID: BrowserPage.ID? = nil) {
+        resolvedPage(id: pageID)?.goForward()
     }
 
-    func reloadOrStop(tabID: BrowserTab.ID? = nil) {
-        resolvedTab(id: tabID)?.reloadOrStop()
+    func reloadOrStop(pageID: BrowserPage.ID? = nil) {
+        resolvedPage(id: pageID)?.reloadOrStop()
     }
 
-    func retryActivePageFailure(tabID: BrowserTab.ID? = nil) {
-        resolvedTab(id: tabID)?.retryPageFailure()
+    func retryActivePageFailure(pageID: BrowserPage.ID? = nil) {
+        resolvedPage(id: pageID)?.retryPageFailure()
     }
 
-    func zoomInActiveTab(tabID: BrowserTab.ID? = nil) {
-        updateActiveTabZoom(tabID: tabID) { tab in
+    func zoomInFocusedPage(pageID: BrowserPage.ID? = nil) {
+        updateFocusedPageZoom(pageID: pageID) { tab in
             tab.zoomIn()
         }
     }
 
-    func zoomOutActiveTab(tabID: BrowserTab.ID? = nil) {
-        updateActiveTabZoom(tabID: tabID) { tab in
+    func zoomOutFocusedPage(pageID: BrowserPage.ID? = nil) {
+        updateFocusedPageZoom(pageID: pageID) { tab in
             tab.zoomOut()
         }
     }
 
-    func resetActiveTabZoom(tabID: BrowserTab.ID? = nil) {
-        updateActiveTabZoom(tabID: tabID) { tab in
+    func resetFocusedPageZoom(pageID: BrowserPage.ID? = nil) {
+        updateFocusedPageZoom(pageID: pageID) { tab in
             tab.resetZoom()
         }
     }
 
-    func findInActivePage(_ query: String, backwards: Bool, tabID: BrowserTab.ID? = nil, completion: @escaping (Bool) -> Void) {
-        guard let targetTab = resolvedTab(id: tabID) else {
+    func findInActivePage(_ query: String, backwards: Bool, pageID: BrowserPage.ID? = nil, completion: @escaping (Bool) -> Void) {
+        guard let targetPage = resolvedPage(id: pageID) else {
             completion(false)
             return
         }
 
-        targetTab.findInPage(query, backwards: backwards, completion: completion)
+        targetPage.findInPage(query, backwards: backwards, completion: completion)
     }
 
-    func clearActiveFindSelection(tabID: BrowserTab.ID? = nil) {
-        resolvedTab(id: tabID)?.clearFindSelection()
+    func clearActiveFindSelection(pageID: BrowserPage.ID? = nil) {
+        resolvedPage(id: pageID)?.clearFindSelection()
         findQuery = ""
         findMatched = nil
     }
 
-    /// Finds `query` in `tabID` (or the active page) and remembers it, so find next and previous can repeat it.
-    func find(_ query: String, backwards: Bool = false, tabID: BrowserTab.ID? = nil) {
+    /// Finds `query` in `pageID` (or the active page) and remembers it, so find next and previous can repeat it.
+    func find(_ query: String, backwards: Bool = false, pageID: BrowserPage.ID? = nil) {
         findQuery = query
         guard !query.isEmpty else {
             findMatched = nil
-            resolvedTab(id: tabID)?.clearFindSelection()
+            resolvedPage(id: pageID)?.clearFindSelection()
             return
         }
-        findInActivePage(query, backwards: backwards, tabID: tabID) { [weak self] matched in
+        findInActivePage(query, backwards: backwards, pageID: pageID) { [weak self] matched in
             guard self?.findQuery == query else { return }
             self?.findMatched = matched
         }
     }
 
-    func findAgain(backwards: Bool, tabID: BrowserTab.ID? = nil) {
-        find(findQuery, backwards: backwards, tabID: tabID)
+    func findAgain(backwards: Bool, pageID: BrowserPage.ID? = nil) {
+        find(findQuery, backwards: backwards, pageID: pageID)
     }
 
     /// Asks the find fields to take the keyboard.
@@ -905,19 +799,20 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     // MARK: Address editing
 
-    /// Starts typing an address: in `.navigate` mode for the page showing, or `.newTab` mode for a new tab.
-    func beginAddress(_ mode: AddressEditing.Mode, text: String) {
-        address = AddressEditing(isEditing: true, mode: mode, text: text, focus: address.focus + 1, tabID: selectedTabID)
-        clearListSelection()
+    /// Starts typing an address: in `.navigate` mode for the page showing, or `.newPage` mode for a new tab.
+    func beginAddress(_ mode: AddressEditing.Mode, text: String, owner: String? = nil, list: String? = nil) {
+        clearSelection(address.list)
+        address = AddressEditing(owner: owner, list: list, isEditing: true, mode: mode, text: text, focus: address.focus + 1, pageID: focusedPageID)
+        clearSelection(address.list)
     }
 
     func typeAddress(_ text: String) {
         guard address.text != text || !address.isEditing || address.preview != nil else { return }
-        if !address.isEditing { address.tabID = selectedTabID }
+        if !address.isEditing { address.pageID = focusedPageID }
         address.isEditing = true
         address.text = text
         address.preview = nil
-        clearListSelection()
+        clearSelection(address.list)
     }
 
     /// Shows `text` in the address field without changing what's typed, so lists that filter by the
@@ -929,8 +824,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func endAddress() {
         guard address.isEditing || !address.text.isEmpty else { return }
+        clearSelection(address.list)
         address = AddressEditing(focus: address.focus)
-        clearListSelection()
     }
 
     // MARK: Inputs and list selection
@@ -947,7 +842,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     func setInput(_ name: String, _ text: String) {
         guard !name.isEmpty, inputs[name, default: ""] != text else { return }
         if text.isEmpty { inputs[name] = nil } else { inputs[name] = text }
-        clearListSelection()
     }
 
     /// Highlights row `rowID` of the list `list`, or clears highlight when `rowID` is nil.
@@ -955,28 +849,26 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         if listSelection[list] != rowID { listSelection[list] = rowID }
     }
 
-    /// What's typed changed, so the rows have too: nothing stays highlighted.
-    func clearListSelection() {
-        if !listSelection.isEmpty { listSelection = [:] }
+    private func clearSelection(_ list: String?) {
+        if let list { selectListRow(list, nil) }
     }
 
-    /// Opens what was typed: a new tab in `.newTab` mode, else in the page showing.
     func submitAddress(_ text: String?) {
         let typed = (text ?? address.shown).trimmingCharacters(in: .whitespacesAndNewlines)
         let mode = address.mode
         endAddress()
         guard !typed.isEmpty else { return }
-        if mode == .newTab || activeTab == nil { _ = openNewTab(from: typed) } else { _ = navigateAddress(typed) }
+        if mode == .newPage || focusedPage == nil { _ = openNewPage(from: typed) } else { _ = navigateAddress(typed) }
     }
 
     /// Gives the keyboard back to the page showing.
     func focusActivePage() {
-        guard let webView = activeTab?.webView, let window = webView.window else { return }
+        guard let webView = focusedPage?.webView, let window = webView.window else { return }
         window.makeFirstResponder(webView)
     }
 
-    func toggleMuteTab(id: BrowserTab.ID) {
-        tabs.first(where: { $0.id == id })?.toggleMuted()
+    func toggleMutePage(id: BrowserPage.ID) {
+        pages.open.first(where: { $0.id == id })?.toggleMuted()
     }
 
     func clearConsoleMessages() {
@@ -1007,28 +899,29 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func receiveMediaStateMessage(_ body: Any, webView: BrowserWebView?, frameInfo: WKFrameInfo) {
         guard let webView,
-              let tab = tabs.first(where: { $0.webView === webView }) else {
+              let tab = pages.open.first(where: { $0.webView === webView }) else {
             return
         }
 
         tab.receiveMediaState(body, frameInfo: frameInfo)
     }
 
-    func receivePageEventMessage(_ body: Any, webView: BrowserWebView?, frameInfo: WKFrameInfo) {
+    func receivePageEventMessage(_ body: Any, webView: BrowserWebView?, frameInfo: WKFrameInfo, world: String?) {
         guard let webView,
-              let tab = tabs.first(where: { $0.webView === webView }),
+              let tab = pages.open.first(where: { $0.webView === webView }),
               let rawJSON = body as? String else {
             return
         }
 
-        receivePageEventJSON(rawJSON, tab: tab, frameInfo: frameInfo)
+        receivePageEventJSON(rawJSON, tab: tab, frameInfo: frameInfo, world: world)
     }
 
-    func receivePageEventJSON(_ rawJSON: String, tab: BrowserTab, frameInfo: WKFrameInfo? = nil) {
+    private func receivePageEventJSON(_ rawJSON: String, tab: BrowserPage, frameInfo: WKFrameInfo?, world: String?) {
         guard let data = rawJSON.data(using: .utf8),
               let parsed = try? JSONDecoder().decode(AnyJSON.self, from: data),
               let component = parsed["component"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !component.isEmpty,
+              !component.isEmpty, world == BrowserWebView.componentWorld(component).name,
+              componentPageScripts.contains(where: { $0.component == component && $0.isRunnable }),
               let name = parsed["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty else {
             return
@@ -1064,8 +957,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             "origin": AnyJSON(verifiedOrigin),
             "href": AnyJSON(verifiedHref),
             "isMainFrame": AnyJSON(isMainFrame),
-            "tabId": AnyJSON(tab.id.uuidString),
-            "isActiveTab": AnyJSON(tab.id == selectedTabID),
+            "pageId": AnyJSON(tab.id.uuidString),
+            "isFocusedPage": AnyJSON(tab.id == focusedPageID),
         ])
         onPageEvent?(component, name, eventPayload)
     }
@@ -1224,7 +1117,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                     self?.historyRefreshTask = nil
                 }
             }
-            let snapshot = await AddonServiceBridge.loadHistorySnapshot(limit: limit, fallback: persistence)
+            let snapshot = await persistence.loadHistorySnapshot(limit: limit)
             let decodedFavicons = await Task.detached(priority: .userInitiated) {
                 Self.decodeFaviconCGImages(snapshot.faviconsByOrigin)
             }.value
@@ -1346,7 +1239,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         bezelStyle = resolvedStyle
         Task { [persistence] in
-            await AddonServiceBridge.saveSetting(key: "bezelStyle", value: resolvedStyle.rawValue, fallback: persistence)
+            await persistence.saveSetting(key: "bezelStyle", value: resolvedStyle.rawValue)
         }
     }
 
@@ -1357,56 +1250,58 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         searchEngine = engine
         Task { [persistence] in
-            await AddonServiceBridge.saveSetting(key: "searchEngine", value: engine.rawValue, fallback: persistence)
+            await persistence.saveSetting(key: "searchEngine", value: engine.rawValue)
         }
     }
 
     // MARK: - Component Page Scripts & Evaluation
 
     /// Opens `url` in a new tab for `kernel.browser`, leaving the current tab active when `background` is set.
-    func openKernelTab(url: URL, background: Bool) -> BrowserTab {
-        let previousTabID = selectedTabID
-        let tab = createTab(url: url, persist: true, parentTabID: previousTabID)
-        if background, let previousTabID, tabs.contains(where: { $0.id == previousTabID }) {
-            selectTab(id: previousTabID)
-            loadKernelURL(url, in: tab)
+    func openKernelPage(url: URL, background: Bool) -> BrowserPage {
+        guard background, let source = focusedPageID else {
+            return createPage(url: url, persist: true, parentPageID: focusedPageID)
         }
+        let tab = makePage(url: url)
+        insertChildPage(tab, after: source)
+        loadKernelURL(url, in: tab)
+        persistSession()
         return tab
     }
 
     /// Loads `url` in `tab` for `kernel.browser`. Only the active tab's WebView is on screen, so a
     /// background tab loads offscreen instead of waiting to be shown; an agent can then read it.
-    func loadKernelURL(_ url: URL, in tab: BrowserTab) {
-        guard tab.id != selectedTabID, BrowserNavigation.isAllowedNavigationURL(url) else {
+    func loadKernelURL(_ url: URL, in tab: BrowserPage) {
+        guard tab.id != focusedPageID, BrowserNavigation.isAllowedNavigationURL(url) else {
             load(url, in: tab)
             return
         }
-        pendingTabLoads.removeValue(forKey: tab.id)
+        pendingPageLoads.removeValue(forKey: tab.id)
         tab.load(url)
         persistSession()
     }
 
     /// Starts the load a restored background tab is waiting to make until it's shown. False if it has none.
-    func startDeferredKernelLoad(for tab: BrowserTab) -> Bool {
-        guard let url = pendingTabLoads.removeValue(forKey: tab.id) else { return false }
+    func startDeferredKernelLoad(for tab: BrowserPage) -> Bool {
+        guard let url = pendingPageLoads.removeValue(forKey: tab.id) else { return false }
         tab.load(url)
         return true
     }
 
     func updateComponentPageScripts(_ scripts: [ComponentPageScript]) {
         guard scripts != componentPageScripts else { return }
+        let previous = Set(componentPageScripts.map(\.component))
         componentPageScripts = scripts
-        applyPageScriptsToOpenTabs()
+        applyPageScriptsToOpenPages(removing: previous)
     }
 
-    func evaluatePageJavaScript(_ code: String, tabID: BrowserTab.ID? = nil) {
+    func evaluatePageJavaScript(_ code: String, pageID: BrowserPage.ID? = nil) {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let targetTab = tabID.flatMap { id in tabs.first { $0.id == id } } ?? activeTab
-        guard let targetTab, BrowserInternalPage.page(for: targetTab.url) == nil else {
+        let targetPage = pageID.flatMap { id in pages.open.first { $0.id == id } } ?? focusedPage
+        guard let targetPage, BrowserInternalPage.page(for: targetPage.url) == nil else {
             return
         }
-        targetTab.evaluatePageJavaScript(trimmed)
+        targetPage.evaluatePageJavaScript(trimmed)
     }
 
     // MARK: - Browser Database (SDK)
@@ -1510,7 +1405,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         databaseRevision &+= 1
         applySettings(databaseSettings)
         Task { [persistence] in
-            await AddonServiceBridge.saveSetting(key: k, value: value, fallback: persistence)
+            await persistence.saveSetting(key: k, value: value)
         }
     }
 
@@ -1530,7 +1425,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         passwordRefreshTask?.cancel()
         let generation = profileGeneration
         passwordRefreshTask = Task { @MainActor [weak self, persistence] in
-            let loaded = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
+            let loaded = await persistence.loadLoginCredentials()
             guard !Task.isCancelled, let self, self.profileGeneration == generation else { return }
             self.loginCredentials = loaded
             self.passwordsRevision &+= 1
@@ -1588,17 +1483,16 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             $0.id != id || $0.normalizedOrigin != record.normalizedOrigin || $0.username != record.username
         }.map(\.id))
         let generation = profileGeneration
-        let profileID = activeProfileID
         Task { @MainActor [weak self, persistence] in
-            let failure = await AddonServiceBridge.saveLoginCredential(
-                record, password: password, replacing: staleIDs, profileID: profileID, fallback: persistence
+            let failure = await persistence.saveLoginCredential(
+                record, password: password, replacing: staleIDs
             )
             guard let self, self.profileGeneration == generation else { return }
             if let failure {
                 self.passwordLastError = "Couldn't save the password: \(failure)"
                 self.passwordsRevision &+= 1
             }
-            let refreshed = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
+            let refreshed = await persistence.loadLoginCredentials()
             guard self.profileGeneration == generation else { return }
             self.loginCredentials = refreshed
             self.passwordsRevision &+= 1
@@ -1608,7 +1502,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// The saved password for a login, read from the database.
     func loginPassword(id: UUID) async -> String? {
         let generation = profileGeneration
-        let password = await AddonServiceBridge.loginPassword(id: id, profileID: activeProfileID, fallback: persistence)
+        let password = await persistence.loginPassword(id: id)
         guard profileGeneration == generation else { return nil }
         if password == nil {
             passwordLastError = "This login's password couldn't be read."
@@ -1623,7 +1517,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             passwordsRevision &+= 1
         }
         Task { [persistence] in
-            await AddonServiceBridge.markLoginCredentialUsed(id: id, fallback: persistence)
+            await persistence.markLoginCredentialUsed(id: id)
         }
     }
 
@@ -1631,7 +1525,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         guard let credential = loginCredentials.first(where: { $0.id == id }) else {
             return
         }
-        guard let tab = activeTab,
+        guard let tab = focusedPage,
               BrowserInternalPage.page(for: tab.url) == nil,
               let currentOrigin = StoredLoginCredential.normalizedOrigin(for: tab.url),
               currentOrigin == credential.normalizedOrigin else {
@@ -1684,9 +1578,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         let generation = profileGeneration
         Task { @MainActor [weak self, persistence] in
-            _ = await AddonServiceBridge.deleteLoginCredential(id: id, fallback: persistence)
+            _ = await persistence.deleteLoginCredential(id: id)
             guard let self, self.profileGeneration == generation else { return }
-            let refreshed = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
+            let refreshed = await persistence.loadLoginCredentials()
             guard self.profileGeneration == generation else { return }
             self.loginCredentials = refreshed
             self.passwordsRevision &+= 1
@@ -1755,16 +1649,12 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let existingFavicons = Dictionary(uniqueKeysWithValues: bookmarks.compactMap { bm in
             bm.favicon.map { (bm.id, $0) }
         })
-        let existingTabIDs = Dictionary(uniqueKeysWithValues: bookmarks.compactMap { bm in
-            bm.tabID.map { (bm.id, $0) }
-        })
         bookmarks = storedBookmarks.map { stored in
             BrowserBookmark(
                 id: stored.id,
                 title: stored.title,
                 url: stored.url,
-                favicon: existingFavicons[stored.id],
-                tabID: existingTabIDs[stored.id]
+                favicon: existingFavicons[stored.id]
             )
         }
         bookmarks.forEach(loadBookmarkFaviconIfNeeded)
@@ -1779,12 +1669,12 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             setMediaPermissionDecision(false, for: [kind], originKey: originKey)
             return
         }
-        guard let window = activeTab?.webView.window, window.attachedSheet == nil else { return }
+        guard let window = focusedPage?.webView.window, window.attachedSheet == nil else { return }
         let title = "Allow \(originKey) to use your \(kind.rawValue)?"
         ask(kind: .mediaPermission, title: title, message: "You can turn it off again from the same place.",
             icon: kind == .camera ? "video" : "mic", source: originKey,
             actions: [BrowserNoticeAction(id: "deny", label: "Cancel"), BrowserNoticeAction(id: "allow", label: "Allow", primary: true)],
-            tabID: activeTab?.id,
+            pageID: focusedPage?.id,
             fallback: {
                 let alert = NSAlert()
                 alert.messageText = title
@@ -1815,7 +1705,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         source: String? = nil,
         fields: [BrowserNoticeField] = [],
         actions: [BrowserNoticeAction],
-        tabID: BrowserTab.ID?,
+        pageID: BrowserPage.ID?,
         fallback: () -> Void,
         answer: @escaping (String?, [String: String]) -> Void
     ) -> BrowserToast.ID? {
@@ -1824,7 +1714,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return nil
         }
         let id = UUID()
-        pendingDialogs[id] = PendingDialog(tabID: tabID, answer: answer)
+        pendingDialogs[id] = PendingDialog(pageID: pageID, answer: answer)
         showToast(BrowserToast(
             id: id, kind: kind, title: title, message: message, iconSystemName: icon, status: .pending,
             actions: actions, source: source, fields: fields
@@ -1847,8 +1737,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         pending?.answer(actionID, values)
     }
 
-    private func cancelDialogs(forTab tabID: BrowserTab.ID) {
-        for (id, pending) in pendingDialogs where pending.tabID == tabID {
+    private func cancelDialogs(forPage pageID: BrowserPage.ID) {
+        for (id, pending) in pendingDialogs where pending.pageID == pageID {
             answerDialog(id: id, actionID: nil)
         }
     }
@@ -1859,7 +1749,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     /// Asks for a site's username and password with a sign-in card. False when there's no notification
     /// list to show it, so WebKit handles the request itself.
-    private func askForLogin(_ challenge: URLAuthenticationChallenge, in tab: BrowserTab,
+    private func askForLogin(_ challenge: URLAuthenticationChallenge, in tab: BrowserPage,
                              answer: @escaping @MainActor (URLCredential?) -> Void) -> Bool {
         guard hasNoticesAddon else { return false }
         let space = challenge.protectionSpace
@@ -1874,7 +1764,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 BrowserNoticeField(id: "password", placeholder: "Password", secure: true),
             ],
             actions: [BrowserNoticeAction(id: "cancel", label: "Cancel"), BrowserNoticeAction(id: "signIn", label: "Sign In", primary: true)],
-            tabID: tab.id,
+            pageID: tab.id,
             fallback: {},
             answer: { action, values in
                 guard action == "signIn" else { answer(nil); return }
@@ -1903,13 +1793,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         configuration.userContentController.removeScriptMessageHandler(forName: "browserConsole")
-        configuration.userContentController.removeScriptMessageHandler(forName: "ariaPageEvent", contentWorld: .defaultClient)
         configuration.userContentController.removeScriptMessageHandler(forName: "browserMedia")
-        configuration.userContentController.add(
-            BrowserPageEventScriptMessageHandler(browser: self),
-            contentWorld: .defaultClient,
-            name: "ariaPageEvent"
-        )
         configuration.userContentController.add(
             BrowserMediaScriptMessageHandler(browser: self),
             name: "browserMedia"
@@ -1917,20 +1801,54 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         let newWebView = BrowserWebView(frame: .zero, configuration: configuration)
 
-        let newTab = makeTab(webView: newWebView)
-        let sourceTabID = tab(for: webView)?.id
-        if let sourceTabID {
-            historyCursorSourceByTabID[newTab.id] = sourceTabID
-            parentTabIDByTabID[newTab.id] = sourceTabID
-        } else {
-            historyCursorByTabID[newTab.id] = BrowserHistoryCursor(journeyID: UUID())
-        }
-        insertTab(newTab, after: sourceTabID)
-        selectedTabID = newTab.id
-        requestMount(for: newTab.id)
+        let newPage = makePage(webView: newWebView)
+        insertChildPage(newPage, after: tab(for: webView)?.id)
+        focusedPageID = newPage.id
+        requestMount(for: newPage.id)
         persistSession()
 
         return newWebView
+    }
+
+    /// Synchronous disposition rules keep clicks out of the async script queue.
+    func routeLink(_ request: URLRequest, from source: BrowserPage, flags: NSEvent.ModifierFlags) -> Bool {
+        guard pages.open.contains(where: { $0 === source }), let url = request.url,
+              BrowserNavigation.isAllowedExternalURL(url) else { return false }
+        let keys = [(NSEvent.ModifierFlags.command, "cmd"), (.shift, "shift"), (.option, "opt"), (.control, "ctrl")]
+            .compactMap { flags.contains($0.0) ? $0.1 : nil }
+        let key = keys.isEmpty ? "click" : keys.joined(separator: "+")
+        let graph = behavior
+        let route = graph.decide("link.route", url: url, workspace: pages.workspace, tags: pages.tags(for: source.id, graph: graph),
+                                 focused: source.id == focusedPageID, gesture: key,
+                                 crossOrigin: source.url.flatMap(BrowserNavigation.originKey(for:)) != BrowserNavigation.originKey(for: url))
+        let action = route.flatMap(LinkDestination.init(rawValue:)) ?? pages.links[key] ?? (flags.contains(.command) ? .background : .source)
+        switch action {
+        case .source: return false
+        case .adjacent:
+            guard pages.visible.contains(source.id),
+                  let target = pages.adjacent ?? pages.visible.first(where: { $0 != source.id }),
+                  target != source.id, pages.visible.contains(target),
+                  let tab = openWebPages.first(where: { $0.id == target }) else { return false }
+            pendingPageLoads.removeValue(forKey: target)
+            tab.load(request)
+        case .background, .foreground:
+            let child = makePage(url: url)
+            insertChildPage(child, after: source.id)
+            if action == .foreground { focusedPageID = child.id }
+            child.load(request)
+        }
+        persistSession()
+        return true
+    }
+
+    private func insertChildPage(_ newPage: BrowserPage, after sourcePageID: BrowserPage.ID?) {
+        if let sourcePageID {
+            historyCursorSourceByPageID[newPage.id] = sourcePageID
+            pages.parents[newPage.id] = sourcePageID
+        } else {
+            historyCursorByPageID[newPage.id] = BrowserHistoryCursor(journeyID: UUID())
+        }
+        pages.insert(newPage, source: sourcePageID, graph: behavior)
     }
 
     func webViewDidClose(_ webView: WKWebView) {
@@ -1938,7 +1856,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             return
         }
 
-        closeTab(id: tab.id)
+        closePage(id: tab.id)
     }
 
     func webView(
@@ -1949,7 +1867,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     ) {
         let title = dialogTitle(for: frame)
         ask(title: "\(title) says", message: message, icon: "exclamationmark.bubble", source: title,
-            actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], tabID: tab(for: webView)?.id,
+            actions: [BrowserNoticeAction(id: "ok", label: "OK", primary: true)], pageID: tab(for: webView)?.id,
             fallback: {
                 let alert = NSAlert()
                 alert.messageText = title
@@ -1969,7 +1887,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let title = dialogTitle(for: frame)
         ask(title: "\(title) asks", message: message, icon: "questionmark.bubble", source: title,
             actions: [BrowserNoticeAction(id: "cancel", label: "Cancel"), BrowserNoticeAction(id: "ok", label: "OK", primary: true)],
-            tabID: tab(for: webView)?.id,
+            pageID: tab(for: webView)?.id,
             fallback: {
                 let alert = NSAlert()
                 alert.messageText = title
@@ -1994,7 +1912,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         ask(title: "\(title) asks", message: prompt, icon: "text.bubble", source: title,
             fields: [BrowserNoticeField(id: "text", placeholder: "", value: defaultText ?? "")],
             actions: [BrowserNoticeAction(id: "cancel", label: "Cancel"), BrowserNoticeAction(id: "ok", label: "OK", primary: true)],
-            tabID: tab(for: webView)?.id,
+            pageID: tab(for: webView)?.id,
             fallback: {
                 let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
                 textField.stringValue = defaultText ?? ""
@@ -2087,44 +2005,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let liveSessionIDs = BrowserWindowCoordinator.shared.liveSessionIDs
         startupLoadTask?.cancel()
         startupLoadTask = Task { [weak self, persistence] in
-            // Ensure unified Addons/ folder and service add-ons have initialized before startup reads.
             _ = LayoutStore.shared
-            await AddonRuntime.shared.waitUntilReady()
-            var startupData = await persistence.loadStartupData(
+            let startupData = await persistence.loadStartupData(
                 sessionID: sessionID,
                 liveDownloadIDs: liveDownloadIDs,
                 liveSessionIDs: liveSessionIDs
             )
-            if let addonSettings = await AddonServiceBridge.loadSettings() {
-                startupData.settings = addonSettings
-            }
-            if let addonPerms = await AddonServiceBridge.loadMediaPermissions() {
-                startupData.mediaPermissionDecisions = addonPerms
-            }
-            if let addonDownloads = await AddonServiceBridge.loadDownloads(
-                limit: 50, liveDownloadIDs: liveDownloadIDs, recoverInterrupted: true
-            ) {
-                startupData.downloads = addonDownloads
-            }
-            if AddonRuntime.shared.hasProvider(for: "bookmarks") {
-                startupData.bookmarks = await AddonServiceBridge.loadBookmarks(fallback: persistence)
-            }
-            if AddonRuntime.shared.hasProvider(for: "passwords") {
-                startupData.loginCredentials = await AddonServiceBridge.loadLoginCredentials(fallback: persistence)
-                startupData.neverSaveOrigins = await AddonServiceBridge.loadNeverSaveOrigins(fallback: persistence)
-            }
-            if AddonRuntime.shared.hasProvider(for: "passkeys") {
-                startupData.passkeys = await AddonServiceBridge.loadPasskeys(fallback: persistence)
-            }
-            if let addonSession = await AddonServiceBridge.loadSession(sessionID: sessionID) {
-                startupData.session = addonSession
-            }
-            // Pruning after a profile switch would delete the new profile's sessions.
-            guard !Task.isCancelled,
-                  let current = self,
-                  current.profileGeneration == generation,
-                  current.activeProfileID == loadingProfileID else { return }
-            await AddonServiceBridge.pruneSessions(keeping: liveSessionIDs.union([BrowserDatabase.defaultSessionID, sessionID]))
+            await LayoutStore.shared.waitForDefinitions()
             guard !Task.isCancelled,
                   let self,
                   self.profileGeneration == generation,
@@ -2149,13 +2036,14 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         passwordsRevision &+= 1
         passkeys = startupData.passkeys
         neverSaveOrigins = startupData.neverSaveOrigins
-        applyStoredBrowserState(bookmarks: startupData.bookmarks, session: startupData.session)
+        applyStoredBrowserState(bookmarks: startupData.bookmarks, session: startupData.session, presentation: startupData.presentation)
+        if let presentation = startupData.presentation { pages.restore(presentation) }
 
         isApplyingStoredState = false
         hasLoadedStartupData = true
     }
 
-    private func applyStoredBrowserState(bookmarks storedBookmarks: [StoredBrowserBookmark], session: StoredBrowserSession?) {
+    private func applyStoredBrowserState(bookmarks storedBookmarks: [StoredBrowserBookmark], session: StoredBrowserSession?, presentation: AnyJSON? = nil) {
         isApplyingStoredState = true
         resetStoredBrowserState()
         bookmarks = storedBookmarks.map { storedBookmark in
@@ -2163,12 +2051,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 id: storedBookmark.id,
                 title: storedBookmark.title,
                 url: storedBookmark.url,
-                favicon: nil,
-                tabID: nil
+                favicon: nil
             )
         }
         bookmarks.forEach(loadBookmarkFaviconIfNeeded)
-        restoreSession(session)
+        restoreSession(session, presentation: presentation)
         isApplyingStoredState = false
     }
 
@@ -2186,7 +2073,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let storedPageContent = PageContentSettings.decode(settings[PageContentSettings.settingKey])
         if storedPageContent != pageContentSettings {
             pageContentSettings = storedPageContent
-            applyPageScriptsToOpenTabs()
+            applyPageScriptsToOpenPages()
         }
     }
 
@@ -2373,87 +2260,94 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         historyRevision &+= 1
     }
 
-    private func restoreSession(_ session: StoredBrowserSession?) {
-        guard let session, !session.tabs.isEmpty || session.selectedTabID != nil else {
-            tabs = []
-            selectedTabID = nil
-            _ = createTab(url: nil, persist: false)
+    private func restoreSession(_ session: StoredBrowserSession?, presentation: AnyJSON?) {
+        guard let session, !session.pages.isEmpty || session.focusedPageID != nil else {
+            pages.open = []
+            focusedPageID = nil
+            _ = createPage(url: nil, persist: false)
             return
         }
 
-        let selectedBookmarkID = session.selectedTabID.flatMap { selectedID in
-            bookmarks.contains { $0.id == selectedID } ? selectedID : nil
-        }
+        let graph = behavior
         var decodedFaviconsByOrigin: [String: NSImage] = [:]
-        let restoredTabs = session.tabs
+        let workspace = presentation?["workspace"]?.string
+        let channels = graph.channels
+        let restoredPages = session.pages.filter { stored in
+            let selected = stored.id == session.focusedPageID
+            let tags = Set(channels.compactMap { channel, source in
+                presentation?["metadata"]?[source]?[stored.id.uuidString] != nil ? channel : nil
+            })
+            return graph.decide("session.restore", url: stored.url, workspace: workspace, tags: tags, focused: selected) != "skip"
+        }
             .sorted { $0.position < $1.position }
-            .map { storedTab -> BrowserTab in
+            .map { storedPage -> BrowserPage in
                 let favicon: NSImage?
-                if let origin = storedTab.url.flatMap(BrowserNavigation.originKey(for:)),
+                if let origin = storedPage.url.flatMap(BrowserNavigation.originKey(for:)),
                    let cached = decodedFaviconsByOrigin[origin] {
                     favicon = cached
-                } else if let data = storedTab.faviconData, let image = NSImage(data: data) {
-                    if let origin = storedTab.url.flatMap(BrowserNavigation.originKey(for:)) {
+                } else if let data = storedPage.faviconData, let image = NSImage(data: data) {
+                    if let origin = storedPage.url.flatMap(BrowserNavigation.originKey(for:)) {
                         decodedFaviconsByOrigin[origin] = image
                     }
                     favicon = image
                 } else {
                     favicon = nil
                 }
-                let tab = makeTab(
-                    id: storedTab.id,
-                    title: storedTab.title,
-                    url: storedTab.url,
+                let tab = makePage(
+                    id: storedPage.id,
+                    title: storedPage.title,
+                    url: storedPage.url,
                     favicon: favicon
                 )
-                historyCursorByTabID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
-                if let url = storedTab.url {
-                    pendingTabLoads[tab.id] = url
+                historyCursorByPageID[tab.id] = BrowserHistoryCursor(journeyID: UUID())
+                if let url = storedPage.url {
+                    pendingPageLoads[tab.id] = url
                 }
                 return tab
             }
 
-        tabs = restoredTabs
-        if let selectedBookmarkID {
-            openBookmark(id: selectedBookmarkID)
-            return
+        pages.open = restoredPages
+        switch graph.decide("session.focus", workspace: workspace) {
+        case "first": focusedPageID = restoredPages.first?.id
+        case "last": focusedPageID = restoredPages.last?.id
+        default: focusedPageID = restoredPages.contains { $0.id == session.focusedPageID } ? session.focusedPageID : restoredPages.first?.id
         }
-
-        selectedTabID = restoredTabs.contains { $0.id == session.selectedTabID } ? session.selectedTabID : restoredTabs.first?.id
-        if tabs.isEmpty {
-            _ = createTab(url: nil, persist: false)
+        if pages.open.isEmpty {
+            _ = createPage(url: nil, persist: false)
         }
     }
 
     private func resetStoredBrowserState() {
         bookmarkFaviconTasks.values.forEach { $0.cancel() }
         bookmarkFaviconTasks.removeAll()
-        mountedTabIDs.removeAll()
-        pendingTabLoads.removeAll()
-        mountRequestedTabIDs = []
-        historyCursorByTabID.removeAll()
-        historyURLByTabID.removeAll()
-        historyRecordTasksByTabID.values.forEach { $0.cancel() }
-        historyRecordTasksByTabID.removeAll()
-        historyCursorSourceByTabID.removeAll()
-        parentTabIDByTabID.removeAll()
-        recentlyClosedTabs.removeAll()
-        tabs = []
+        mountedPageIDs.removeAll()
+        pendingPageLoads.removeAll()
+        mountRequestedPageIDs = []
+        historyCursorByPageID.removeAll()
+        historyURLByPageID.removeAll()
+        historyRecordTasksByPageID.values.forEach { $0.cancel() }
+        historyRecordTasksByPageID.removeAll()
+        historyCursorSourceByPageID.removeAll()
+        pages.parents.removeAll()
+        recentlyClosedPages.removeAll()
+        pages.open = []
         bookmarks = []
-        selectedTabID = nil
+        focusedPageID = nil
         isElementFullscreenActive = false
     }
 
-    private func makeTab(
-        id: BrowserTab.ID = UUID(),
+    private func makePage(
+        id: BrowserPage.ID = UUID(),
         webView: BrowserWebView? = nil,
         title: String = "New Tab",
         url: URL? = nil,
         favicon: NSImage? = nil
-    ) -> BrowserTab {
+    ) -> BrowserPage {
         let resolvedWebView: BrowserWebView
         if let webView {
             resolvedWebView = webView
+            BrowserWebView.configureWorlds(webView.configuration.userContentController, scripts: componentPageScripts,
+                                           handler: BrowserPageEventScriptMessageHandler(browser: self))
             BrowserWebView.replaceConfiguredScripts(
                 on: webView.configuration.userContentController,
                 includeConsoleBridge: true,
@@ -2467,7 +2361,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             resolvedWebView = BrowserWebView(frame: .zero, configuration: configuration)
         }
 
-        let tab = BrowserTab(
+        let tab = BrowserPage(
             id: id,
             webView: resolvedWebView,
             title: title,
@@ -2494,6 +2388,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tab.onDownloadDidBegin = { [weak self] tab, download, request in
             self?.beginDownload(download, request: request, in: tab.webView)
         }
+        tab.onLink = { [weak self] source, request, flags in
+            self?.routeLink(request, from: source, flags: flags) ?? false
+        }
         tab.onExternalApplicationNavigationRequest = { [weak self] tab, url, sourceURL in
             self?.promptToOpenExternalApplication(url, from: tab, sourceURL: sourceURL)
         }
@@ -2501,10 +2398,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             self?.askForLogin(challenge, in: tab, answer: answer) ?? false
         }
         tab.onNavigationDidCommit = { [weak self] tab in
-            if tab.id == self?.selectedTabID { self?.activePageCommits &+= 1 }
-            self?.pageContentRuntime.cancelPasskeys(tabID: tab.id)
-            self?.hidePageContentOverlays(tabID: tab.id)
-            self?.pageContentRuntime.forgetFrames(tabID: tab.id)
+            if tab.id == self?.focusedPageID { self?.activePageCommits &+= 1 }
+            self?.pageContentRuntime.cancelPasskeys(pageID: tab.id)
+            self?.hidePageContentOverlays(pageID: tab.id)
+            self?.pageContentRuntime.forgetFrames(pageID: tab.id)
         }
 
         return tab
@@ -2523,9 +2420,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         )
     }
 
-    func applyPageScriptsToOpenTabs() {
+    func applyPageScriptsToOpenPages(removing previous: Set<String> = []) {
         let builtIn = PageContentScripts.userScripts(for: pageContentSettings)
-        for tab in tabs {
+        for tab in pages.open {
+            BrowserWebView.configureWorlds(tab.webView.configuration.userContentController, scripts: componentPageScripts,
+                                           handler: BrowserPageEventScriptMessageHandler(browser: self), previous: previous)
             BrowserWebView.replaceConfiguredScripts(
                 on: tab.webView.configuration.userContentController,
                 includeConsoleBridge: true,
@@ -2946,17 +2845,16 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
 
         Task { [persistence] in
-            await AddonServiceBridge.saveDownload(item, fallback: persistence)
+            await persistence.saveDownload(item)
         }
     }
 
     private func persistMediaPermissionDecision(originKey: String, kind: BrowserMediaDeviceKind, isAllowed: Bool) {
         Task { [persistence] in
-            await AddonServiceBridge.saveMediaPermissionDecision(
+            await persistence.saveMediaPermissionDecision(
                 origin: originKey,
                 deviceKind: kind.rawValue,
-                isAllowed: isAllowed,
-                fallback: persistence
+                isAllowed: isAllowed
             )
         }
     }
@@ -3005,15 +2903,15 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         return name
     }
 
-    private func load(_ url: URL, in tab: BrowserTab) {
+    private func load(_ url: URL, in tab: BrowserPage) {
         guard BrowserNavigation.isAllowedNavigationURL(url) else {
             return
         }
 
         let isHosted = tab.webView.superview != nil
-        guard mountedTabIDs.contains(tab.id) || isHosted else {
+        guard mountedPageIDs.contains(tab.id) || isHosted else {
             tab.prepareDeferredLoad(url)
-            pendingTabLoads[tab.id] = url
+            pendingPageLoads[tab.id] = url
             requestMount(for: tab.id)
             persistSession()
             return
@@ -3022,33 +2920,33 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         tab.load(url)
     }
 
-    private func requestMount(for tabID: BrowserTab.ID) {
-        var tabIDs = mountRequestedTabIDs
-        tabIDs.insert(tabID)
-        mountRequestedTabIDs = tabIDs
+    private func requestMount(for pageID: BrowserPage.ID) {
+        var pageIDs = mountRequestedPageIDs
+        pageIDs.insert(pageID)
+        mountRequestedPageIDs = pageIDs
     }
 
-    private func tabStateDidChange(_: BrowserTab) {
+    private func tabStateDidChange(_: BrowserPage) {
         tabStateRevision += 1
         persistSession()
     }
 
-    private func updateActiveTabZoom(tabID: BrowserTab.ID? = nil, _ update: (BrowserTab) -> Void) {
-        guard let targetTab = resolvedTab(id: tabID) else {
+    private func updateFocusedPageZoom(pageID: BrowserPage.ID? = nil, _ update: (BrowserPage) -> Void) {
+        guard let targetPage = resolvedPage(id: pageID) else {
             return
         }
 
-        let previousZoom = targetTab.pageZoom
-        update(targetTab)
+        let previousZoom = targetPage.pageZoom
+        update(targetPage)
 
-        guard targetTab.pageZoom != previousZoom else {
+        guard targetPage.pageZoom != previousZoom else {
             return
         }
 
-        showZoomHUD(for: targetTab)
+        showZoomHUD(for: targetPage)
     }
 
-    private func showZoomHUD(for tab: BrowserTab) {
+    private func showZoomHUD(for tab: BrowserPage) {
         let hud = BrowserZoomHUD(percentText: tab.pageZoomPercentText)
         zoomHUDDismissalTask?.cancel()
         zoomHUD = hud
@@ -3065,25 +2963,24 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    private func tabNavigationDidFinish(_ tab: BrowserTab) {
-        syncBookmark(for: tab)
+    private func tabNavigationDidFinish(_ tab: BrowserPage) {
         persistSession()
         refreshHistoryMetadataIfNeeded()
     }
 
-    private func tabURLDidChange(_ tab: BrowserTab, url: URL) {
-        syncBookmark(for: tab)
+    private func tabURLDidChange(_ tab: BrowserPage, url: URL) {
         persistSession()
 
         let urlString = url.absoluteString
-        if historyURLByTabID[tab.id] == urlString {
+        if historyURLByPageID[tab.id] == urlString {
             return
         }
 
         let title = tab.displayTitle
-        let tabID = tab.id
-        historyURLByTabID[tabID] = urlString
-        enqueueHistoryRecord(tabID: tabID, url: url, title: title)
+        let pageID = tab.id
+        historyURLByPageID[pageID] = urlString
+        guard pages.decision("history.record", for: tab, graph: behavior) != "skip" else { return }
+        enqueueHistoryRecord(pageID: pageID, url: url, title: title)
     }
 
     private func refreshHistoryMetadataIfNeeded() {
@@ -3094,11 +2991,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     private func enqueueHistoryRecord(
-        tabID: BrowserTab.ID,
+        pageID: BrowserPage.ID,
         url: URL,
         title: String
     ) {
-        let previousTask = historyRecordTasksByTabID[tabID]
+        let previousTask = historyRecordTasksByPageID[pageID]
         let generation = profileGeneration
         let task = Task { [weak self, persistence] in
             await previousTask?.value
@@ -3109,11 +3006,11 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             let sourceTask = await MainActor.run { () -> Task<Void, Never>? in
                 guard let self,
                       self.profileGeneration == generation,
-                      let sourceTabID = self.historyCursorSourceByTabID[tabID] else {
+                      let sourcePageID = self.historyCursorSourceByPageID[pageID] else {
                     return nil
                 }
 
-                return self.historyRecordTasksByTabID[sourceTabID]
+                return self.historyRecordTasksByPageID[sourcePageID]
             }
             await sourceTask?.value
             guard !Task.isCancelled else {
@@ -3122,8 +3019,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
             let treeRelationship = await MainActor.run { () -> BrowserPendingHistoryRelationship? in
                 guard let self, self.profileGeneration == generation else { return nil }
-                self.adoptPendingHistoryCursorSource(for: tabID)
-                return self.historyTreeRelationship(for: tabID, url: url)
+                self.adoptPendingHistoryCursorSource(for: pageID)
+                return self.historyTreeRelationship(for: pageID, url: url)
             }
 
             guard let treeRelationship else {
@@ -3134,33 +3031,32 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 return
             }
 
-            let visitID = await AddonServiceBridge.recordHistoryVisit(
+            let visitID = await persistence.recordHistoryVisit(
                 url: url,
                 title: title,
-                tabID: tabID,
+                pageID: pageID,
                 journeyID: treeRelationship.journeyID,
-                parentVisitID: treeRelationship.parentVisitID,
-                fallback: persistence
+                parentVisitID: treeRelationship.parentVisitID
             )
 
             await MainActor.run {
                 guard let self, self.profileGeneration == generation else { return }
                 if let visitID {
-                    self.recordHistoryTreeVisit(visitID, for: tabID, url: url, relationship: treeRelationship)
+                    self.recordHistoryTreeVisit(visitID, for: pageID, url: url, relationship: treeRelationship)
                 }
                 self.refreshHistoryMetadataIfNeeded()
             }
         }
-        historyRecordTasksByTabID[tabID] = task
+        historyRecordTasksByPageID[pageID] = task
     }
 
     private func historyTreeRelationship(
-        for tabID: BrowserTab.ID,
+        for pageID: BrowserPage.ID,
         url: URL
     ) -> BrowserPendingHistoryRelationship? {
-        var cursor = historyCursorByTabID[tabID] ?? BrowserHistoryCursor(journeyID: UUID())
+        var cursor = historyCursorByPageID[pageID] ?? BrowserHistoryCursor(journeyID: UUID())
         defer {
-            historyCursorByTabID[tabID] = cursor
+            historyCursorByPageID[pageID] = cursor
         }
 
         if cursor.moveToExistingVisit(for: url) {
@@ -3174,80 +3070,70 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         )
     }
 
-    private func adoptPendingHistoryCursorSource(for tabID: BrowserTab.ID) {
-        guard let sourceTabID = historyCursorSourceByTabID.removeValue(forKey: tabID) else {
+    private func adoptPendingHistoryCursorSource(for pageID: BrowserPage.ID) {
+        guard let sourcePageID = historyCursorSourceByPageID.removeValue(forKey: pageID) else {
             return
         }
 
-        if let sourceCursor = historyCursorByTabID[sourceTabID] {
-            historyCursorByTabID[tabID] = sourceCursor.cursorForChildTab()
+        if let sourceCursor = historyCursorByPageID[sourcePageID] {
+            historyCursorByPageID[pageID] = sourceCursor.cursorForChildPage()
         } else {
-            historyCursorByTabID[tabID] = BrowserHistoryCursor(journeyID: UUID())
+            historyCursorByPageID[pageID] = BrowserHistoryCursor(journeyID: UUID())
         }
     }
 
     private func recordHistoryTreeVisit(
         _ visitID: Int64,
-        for tabID: BrowserTab.ID,
+        for pageID: BrowserPage.ID,
         url: URL,
         relationship: BrowserPendingHistoryRelationship
     ) {
-        var cursor = historyCursorByTabID[tabID] ?? BrowserHistoryCursor(journeyID: relationship.journeyID)
+        var cursor = historyCursorByPageID[pageID] ?? BrowserHistoryCursor(journeyID: relationship.journeyID)
         cursor.journeyID = relationship.journeyID
         cursor.append(visitID, url: url)
-        historyCursorByTabID[tabID] = cursor
-        historyURLByTabID[tabID] = url.absoluteString
+        historyCursorByPageID[pageID] = cursor
+        historyURLByPageID[pageID] = url.absoluteString
     }
 
     private func refreshElementFullscreenState() {
-        isElementFullscreenActive = activeTab?.isElementFullscreenActive == true
+        isElementFullscreenActive = focusedPage?.isElementFullscreenActive == true
     }
 
-    private func persistSession() {
-        guard !isApplyingStoredState else {
-            return
-        }
-
+    func persistSession() {
+        guard hasLoadedStartupData, !isApplyingStoredState else { return }
         let generation = profileGeneration
         let sessionID = windowSessionID
         sessionPersistenceTask?.cancel()
         sessionPersistenceTask = Task { [weak self, persistence] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled,
-                  let self,
-                  self.profileGeneration == generation else {
-                return
-            }
-            let snapshot = self.sessionSnapshot()
-            await AddonServiceBridge.saveSession(
-                sessionID: sessionID,
-                tabs: snapshot.tabs,
-                selectedTabID: snapshot.selectedTabID,
-                fallback: persistence
-            )
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, self.profileGeneration == generation,
+                  self.windowSessionID == sessionID else { return }
+            await persistence.saveSession(self.sessionSnapshot(), sessionID: sessionID)
         }
     }
 
-    private func sessionSnapshot() -> (tabs: [BrowserTabSnapshot], selectedTabID: UUID?) {
-        let bookmarkedTabIDs = Set(bookmarks.compactMap(\.tabID))
-        let selectedBookmarkID = selectedTabID.flatMap(bookmarkID(owning:))
-        let sessionTabs = tabs.filter { !bookmarkedTabIDs.contains($0.id) }
-        let persistedSelectedTabID = selectedBookmarkID
-            ?? (sessionTabs.contains { $0.id == selectedTabID } ? selectedTabID : sessionTabs.first?.id)
-        let snapshots = sessionTabs.enumerated().map { index, tab in
-            BrowserTabSnapshot(
-                id: tab.id,
-                position: index,
-                title: tab.displayTitle,
-                url: tab.url
-            )
-        }
-
-        return (snapshots, persistedSelectedTabID)
+    func flushSession() async {
+        guard hasLoadedStartupData else { return }
+        sessionPersistenceTask?.cancel()
+        let store = persistence
+        await store.saveSession(sessionSnapshot(), sessionID: windowSessionID)
     }
 
-    private func tabFaviconDidLoad(_ tab: BrowserTab, favicon: NSImage) {
-        syncBookmark(for: tab)
+    func sessionSnapshot() -> WindowSnapshot {
+        let graph = behavior
+        let saved = pages.open.filter { pages.decision("session.capture", for: $0, graph: graph) != "skip" }
+        let focused = saved.contains { $0.id == focusedPageID } ? focusedPageID : saved.first?.id
+        let items = saved.enumerated().map { position, page in
+            BrowserPageSnapshot(id: page.id, position: position, title: page.displayTitle,
+                               url: pendingPageLoads[page.id] ?? page.url)
+        }
+        var captured = pages
+        captured.open = saved
+        captured.restore(pages.snapshot)
+        return WindowSnapshot(pages: items, focused: focused, presentation: captured.snapshot)
+    }
+
+    private func tabFaviconDidLoad(_ tab: BrowserPage, favicon: NSImage) {
 
         guard let pageURL = tab.url,
               let origin = BrowserNavigation.originKey(for: pageURL),
@@ -3263,11 +3149,10 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             // Don't store one profile's favicon in another after a switch.
             let stillCurrent = await MainActor.run { self?.profileGeneration == generation }
             guard stillCurrent else { return }
-            await AddonServiceBridge.saveFavicon(
+            await persistence.saveFavicon(
                 origin: origin,
                 pageURL: pageURL,
-                imageData: imageData,
-                fallback: persistence
+                imageData: imageData
             )
             await MainActor.run {
                 guard let self, self.profileGeneration == generation else { return }
@@ -3287,7 +3172,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             url: bookmark.url
         )
         Task { [persistence] in
-            await AddonServiceBridge.saveBookmark(storedBookmark, fallback: persistence)
+            await persistence.saveBookmark(storedBookmark)
         }
     }
 
@@ -3301,7 +3186,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
                 source: bookmark.displayTitle,
                 fields: [BrowserNoticeField(id: "url", placeholder: "https://example.com", value: draftURL ?? bookmark.url.absoluteString)],
                 actions: [BrowserNoticeAction(id: "cancel", label: "Cancel"), BrowserNoticeAction(id: "save", label: "Save", primary: true)],
-                tabID: nil, fallback: {},
+                pageID: nil, fallback: {},
                 answer: { [weak self] action, values in
                     guard action == "save" else { return }
                     self?.saveEditedBookmarkURL(id: id, address: values["url"] ?? "", attachedTo: nil)
@@ -3320,7 +3205,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
 
-        let window = activeTab?.webView.window ?? NSApp.keyWindow
+        let window = focusedPage?.webView.window ?? NSApp.keyWindow
         runAlert(alert, attachedTo: window) { [weak self] response in
             guard response == .alertFirstButtonReturn else {
                 return
@@ -3373,14 +3258,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let bookmark = bookmarks[bookmarkIndex]
         persistBookmark(bookmark, position: bookmarkIndex)
 
-        if let tabID = bookmark.tabID,
-           let tab = tabs.first(where: { $0.id == tabID }) {
-            load(url, in: tab)
-        } else {
-            loadBookmarkFaviconIfNeeded(bookmark)
-        }
-
-        persistSession()
+        loadBookmarkFaviconIfNeeded(bookmark)
     }
 
     private func presentBookmarkURLError(
@@ -3404,55 +3282,8 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    @discardableResult
-    private func syncBookmark(for tab: BrowserTab) -> BrowserBookmark.ID? {
-        guard let bookmarkIndex = bookmarks.firstIndex(where: { $0.tabID == tab.id }) else {
-            return nil
-        }
-
-        guard let url = tab.currentURL,
-              BrowserNavigation.isAllowedNavigationURL(url) else {
-            return bookmarks[bookmarkIndex].id
-        }
-
-        var bookmark = bookmarks[bookmarkIndex]
-        var didUpdateBookmark = false
-        var shouldPersistBookmark = false
-
-        let didChangeURL = bookmark.url != url
-        if didChangeURL {
-            bookmark.url = url
-            bookmark.favicon = tab.favicon
-            bookmarkFaviconTasks[bookmark.id]?.cancel()
-            bookmarkFaviconTasks.removeValue(forKey: bookmark.id)
-            didUpdateBookmark = true
-            shouldPersistBookmark = true
-        }
-
-        let title = tab.displayTitle
-        if bookmark.title != title, didChangeURL || tab.currentURL != nil {
-            bookmark.title = title
-            didUpdateBookmark = true
-            shouldPersistBookmark = true
-        }
-
-        if let favicon = tab.favicon, bookmark.favicon !== favicon {
-            bookmark.favicon = favicon
-            didUpdateBookmark = true
-        }
-
-        if didUpdateBookmark {
-            bookmarks[bookmarkIndex] = bookmark
-        }
-
-        if shouldPersistBookmark {
-            persistBookmark(bookmark, position: bookmarkIndex)
-        }
-
-        return bookmark.id
-    }
-
-    private func removeBookmark(id: BrowserBookmark.ID) {
+    func removeBookmark(id: UUID) {
+        guard bookmarks.contains(where: { $0.id == id }) else { return }
         bookmarkFaviconTasks[id]?.cancel()
         bookmarkFaviconTasks.removeValue(forKey: id)
         bookmarks.removeAll { $0.id == id }
@@ -3466,66 +3297,21 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             )
         }
         Task { [persistence] in
-            await AddonServiceBridge.deleteBookmarkAndReindex(
-                id: id,
-                remainingBookmarks: remainingBookmarks,
-                fallback: persistence
-            )
+            await persistence.deleteBookmarkAndReindex(id: id, remainingBookmarks: remainingBookmarks)
         }
     }
 
-    private func bookmark(for url: URL) -> BrowserBookmark? {
-        bookmarks.first { BrowserNavigation.isSameBookmarkPage($0.url, url) }
-    }
-
-    private func bookmarkID(owning tabID: BrowserTab.ID) -> BrowserBookmark.ID? {
-        bookmarks.first { $0.tabID == tabID }?.id
-    }
-
-    private func clearBookmarkTabBinding(for tabID: BrowserTab.ID) {
-        guard let bookmarkIndex = bookmarks.firstIndex(where: { $0.tabID == tabID }) else {
-            return
-        }
-
-        bookmarks[bookmarkIndex].tabID = nil
-    }
-
-    private func insertionIndexForBookmark(at bookmarkIndex: Int) -> Int {
-        let earlierBookmarkTabIDs = Set(bookmarks.prefix(bookmarkIndex).compactMap(\.tabID))
-        let index = tabs.lastIndex { earlierBookmarkTabIDs.contains($0.id) }
-        return index.map { tabs.index(after: $0) } ?? tabs.startIndex
-    }
-
-    private func insertTab(_ tab: BrowserTab, after sourceTabID: BrowserTab.ID?) {
-        guard let sourceTabID,
-              let sourceIndex = tabs.firstIndex(where: { $0.id == sourceTabID }) else {
-            tabs.append(tab)
-            return
-        }
-
-        tabs.insert(tab, at: tabs.index(after: sourceIndex))
-    }
-
-    /// The tab above the one closed at `closedIndex`, or the new first tab when the first was closed.
-    private func replacementSelectedTabID(closedIndex: Int) -> BrowserTab.ID? {
-        guard !tabs.isEmpty else {
-            return nil
-        }
-
-        return tabs[min(max(closedIndex - 1, 0), tabs.count - 1)].id
-    }
-
-    private func rememberClosedTab(_ tab: BrowserTab, position: Int) {
-        recentlyClosedTabs.append(RecentlyClosedTab(
+    private func rememberClosedPage(_ tab: BrowserPage, position: Int) {
+        recentlyClosedPages.append(RecentlyClosedPage(
             id: tab.id,
             title: tab.title,
-            url: pendingTabLoads[tab.id] ?? tab.currentURL,
+            url: pendingPageLoads[tab.id] ?? tab.currentURL,
             position: position,
-            parentTabID: parentTabIDByTabID[tab.id]
+            parentPageID: pages.parents[tab.id]
         ))
 
-        if recentlyClosedTabs.count > Self.recentlyClosedTabLimit {
-            recentlyClosedTabs.removeFirst(recentlyClosedTabs.count - Self.recentlyClosedTabLimit)
+        if recentlyClosedPages.count > Self.recentlyClosedPageLimit {
+            recentlyClosedPages.removeFirst(recentlyClosedPages.count - Self.recentlyClosedPageLimit)
         }
     }
 
@@ -3537,7 +3323,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let bookmarkID = bookmark.id
         let pageURL = bookmark.url
         bookmarkFaviconTasks[bookmarkID] = Task { [weak self] in
-            let image = await BrowserTab.fetchFavicon(for: pageURL, webView: nil)
+            let image = await BrowserPage.fetchFavicon(for: pageURL, webView: nil)
 
             await MainActor.run {
                 guard let self else {
@@ -3556,12 +3342,12 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         }
     }
 
-    func tab(for webView: WKWebView) -> BrowserTab? {
-        tabs.first { $0.webView === webView }
+    func tab(for webView: WKWebView) -> BrowserPage? {
+        pages.open.first { $0.webView === webView }
     }
 
     private var activeOriginKey: String? {
-        guard let url = activeTab?.currentURL else {
+        guard let url = focusedPage?.currentURL else {
             return nil
         }
 
@@ -3673,13 +3459,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
 }
 
-private struct RecentlyClosedTab {
+private struct RecentlyClosedPage {
     // Store only restoration details so closing a tab can release its web view.
-    let id: BrowserTab.ID
+    let id: BrowserPage.ID
     let title: String
     let url: URL?
     let position: Int
-    let parentTabID: BrowserTab.ID?
+    let parentPageID: BrowserPage.ID?
 }
 
 private struct BrowserPendingHistoryRelationship {
@@ -3732,7 +3518,7 @@ private struct BrowserHistoryCursor {
         path.removeSubrange((currentIndex + 1)..<path.count)
     }
 
-    func cursorForChildTab() -> BrowserHistoryCursor {
+    func cursorForChildPage() -> BrowserHistoryCursor {
         var cursor = self
         cursor.removeForwardBranch()
         return cursor
@@ -3841,16 +3627,17 @@ private final class DownloadRequestLoader: NSObject, WKNavigationDelegate {
     }
 }
 
-/// The address being typed into an address field. Every field shows it, and list providers like
-/// Suggestions rank what matches it.
+/// A single keyboard focus, bound to one field and its own list of results.
 struct AddressEditing: Equatable, Sendable {
     enum Mode: String, Sendable {
         /// Changes the address of the page showing.
         case navigate
         /// Opens what's typed in a new tab.
-        case newTab = "new"
+        case newPage = "new"
     }
 
+    var owner: String?
+    var list: String?
     var isEditing = false
     var mode: Mode = .navigate
     /// What's typed. Lists that filter by the address read this.
@@ -3860,7 +3647,7 @@ struct AddressEditing: Equatable, Sendable {
     /// Counts up each time editing starts, so the field showing it takes the keyboard.
     var focus = 0
     /// The tab that was active when editing started.
-    var tabID: UUID?
+    var pageID: UUID?
 
     /// What the address field shows.
     var shown: String { preview ?? text }

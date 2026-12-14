@@ -3,17 +3,32 @@
     {
       "files": [
         "Tabs.js",
-        "Session.js"
+        "PageTabs.js",
+        "LinkGestures.js"
       ],
       "icon": "square.on.square",
       "id": "tabs",
       "recommended": true,
-      "summary": "Keep several pages open at once and bring them back when Aria relaunches.",
+      "summary": "Organize open pages with draggable, editable tab rows and number shortcuts.",
       "title": "Tabs"
     },
     {
       "files": [
-        "Suggestions.js"
+        "Session.js"
+      ],
+      "icon": "clock.arrow.circlepath",
+      "id": "session",
+      "recommended": true,
+      "summary": "Set startup focus and reopen closed pages with ⇧⌘T.",
+      "title": "Session controls"
+    },
+    {
+      "files": [
+        "Suggestions.js",
+        "Omnibox.js",
+        "HistoryMatches.js",
+        "BookmarkMatches.js",
+        "TabMatches.js"
       ],
       "icon": "text.magnifyingglass",
       "id": "suggestions",
@@ -23,7 +38,8 @@
     },
     {
       "files": [
-        "Bookmarks.js"
+        "Bookmarks.js",
+        "SavedSites.js"
       ],
       "icon": "bookmark",
       "id": "bookmarks",
@@ -33,18 +49,18 @@
     },
     {
       "files": [
-        "History.js",
-        "HistoryPage.js"
+        "HistoryPage.js",
+        "VisitList.js"
       ],
       "icon": "clock.arrow.circlepath",
       "id": "history",
       "recommended": true,
-      "summary": "Remember the pages you visit and browse them at browser://history.",
+      "summary": "Browse previous visits and navigation journeys.",
       "title": "History"
     },
     {
       "files": [
-        "Downloads.js"
+        "DownloadShelf.js"
       ],
       "icon": "arrow.down.circle",
       "id": "downloads",
@@ -54,10 +70,9 @@
     },
     {
       "files": [
-        "Passwords.js",
-        "Passkeys.js",
         "AutofillDetector.js",
-        "PasswordManager.js"
+        "PasswordManager.js",
+        "CredentialPanel.js"
       ],
       "icon": "key",
       "id": "passwords",
@@ -67,7 +82,8 @@
     },
     {
       "files": [
-        "VideoDetector.js"
+        "VideoDetector.js",
+        "MediaPanel.js"
       ],
       "icon": "play.rectangle",
       "id": "video",
@@ -77,14 +93,13 @@
     },
     {
       "files": [
-        "Storage.js",
-        "Settings.js"
+        "Storage.js"
       ],
       "icon": "externaldrive",
       "id": "storage",
       "recommended": true,
-      "summary": "Stores settings, history and bookmarks through add-ons you can edit or swap, such as for a cloud database. Without it Aria uses its built-in storage.",
-      "title": "Editable Storage"
+      "summary": "Local document storage for extensions such as the reading shelf.",
+      "title": "Add-on storage"
     },
     {
       "files": [
@@ -116,13 +131,204 @@
       "recommended": false,
       "summary": "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots. Connect it at browser://claude-code.",
       "title": "Claude Code"
+    },
+    {
+      "files": [
+        "QuickSettings.js"
+      ],
+      "icon": "gearshape",
+      "id": "quickSettings",
+      "recommended": false,
+      "summary": "Add a reusable panel with profile, site permission and appearance controls.",
+      "title": "Quick Settings Panel"
+    },
+    {
+      "files": [
+        "WorkspacePicker.js",
+        "SplitView.js",
+        "CompareGrid.js",
+        "PageCanvas.js",
+        "LinkPeek.js",
+        "Follower.js",
+        "ReferenceDesk.js",
+        "AdaptivePair.js"
+      ],
+      "icon": "rectangle.3.group",
+      "id": "workspaces",
+      "recommended": false,
+      "summary": "Choose a layout with ⌥⌘K, keep a reference beside other pages with ⌥⌘A or place an adaptive pair in the editor.",
+      "title": "Page Layouts"
+    },
+    {
+      "files": [
+        "ProfilePicker.js",
+        "ProfileList.js"
+      ],
+      "icon": "person.crop.circle",
+      "id": "profiles",
+      "recommended": false,
+      "summary": "Switch all windows to another profile or manage profiles with ⌥⌘P.",
+      "title": "Profile Switcher"
+    },
+    {
+      "files": [
+        "PageTree.js"
+      ],
+      "icon": "list.bullet.indent",
+      "id": "pageTree",
+      "recommended": false,
+      "summary": "Trace open pages back to the links that opened them with ⌥⌘T.",
+      "title": "Page Tree"
+    },
+    {
+      "files": [
+        "Calculator.js",
+        "UnitMatches.js"
+      ],
+      "icon": "function",
+      "id": "instantAnswers",
+      "recommended": false,
+      "summary": "Add calculations and unit conversions to Address Suggestions. Return copies the answer.",
+      "title": "Calculator and Units"
+    },
+    {
+      "files": [
+        "ShelfStore.js",
+        "ReadingShelf.js",
+        "ShelfMatches.js"
+      ],
+      "icon": "books.vertical",
+      "id": "readingShelf",
+      "recommended": false,
+      "summary": "Save pages with ⌥⌘R. Type @read in Address Suggestions to search them. Requires Add-on storage.",
+      "title": "Reading List"
+    },
+    {
+      "files": [
+        "PageStacks.js"
+      ],
+      "icon": "square.stack",
+      "id": "stacks",
+      "recommended": false,
+      "summary": "Group open pages by name in Workbench or drag the Page Stacks panel into another layout.",
+      "title": "Page Stacks"
+    },
+    {
+      "files": [
+        "ActivityFeed.js",
+        "SoundCards.js",
+        "DuplicateCards.js"
+      ],
+      "icon": "bell",
+      "id": "activity",
+      "recommended": false,
+      "summary": "See playing audio, duplicate pages and add-on messages in Workbench or an Activity panel you place.",
+      "title": "Activity Cards"
+    },
+    {
+      "files": [
+        "ClosedMatches.js"
+      ],
+      "icon": "clock.arrow.circlepath",
+      "id": "recentSearch",
+      "recommended": false,
+      "summary": "Type @closed and a title or URL in Address Suggestions. Press Return to reopen a result.",
+      "title": "Search Closed Pages"
+    },
+    {
+      "files": [
+        "TemporaryPages.js",
+        "TemporaryCards.js"
+      ],
+      "icon": "clock.badge.xmark",
+      "id": "temporary",
+      "recommended": false,
+      "summary": "Toggle ⌥⌘U to exclude a page from the session and recently closed. Activity Cards show temporary pages. History and cookies are unchanged.",
+      "title": "Temporary Pages"
+    },
+    {
+      "files": [
+        "Spaces.js",
+        "SpaceSwitcher.js"
+      ],
+      "icon": "square.grid.2x2",
+      "id": "spaces",
+      "recommended": false,
+      "summary": "Create named spaces and assign open pages with ⌥⌘X.",
+      "title": "Spaces"
+    },
+    {
+      "files": [
+        "SpaceTemplates.js"
+      ],
+      "icon": "text.badge.plus",
+      "id": "spaceTemplates",
+      "recommended": false,
+      "summary": "Add suggested names and tidy spacing when creating or renaming spaces.",
+      "title": "Space Templates"
+    },
+    {
+      "files": [
+        "AlphabeticalBookmarks.js"
+      ],
+      "icon": "textformat.abc",
+      "id": "bookmarkOrder",
+      "recommended": false,
+      "summary": "Add an alphabetical provider to Service Contracts. Select it for browser.bookmarks to change the order.",
+      "title": "Alphabetical Bookmarks"
     }
   ],
   "files": [
     {
+      "addonName": "ActivityFeed",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ActivityFeed.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "c584ea04da96b25ac072aaa62e11a50fba3fbda12e1c9b896a01de7b76007da6",
+      "size": 2705,
+      "title": "Activity",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "AdaptivePair",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "AdaptivePair.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "2fedbd631a2b8373b099544172355c6ac65a8563677d70e0cf7d41f93e18a6ee",
+      "size": 1387,
+      "title": "Adaptive panes",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "AlphabeticalBookmarks",
+      "kind": "addon",
+      "minAppVersion": "2.0.0",
+      "name": "AlphabeticalBookmarks.js",
+      "optionalRequires": {},
+      "permissions": [
+        "browser"
+      ],
+      "provides": {
+        "browser.bookmarks": "1.0.0"
+      },
+      "requires": {},
+      "sha256": "eb4db3ea85022d100bd1fd174a2c53ac88fe1ad10e34e63771d30884ce8174d7",
+      "size": 610,
+      "title": "Alphabetical bookmarks",
+      "version": "1.0.0"
+    },
+    {
       "addonName": "AutofillDetector",
       "kind": "addon",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "AutofillDetector.js",
       "optionalRequires": {},
       "permissions": [],
@@ -136,27 +342,51 @@
       "version": "1.0.0"
     },
     {
+      "addonName": "BookmarkMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "BookmarkMatches.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "7c747eddb5db62a63e11fe23e2fa2e33694d557902e058da07c3938f4d6f5424",
+      "size": 4809,
+      "title": "Bookmarks suggestions",
+      "version": "1.0.0"
+    },
+    {
       "addonName": "Bookmarks",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
       "name": "Bookmarks.js",
       "optionalRequires": {},
       "permissions": [],
-      "provides": {
-        "bookmarks": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "2b7f679a0171e521d2e99e4ed93f61064cdaa4cf058024e1f5123725a928a9a0",
-      "size": 2607,
-      "title": "Bookmarks Service",
+      "provides": {},
+      "requires": {},
+      "sha256": "532ddf5a7b8798e7439edb13cb95d34562e91e26bdd614d7127b4e5925993905",
+      "size": 3375,
+      "title": "Pin saved sites",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Calculator",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "Calculator.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "705681bdc0e357b2c1aa31bc716d8fe68e1dafe94e059abaaa1c539b78941be7",
+      "size": 2968,
+      "title": "Calculator",
       "version": "1.0.0"
     },
     {
       "addonName": "ClaudeCode",
       "kind": "addon",
-      "minAppVersion": "1.9.0",
+      "minAppVersion": "2.0.0",
       "name": "ClaudeCode.js",
       "optionalRequires": {},
       "permissions": [
@@ -166,15 +396,15 @@
       ],
       "provides": {},
       "requires": {},
-      "sha256": "576bb4201e77f1e4826e745018cea1e8e0328fa77f89ac23ae036fc2da4b6992",
-      "size": 28086,
+      "sha256": "b4aa171872e0ec7f5fbb7ca73d25103c42d3ca044426840405b067bcf384620d",
+      "size": 28087,
       "title": "Claude Code",
       "version": "1.0.0"
     },
     {
       "addonName": "ClaudeCodePage",
       "kind": "component",
-      "minAppVersion": "1.9.0",
+      "minAppVersion": "2.0.0",
       "name": "ClaudeCodePage.js",
       "optionalRequires": {},
       "permissions": [],
@@ -186,9 +416,37 @@
       "version": "1.0.0"
     },
     {
+      "addonName": "ClosedMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ClosedMatches.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "b3325b4eef1b29072db34741449ecfa9a64d86ad66f4dc91defd73146d555d46",
+      "size": 1679,
+      "title": "Recently closed pages",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "CompareGrid",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "CompareGrid.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "4bc596c82c70e1ae8036d83895cd0df8bbb0a3ef67bb27d2db5e145f11c46981",
+      "size": 979,
+      "title": "Comparison grid",
+      "version": "1.0.0"
+    },
+    {
       "addonName": "Console",
       "kind": "component",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "Console.js",
       "optionalRequires": {},
       "permissions": [],
@@ -200,59 +458,163 @@
       "version": "1.0.0"
     },
     {
-      "addonName": "Downloads",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "Downloads.js",
+      "addonName": "CredentialPanel",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "CredentialPanel.js",
       "optionalRequires": {},
       "permissions": [],
-      "provides": {
-        "downloads": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "a428c4f02c33fd448908a6b53103cc251d4fe55e57529e6fbe079cd011382df0",
-      "size": 3095,
-      "title": "Downloads Service",
+      "provides": {},
+      "requires": {},
+      "sha256": "ce18364ca2a90b4c16a27daf076801372ae615019a268da0499b5d6df941ee08",
+      "size": 4359,
+      "title": "Sign-in suggestions",
       "version": "1.0.0"
     },
     {
-      "addonName": "History",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "History.js",
+      "addonName": "DownloadShelf",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "DownloadShelf.js",
       "optionalRequires": {},
       "permissions": [],
-      "provides": {
-        "history": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "24fb2d9be26fabc3b83684f7ac8f29e69d0335fc76351e87481f86969a92a053",
-      "size": 9246,
-      "title": "History Service",
+      "provides": {},
+      "requires": {},
+      "sha256": "67eaff42c63fab11463a370f6b015eb189c66b595fd93360c5e0dbd0ac618470",
+      "size": 2914,
+      "title": "Downloads",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "DuplicateCards",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "DuplicateCards.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "ed3d065cccb9cc0e8420e38525ddad4bff6125b521b70fdbfd00f94905d90d23",
+      "size": 1598,
+      "title": "Duplicate pages",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Follower",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "Follower.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "0cd5930119ecad1c40529cdeb49521ac72cd9cfd0a0cf2309059362657f8568e",
+      "size": 1832,
+      "title": "Link follower",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "HistoryMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "HistoryMatches.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "c045a2a3a20c90a4809f895651382e6a4c24a2f01be19617d3552e95f885de2a",
+      "size": 5866,
+      "title": "Browsing history suggestions",
       "version": "1.0.0"
     },
     {
       "addonName": "HistoryPage",
       "kind": "component",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "HistoryPage.js",
       "optionalRequires": {},
       "permissions": [],
       "provides": {},
       "requires": {},
-      "sha256": "c289bd11920b73d949d971847fec6bbefa17782f87cda8fee179e743d789db19",
-      "size": 9519,
+      "sha256": "b89b6321c3bedf7c8cd9139ff797567a9fa7d1cf1803f675dd86ff316e2e28c1",
+      "size": 9535,
       "title": "History",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "LinkGestures",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "LinkGestures.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "746b47e8725481e3745a49f29ede3c7a6d78c2080012f22b8886cb13c941935a",
+      "size": 279,
+      "title": "Link shortcuts",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "LinkPeek",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "LinkPeek.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "3822179ba915ccae124ed2eef055752ecda599171827a455efce655686f37cbf",
+      "size": 797,
+      "title": "Link peek",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "MediaPanel",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "MediaPanel.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "6115d62a1fb4e804e717dca60395c25489479d69f9a509718778ffa7e17526ce",
+      "size": 2158,
+      "title": "Video controls",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Omnibox",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "Omnibox.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "13f2177524db77fc18f46b7381c193c2eba4995c9e8c3e14c42039a093ba00ab",
+      "size": 1966,
+      "title": "Address prompt",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "PageCanvas",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "PageCanvas.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "fee431ed6a854e6c2b3f20513b7e3a1b3332cd0c98139cdb500130d965be9019",
+      "size": 1681,
+      "title": "Page canvas",
       "version": "1.0.0"
     },
     {
       "addonName": "PageFailure",
       "kind": "component",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "PageFailure.js",
       "optionalRequires": {},
       "permissions": [],
@@ -264,99 +626,283 @@
       "version": "1.0.0"
     },
     {
-      "addonName": "Passkeys",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "Passkeys.js",
+      "addonName": "PageStacks",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "PageStacks.js",
       "optionalRequires": {},
-      "permissions": [
-        "secrets"
-      ],
-      "provides": {
-        "passkeys": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "e6a642d6183ad803bfa210c80b8a7dd851273decec520c398b0e50b1daa15718",
-      "size": 5265,
-      "title": "Passkeys Service",
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "fa94a8f87b457da1ad75f115ba741826d85de72969074bce10b61ce4bef895fc",
+      "size": 3572,
+      "title": "Page stacks",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "PageTabs",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "PageTabs.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "6d41d920499979cee07fccf0e46e703507fdeff99f116f8a2182e3d5100f4fef",
+      "size": 3037,
+      "title": "Tabs",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "PageTree",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "PageTree.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "a5981931d933db3aa2dc60186f56d4d650c15cd646293074173dc37bacd96f3b",
+      "size": 2869,
+      "title": "Page tree",
       "version": "1.0.0"
     },
     {
       "addonName": "PasswordManager",
       "kind": "component",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "PasswordManager.js",
       "optionalRequires": {},
       "permissions": [],
       "provides": {},
       "requires": {},
-      "sha256": "a48355dfd4fd254c5dfcf08e64a146c265b5296b8b3b80758c871d27ee490b9b",
-      "size": 9274,
+      "sha256": "dc5edc43a5294933ce1ed205bb480d5adde375f945ec4297e9512192b81b8dc8",
+      "size": 9282,
       "title": "Password manager",
       "version": "1.0.0"
     },
     {
-      "addonName": "Passwords",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "Passwords.js",
+      "addonName": "ProfileList",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ProfileList.js",
       "optionalRequires": {},
-      "permissions": [
-        "secrets"
-      ],
-      "provides": {
-        "passwords": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "5346c68b4ca7b49c8ea9e744dee9e542d3404da38d621c2d961d74c19c29a846",
-      "size": 8167,
-      "title": "Passwords Service",
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "087d11fadef4aa19d79e58b7058268d41b3679262e0729487a7e5d3495853ee0",
+      "size": 718,
+      "title": "Profiles",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ProfilePicker",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ProfilePicker.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "dadf1034fdc327e5309c0b1785c9c3f5161b41ceca5101b9cf670fa7c5df582a",
+      "size": 1327,
+      "title": "Switch profile",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "QuickSettings",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "QuickSettings.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "efa18242dcbed47aa2a9a1efb67267261113c2f57b7cbde78a6f0a1ef6ac99d9",
+      "size": 3533,
+      "title": "Quick settings",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ReadingShelf",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ReadingShelf.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "0e890b2f201e252185fa9fa35f458400c3af376ffaf17b3dada27c9640371a52",
+      "size": 2152,
+      "title": "Reading list",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ReferenceDesk",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ReferenceDesk.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "492c06fe823acdd565a6a537ad2e14f3400fa896ce672b0fd05a01a629b29109",
+      "size": 2555,
+      "title": "Reference desk",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "SavedSites",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "SavedSites.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "9c3f2f76f2a30c42e5022d10399332f0ae1eb02a9e122aec5f067457fb05098a",
+      "size": 2316,
+      "title": "Bookmarks",
       "version": "1.0.0"
     },
     {
       "addonName": "Session",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
       "name": "Session.js",
       "optionalRequires": {},
       "permissions": [],
-      "provides": {
-        "session": "1.0.0"
-      },
-      "requires": {
-        "storage": "^1"
-      },
-      "sha256": "5060e8a6c16bbe37dd3efd6884bbc8cba47ce491391bb96df6c57e2b6e8361d0",
-      "size": 5340,
-      "title": "Session Service",
+      "provides": {},
+      "requires": {},
+      "sha256": "67cb3176bac6bcc35335f97e06af548ec9d71ef7ccbb034fb4d69c22ea3c96a3",
+      "size": 594,
+      "title": "Restore open pages",
       "version": "1.0.0"
     },
     {
-      "addonName": "Settings",
+      "addonName": "ShelfMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "ShelfMatches.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "635ed57ce6797a56358f23d60e0c88de317420b674257faefda20eba82613bb5",
+      "size": 2085,
+      "title": "Reading list suggestions",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "ShelfStore",
       "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "Settings.js",
+      "minAppVersion": "2.0.0",
+      "name": "ShelfStore.js",
       "optionalRequires": {},
       "permissions": [],
       "provides": {
-        "settings": "1.0.0"
+        "shelf": "1.0.0"
       },
       "requires": {
         "storage": "^1"
       },
-      "sha256": "114ffc240000187477050c37d3fa5ce2fd93b0b8e0d0d84a2a4a9f63e35d7058",
-      "size": 2829,
-      "title": "Settings Service",
+      "sha256": "7d6b68bd51f5f1e644c982a26fcc09a3c4922b413afd97da90577eee9da8e701",
+      "size": 1553,
+      "title": "Reading list service",
+      "version": "2.0.0"
+    },
+    {
+      "addonName": "SidebarShell",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "SidebarShell.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "bb6deb129ffd27cfb4c3220e5b82b7aab95c0c2a375fa5ee9741a1a82b128dd9",
+      "size": 32093,
+      "title": "Sidebar",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "SoundCards",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "SoundCards.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "a80a4f39ab954a93f3def8906d7c76dcacae7dcb9c43f4083aa539186a8e70c1",
+      "size": 1303,
+      "title": "Playing audio",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "SpaceSwitcher",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "SpaceSwitcher.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "10f8185ac964da022d9bf8ac7cc7307c70bc30e89f37d536187c94a3b754a2da",
+      "size": 4138,
+      "title": "Space switcher",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "SpaceTemplates",
+      "kind": "addon",
+      "minAppVersion": "2.0.0",
+      "name": "SpaceTemplates.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {
+        "spaces": "^1"
+      },
+      "sha256": "6d2b9866804fc1a7fb0ea0d569859329fb9109a213d84bba59c3ebf1a51ed908",
+      "size": 811,
+      "title": "Space templates",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Spaces",
+      "kind": "addon",
+      "minAppVersion": "2.0.0",
+      "name": "Spaces.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {
+        "spaces": "1.0.0"
+      },
+      "requires": {},
+      "sha256": "171af20cb927a226f86c30eb84685d4c2c3d6b71d13af350f20b32afe1739786",
+      "size": 2651,
+      "title": "Spaces",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "SplitView",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "SplitView.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "cfab3c27c7e34a6c4cbc01fd73cdb410103c825b92be2ba796777d0047649b62",
+      "size": 958,
+      "title": "Split view",
       "version": "1.0.0"
     },
     {
       "addonName": "Storage",
       "kind": "addon",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "Storage.js",
       "optionalRequires": {},
       "permissions": [
@@ -367,49 +913,113 @@
         "storage": "1.0.0"
       },
       "requires": {},
-      "sha256": "6f07928d0dc6473005e0d8de8228ce51ffe52f798b1d57b324e03728e4e5b88f",
-      "size": 31589,
+      "sha256": "6f8f7b655c11b13f17d102530a5617d96b1116bac3074442286b647fb85bdc01",
+      "size": 10186,
       "title": "SQLite Storage",
-      "version": "1.1.0"
+      "version": "2.0.0"
     },
     {
       "addonName": "Suggestions",
       "kind": "component",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "Suggestions.js",
       "optionalRequires": {},
       "permissions": [],
       "provides": {},
       "requires": {},
-      "sha256": "8fc5fbd4a8aa4ce9bbc81d837bbdffd0a83a608e892b5843de13582dfd52a82c",
-      "size": 10552,
+      "sha256": "104905599821233ac381acc2ddd6510998dd430b503f2892a9f988f5a9a2df1f",
+      "size": 2287,
       "title": "Address suggestions",
       "version": "1.0.0"
     },
     {
-      "addonName": "Tabs",
-      "kind": "addon",
-      "minAppVersion": "1.8.0",
-      "name": "Tabs.js",
-      "optionalRequires": {
-        "storage": "^1"
-      },
+      "addonName": "TabMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "TabMatches.js",
+      "optionalRequires": {},
       "permissions": [],
-      "provides": {
-        "tabs": "1.0.0"
-      },
-      "requires": {
-        "session": "^1"
-      },
-      "sha256": "430b88711cc6c5f15386d62d8ef59f90018092c355840496203e384d49bf0916",
-      "size": 2819,
-      "title": "Tabs Service",
+      "provides": {},
+      "requires": {},
+      "sha256": "9c0db3ebd39a2b3fa482a24a87ba52c152207d33859bdab4266d6bb4794d3117",
+      "size": 4682,
+      "title": "Open tabs suggestions",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "Tabs",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "Tabs.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "484d1578ec0c7355f12fe4d071478214e5fec7227d7b0cc7353344ccd0c1bbea",
+      "size": 1232,
+      "title": "Page order and shortcuts",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "TemporaryCards",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "TemporaryCards.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "e1b17a1f344b0c2ddc84866b723fef2d10e29d98032675bb27ea1c30e8d5d63a",
+      "size": 1200,
+      "title": "Temporary page cards",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "TemporaryPages",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "TemporaryPages.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "715fc4c6c45804ddb2f2348fab6a94b6bd741483b0af86f55248ecfcc241f9b2",
+      "size": 1215,
+      "title": "Temporary pages",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "TopbarShell",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "TopbarShell.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "3a3a4b84d7156fa2216c6efe0e54c36b057ce6a0f1301801dd1e00afccaad052",
+      "size": 32957,
+      "title": "Top Bar",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "UnitMatches",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "UnitMatches.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "1ce8b694bdd33e12cdd25b9924ed4867bdfcb5bbf4e4ddeecccc441d9c087b59",
+      "size": 1849,
+      "title": "Unit conversion",
       "version": "1.0.0"
     },
     {
       "addonName": "VideoDetector",
       "kind": "addon",
-      "minAppVersion": "1.8.0",
+      "minAppVersion": "2.0.0",
       "name": "VideoDetector.js",
       "optionalRequires": {},
       "permissions": [],
@@ -421,7 +1031,117 @@
       "size": 10273,
       "title": "Video Page Detector",
       "version": "1.0.0"
+    },
+    {
+      "addonName": "VisitList",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "VisitList.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "6f72c8578b7919a8dfda985c922907f838820435474a582e5a81fb06b71e0ea0",
+      "size": 1097,
+      "title": "Recent visits",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "WorkbenchShell",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "WorkbenchShell.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "aff359b8d3808764a7e83080cf4205a1f1d2e36b9165e1ee44d9e494535da152",
+      "size": 2393,
+      "title": "Workbench",
+      "version": "1.0.0"
+    },
+    {
+      "addonName": "WorkspacePicker",
+      "kind": "component",
+      "minAppVersion": "2.0.0",
+      "name": "WorkspacePicker.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {},
+      "sha256": "9098891feea18f38e57a2e516e00b7ff6edb8eb9ad7ad06d4d91d4ff355827ee",
+      "size": 1215,
+      "title": "Page layouts",
+      "version": "1.0.0"
     }
   ],
-  "schema": 1
+  "schema": 2,
+  "styles": [
+    {
+      "features": {},
+      "highlights": [
+        {
+          "icon": "sidebar.left",
+          "text": "Hover the left edge to open the sidebar"
+        },
+        {
+          "icon": "list.bullet",
+          "text": "Vertical tabs with room for long titles"
+        },
+        {
+          "icon": "sparkles",
+          "text": "Minimal chrome, so the page fills the window"
+        }
+      ],
+      "icon": "sidebar.left",
+      "id": "sidebar",
+      "layout": "SidebarShell.js",
+      "summary": "A sidebar that slides in from the left edge, with vertical tabs, a bookmark grid and an edge-to-edge page.",
+      "title": "Sidebar"
+    },
+    {
+      "features": {},
+      "highlights": [
+        {
+          "icon": "rectangle.topthird.inset.filled",
+          "text": "Horizontal tab strip"
+        },
+        {
+          "icon": "magnifyingglass",
+          "text": "Full-width address bar"
+        },
+        {
+          "icon": "bookmark",
+          "text": "Bookmarks bar under the toolbar"
+        }
+      ],
+      "icon": "rectangle.topthird.inset.filled",
+      "id": "topbar",
+      "layout": "TopbarShell.js",
+      "recommendedWhen": [
+        "tabs",
+        "bookmarks"
+      ],
+      "summary": "A tab strip, toolbar and bookmarks bar above the page that are always visible.",
+      "title": "Top Bar"
+    },
+    {
+      "features": {},
+      "highlights": [
+        {
+          "icon": "square.stack",
+          "text": "Arrange groups in the right rail"
+        },
+        {
+          "icon": "rectangle.3.group",
+          "text": "Combine with split view or the canvas"
+        }
+      ],
+      "icon": "sidebar.right",
+      "id": "workbench",
+      "layout": "WorkbenchShell.js",
+      "summary": "A flexible toolbar and a right-hand page list. Enable Page Stacks to group pages by name.",
+      "title": "Workbench"
+    }
+  ]
 }

@@ -1,7 +1,9 @@
 "use strict";
 
 const SECTIONS = [
-  "tabs",
+  "pages",
+  "platform",
+  "session",
   "bookmarks",
   "downloads",
   "history",
@@ -44,6 +46,22 @@ const codeString = (code) =>
 
 const makeSDK = (emit) =>
   Object.freeze({
+    services: Object.freeze({
+      request: (contract, method, payload, key) => emit("command", "requestService", { contract, method, payload, key }),
+    }),
+    pages: Object.freeze({
+      focus: (id) => emit("command", "focusPage", String(id)),
+      open: (url, background = false, metadata) => emit("command", "openPage", { url, background, metadata }),
+      openAddress: (address) => emit("openAddress", String(address)),
+      new: (address) => emit("command", "newPage", address),
+      close: (id) => emit("command", "closePage", id),
+      restore: (id) => emit("command", "restorePage", id),
+      move: (id, before) => emit("command", "movePage", { id, before }),
+      navigate: (id, url) => emit("command", "navigatePage", { id, url }),
+      mute: (id) => emit("command", "mutePage", id),
+      workspace: (name, active) => emit("command", "useWorkspace", active === undefined ? name ?? "" : { name: name ?? "", active }),
+      metadata: (id, value) => emit("command", "pageMetadata", { id, value }),
+    }),
     downloads: Object.freeze({
       open: (id) => emit("command", "openDownload", String(id)),
       reveal: (id) => emit("command", "revealDownload", String(id)),
@@ -58,20 +76,8 @@ const makeSDK = (emit) =>
       open: () => emit("command", "history"),
       refresh: (limit) => emit("command", "refreshHistory", limit == null ? undefined : Number(limit)),
     }),
-    tabs: Object.freeze({
-      new: (address) => emit("command", "newTab", address == null ? undefined : String(address)),
-      open: (address) => emit("openTab", String(address)),
-      close: (id) => emit("command", "closeTab", id == null ? undefined : String(id)),
-      reopen: () => emit("command", "reopenTab"),
-      select: (id) => emit("command", "selectTab", String(id)),
-      selectItem: (index) => emit("command", "selectItem", Number(index)),
-      move: (id, before) =>
-        emit("command", "moveTab", before == null ? { id: String(id) } : { id: String(id), before: String(before) }),
-      mute: (id) => emit("command", "muteTab", id == null ? undefined : String(id)),
-      bookmark: (id) => emit("command", "bookmarkTab", id == null ? undefined : String(id)),
-      unpin: (id) => emit("command", "unpinTab", String(id)),
-    }),
     bookmarks: Object.freeze({
+      save: (pageOrSite) => emit("command", "saveBookmark", pageOrSite),
       open: (id) => emit("command", "openBookmark", String(id)),
       edit: (id) => emit("command", "editBookmark", String(id)),
       copy: (id) => emit("command", "copyBookmark", String(id)),
@@ -103,11 +109,11 @@ const makeSDK = (emit) =>
       findPrevious: () => emit("command", "findPrevious"),
       clearFind: () => emit("command", "clearFind"),
       editAddress: () => emit("command", "editAddress"),
-      eval: (code, tabId) =>
+      eval: (code, pageId) =>
         emit(
           "command",
           "evalPage",
-          tabId == null ? { code: codeString(code) } : { code: codeString(code), tabId: String(tabId) }
+          pageId == null ? { code: codeString(code) } : { code: codeString(code), pageId: String(pageId) }
         ),
     }),
     profiles: Object.freeze({
@@ -207,15 +213,15 @@ const makeSDK = (emit) =>
     window: Object.freeze({
       customize: () => emit("command", "customize"),
       // No longer has an effect: Aria follows the system's appearance. Kept so older add-ons don't fail.
-      setAccent: (hex, tabId) =>
+      setAccent: (hex, pageId) =>
         emit(
           "command",
           "setAccent",
-          tabId == null
+          pageId == null
             ? hex == null
               ? null
               : String(hex)
-            : { color: hex == null ? null : String(hex), tabId: String(tabId) }
+            : { color: hex == null ? null : String(hex), pageId: String(pageId) }
         ),
     }),
     components: Object.freeze({
@@ -278,7 +284,7 @@ const api = {
   toggle: target("toggle"),
   run: (command, arg) => ({ kind: "command", target: String(command), arg }),
   set: (key, value) => ({ kind: "set", target: String(key), arg: value }),
-  openTab: (address) => ({ kind: "openTab", target: String(address) }),
+  openAddress: (address) => ({ kind: "openAddress", target: String(address) }),
   navigate: (address) => ({ kind: "navigate", target: String(address) }),
   defineComponent: (spec) => spec,
 };
@@ -378,7 +384,7 @@ function describePreview(preview) {
 function describe(spec) {
   const props = Object.entries(spec.props ?? {}).map(([name, p]) => ({ name, ...p }));
   const activate = spec.activate.map(({ test, ...rest }) => rest);
-  if (spec.uses != null && !Array.isArray(spec.uses)) throw Error('uses is a list, like ["tabs", "page"].');
+  if (spec.uses != null && !Array.isArray(spec.uses)) throw Error('uses is a list, like ["pages", "page"].');
   if (spec.local != null && typeof spec.local !== "object") throw Error("local is an object of starting values.");
   if (spec.presets != null && !Array.isArray(spec.presets)) throw Error("presets is a list of { title, props }.");
   return {
@@ -395,8 +401,11 @@ function describe(spec) {
     provides: describeProvides(spec.provides),
     roles: describeRoles(spec.roles),
     preview: describePreview(spec.preview),
+    hasArrangement: typeof spec.arrange === "function",
+    hasWorkspace: typeof spec.workspace === "function",
     hasItems: typeof spec.items === "function",
     select: specAction(spec.select, "select"),
+    drop: specAction(spec.drop, "drop"),
     key: specAction(spec.key, "key"),
     highlight: specAction(spec.highlight, "highlight"),
     on: specActions(spec.on, "on"),
@@ -609,7 +618,17 @@ onmessage = ({ data }) => {
         if (!Array.isArray(listed)) throw Error("items must return a list.");
         items = json(listed);
       }
-      postMessage({ value: JSON.stringify({ tree: rendered, conditions, items }) });
+      const workspace = typeof spec.workspace === "function" && state.pages?.workspace === spec.name
+        ? spec.workspace({ ...state.pages, all: state.pages.all.filter(page => !page.internal) }, local, Object.freeze({ ...data.props })) : undefined;
+      const arrangements = Object.create(null);
+      if (typeof spec.arrange === "function") {
+        for (const area of data.input?.$containers ?? []) {
+          const plan = spec.arrange(area.children, Object.freeze({ ...data.props }), state, local, Object.freeze(area));
+          if (!Array.isArray(plan)) throw Error("arrange must return child frames.");
+          arrangements[area.id] = plan;
+        }
+      }
+      postMessage({ value: JSON.stringify({ tree: rendered, conditions, items, workspace, arrangements }) });
     } else {
       let fn;
       if (data.path != null) {
@@ -640,7 +659,7 @@ onmessage = ({ data }) => {
         close: (name) => push("close", name),
         toggle: (name) => push("toggle", name),
         run: (command, arg) => push("command", command, arg),
-        openTab: (address) => push("openTab", address),
+        openAddress: (address) => push("openAddress", address),
         navigate: (address) => push("navigate", address),
         set: (key, value) => {
           if (key && typeof key === "object") {
@@ -659,7 +678,8 @@ onmessage = ({ data }) => {
         now,
         data.event === undefined ? null : data.event,
         Object.freeze({ ...(data.props ?? {}) }),
-        Object.freeze({ ...(data.input ?? {}) })
+        Object.freeze({ ...(data.input ?? {}) }),
+        data.keyItem ?? null
       );
       postMessage({ value: JSON.stringify(commands) });
     }

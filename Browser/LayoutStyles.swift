@@ -1,8 +1,6 @@
 import Foundation
 
-/// A starting window layout: a template that places every feature, and which of its nodes belong to
-/// each feature. Setup removes the nodes of features that weren't chosen and closes the gaps they leave.
-/// Read from `PanelDefaults/Styles/styles.json`.
+/// Discovery metadata is signed with the catalog. The layout tree comes from a shell add-on.
 struct LayoutStyle: Codable, Identifiable, Equatable, Sendable {
     struct Highlight: Codable, Equatable, Sendable {
         var icon: String
@@ -29,7 +27,7 @@ struct LayoutStyle: Codable, Identifiable, Equatable, Sendable {
     var title: String
     var summary: String
     var icon: String
-    /// The template's file name in `Styles/`.
+    /// Name of the downloadable shell component file.
     var layout: String
     var highlights: [Highlight]
     /// Feature id → ids of the template nodes that belong to it.
@@ -38,6 +36,9 @@ struct LayoutStyle: Codable, Identifiable, Equatable, Sendable {
     /// Setup recommends this style when every one of these features is chosen.
     var recommendedWhen: [String]?
 
+    static let recovery = LayoutStyle(id: "minimal", title: "Minimal", summary: "Address field and page.",
+                                      icon: "macwindow", layout: "", highlights: [], features: [:])
+
     /// The first style whose `recommendedWhen` the features satisfy, else the first style.
     static func recommended(in styles: [LayoutStyle], for features: Set<String>) -> LayoutStyle? {
         styles.first { style in
@@ -45,11 +46,6 @@ struct LayoutStyle: Codable, Identifiable, Equatable, Sendable {
             return wanted.allSatisfy(features.contains)
         } ?? styles.first
     }
-}
-
-struct LayoutStyleManifest: Codable, Sendable {
-    var schema: Int
-    var styles: [LayoutStyle]
 }
 
 enum LayoutComposer {

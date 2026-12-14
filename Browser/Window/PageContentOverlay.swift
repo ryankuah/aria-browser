@@ -7,7 +7,7 @@ struct PageContentOverlayLayer: View {
     let autofill: AutofillOverlay?
     let video: VideoOverlay?
     /// The tab showing in the window. Overlays from other tabs stay hidden.
-    let tabID: BrowserTab.ID?
+    let pageID: BrowserPage.ID?
     /// The web view's frame in the window.
     let webRect: CGRect
     /// How much the page is zoomed: CSS pixels to points.
@@ -15,7 +15,7 @@ struct PageContentOverlayLayer: View {
     let size: CGSize
     let environment: LayoutEnvironment
     let natural: (LayoutNode) -> CGSize
-    let onHover: (_ panel: String, _ isHovered: Bool) -> Void
+    let onHover: (_ anchor: PanelSettings.PageAnchor, _ isHovered: Bool) -> Void
 
     var body: some View {
         let videoPlaced = videoPlacement
@@ -41,12 +41,12 @@ struct PageContentOverlayLayer: View {
     }
 
     private var pageOverlayPlacements: [PageContentLayout.Placed] {
-        guard tabID != nil else { return [] }
+        guard pageID != nil else { return [] }
         return PageContentLayout.pageOverlays(document, page: webRect, window: size, natural: natural)
     }
 
     private var autofillPlacement: PageContentLayout.Placed? {
-        guard let autofill, autofill.tabID == tabID else { return nil }
+        guard let autofill, autofill.pageID == pageID else { return nil }
         let field = window(autofill.rect)
         guard field.intersects(webRect) else { return nil }
         return PageContentLayout.autofill(document, field: field, page: webRect, window: size,
@@ -54,7 +54,7 @@ struct PageContentOverlayLayer: View {
     }
 
     private var videoPlacement: PageContentLayout.Placed? {
-        guard let video, video.tabID == tabID else { return nil }
+        guard let video, video.pageID == pageID else { return nil }
         return PageContentLayout.video(document, video: window(video.rect), page: webRect, window: size, natural: natural)
     }
 
@@ -66,14 +66,14 @@ struct PageContentOverlayLayer: View {
 
     private func panel(_ placed: PageContentLayout.Placed) -> some View {
         let rect = placed.frames.frames[placed.panel.id] ?? .zero
-        let id = placed.panel.id
+        let anchor = PageContentLayout.anchor(of: placed.panel)
         var environment = self.environment
         environment.panelsDragWindow = false
         return PlacedNodeView(node: placed.panel, rect: CGRect(origin: .zero, size: rect.size), frames: placed.frames,
                               hidden: [], host: placed.panel.name, environment: environment, occludes: true)
             .frame(width: rect.width, height: rect.height)
             .contentShape(Rectangle())
-            .onHover { onHover(id, $0) }
+            .onHover { onHover(anchor, $0) }
             .offset(x: rect.minX, y: rect.minY)
     }
 }

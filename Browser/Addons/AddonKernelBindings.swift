@@ -1,6 +1,7 @@
 import Foundation
 import LocalAuthentication
 import Security
+import CryptoKit
 import SQLite3
 
 /// Profile-scoped SQLite connection manager exposed to add-ons with `"sqlite"` permission.
@@ -37,6 +38,7 @@ private final class KernelSQLiteHandle: @unchecked Sendable {
 
 final class KernelSQLiteStore: @unchecked Sendable {
     private static let deniedSecretTables: Set<String> = [
+        "credential_import", "sessions",
         "login_credentials",
         "passkeys",
         "password_never_save",
@@ -85,9 +87,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
 
         if trimmed == "browser" {
             // Ensure base schema & WAL mode exist before any add-on queries browser.sqlite.
-            if let initDB = try? BrowserDatabase.open(at: currentBrowserDB) {
-                initDB.close()
-            }
+            try BrowserDatabase.open(at: currentBrowserDB).close()
             targetURL = currentBrowserDB
         } else {
             let safeName = trimmed
@@ -124,7 +124,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
         }
 
         // Install strict authorizer AFTER pragma configuration.
-        sqlite3_set_authorizer(db, { _, actionCode, arg1, arg2, dbName, _ in
+        sqlite3_set_authorizer(db, { browser, actionCode, arg1, arg2, dbName, _ in
             if let dbName {
                 let dbString = String(cString: dbName).lowercased()
                 if !dbString.isEmpty && dbString != "main" && dbString != "temp" {
@@ -142,7 +142,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
             case SQLITE_ATTACH, SQLITE_DETACH:
                 return SQLITE_DENY
             case SQLITE_PRAGMA:
-                if let target1, KernelSQLiteStore.allowedReadPragmas.contains(target1) {
+                if let target1, KernelSQLiteStore.allowedReadPragmas.contains(target1), target1 != "user_version" || target2 == nil {
                     return SQLITE_OK
                 }
                 return SQLITE_DENY
@@ -151,7 +151,11 @@ final class KernelSQLiteStore: @unchecked Sendable {
                  SQLITE_CREATE_INDEX, SQLITE_DROP_INDEX, SQLITE_REINDEX,
                  SQLITE_CREATE_TRIGGER, SQLITE_DROP_TRIGGER,
                  SQLITE_CREATE_VIEW, SQLITE_DROP_VIEW:
-                if touchesSecretTable() {
+                if browser != nil, actionCode != SQLITE_READ {
+                    let tables = [target1, target2].compactMap { $0 }
+                    if tables.contains(where: { $0 != "addon_kv" && BrowserDatabase.sdkProtectedCoreTables.contains($0) }) { return SQLITE_DENY }
+                }
+                if browser != nil && touchesSecretTable() {
                     return SQLITE_DENY
                 }
                 return SQLITE_OK
@@ -165,7 +169,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
             default:
                 return SQLITE_DENY
             }
-        }, nil)
+        }, trimmed == "browser" ? UnsafeMutableRawPointer(db) : nil)
 
         lock.lock()
         nextHandleID &+= 1
@@ -572,23 +576,18 @@ final class KernelNetworkClient: @unchecked Sendable {
     }
 }
 
-/// Kernel crypto, owner verification (Touch ID / macOS login password), and legacy ciphertext migration
-/// exposed ONLY to add-ons with `"secrets"` permission. Plaintext secrets stay inside Swift; add-ons
-/// store and sync opaque AES-256-GCM ciphertext blobs sealed with the profile's Keychain key.
+/// Profile-scoped crypto utilities. Browser credentials stay in the native vault.
 final class KernelSecretsVault: @unchecked Sendable {
     private let lock = NSLock()
     private var profileID: String
-    private var browserDatabaseURL: URL
 
-    init(profileID: String, browserDatabaseURL: URL) {
+    init(profileID: String) {
         self.profileID = profileID
-        self.browserDatabaseURL = browserDatabaseURL
     }
 
-    func updateProfile(profileID: String, browserDatabaseURL: URL) {
+    func updateProfile(profileID: String) {
         lock.lock()
         self.profileID = profileID
-        self.browserDatabaseURL = browserDatabaseURL
         lock.unlock()
     }
 
@@ -598,16 +597,19 @@ final class KernelSecretsVault: @unchecked Sendable {
         return profileID
     }
 
-    func sealString(_ plaintext: String) throws -> String {
-        let sealed = try BrowserSecretBox.seal(plaintext, profileID: currentProfileID())
+    func sealString(_ plaintext: String, owner: String) throws -> String {
+        let key = try BrowserSecretBox.addonKey(profileID: currentProfileID(), owner: owner)
+        guard let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key).combined else { throw BrowserSecretBox.Failure.unreadable }
         return sealed.base64EncodedString()
     }
 
-    func openString(_ sealedBase64: String) throws -> String {
-        guard let data = Data(base64Encoded: sealedBase64) else {
+    func openString(_ sealedBase64: String, owner: String) throws -> String {
+        let key = try BrowserSecretBox.addonKey(profileID: currentProfileID(), owner: owner)
+        guard let data = Data(base64Encoded: sealedBase64),
+              let text = String(data: try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key), encoding: .utf8) else {
             throw BrowserSecretBox.Failure.unreadable
         }
-        return try BrowserSecretBox.openString(data, profileID: currentProfileID())
+        return text
     }
 
     func randomBytesBase64URL(count: Int) throws -> String {
@@ -627,74 +629,5 @@ final class KernelSecretsVault: @unchecked Sendable {
         let context = LAContext()
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
         return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
-    }
-
-    /// Exports already-sealed login rows from legacy `browser.sqlite` `login_credentials` without decrypting them.
-    func exportLegacySealedLogins() -> [AnyJSON] {
-        lock.lock()
-        let dbURL = browserDatabaseURL
-        lock.unlock()
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? BrowserDatabase.open(at: dbURL) else {
-            return []
-        }
-        defer { db.close() }
-        guard let credentials = try? db.loadLoginCredentials() else { return [] }
-        return credentials.compactMap { item in
-            guard let sealed = try? db.passwordSecret(credentialID: item.id) else { return nil }
-            return .object([
-                "id": .string(item.id.uuidString),
-                "origin": .string(item.normalizedOrigin),
-                "scheme": .string(item.scheme),
-                "host": .string(item.host),
-                "port": item.port.map { .number(Double($0)) } ?? .null,
-                "username": .string(item.username),
-                "usernameFieldName": item.usernameFieldName.map(AnyJSON.string) ?? .null,
-                "passwordFieldName": item.passwordFieldName.map(AnyJSON.string) ?? .null,
-                "sealedPassword": .string(sealed.base64EncodedString()),
-                "createdAt": .number(item.createdAt.timeIntervalSince1970),
-                "updatedAt": .number(item.updatedAt.timeIntervalSince1970),
-                "lastUsedAt": item.lastUsedAt.map { .number($0.timeIntervalSince1970) } ?? .null,
-            ])
-        }
-    }
-
-    func exportLegacyNeverSaveOrigins() -> [String] {
-        lock.lock()
-        let dbURL = browserDatabaseURL
-        lock.unlock()
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? BrowserDatabase.open(at: dbURL) else {
-            return []
-        }
-        defer { db.close() }
-        return (try? db.loadNeverSaveOrigins()) ?? []
-    }
-
-    /// Exports already-sealed passkeys from legacy `browser.sqlite` `passkeys` without decrypting private keys.
-    func exportLegacySealedPasskeys() -> [AnyJSON] {
-        lock.lock()
-        let dbURL = browserDatabaseURL
-        lock.unlock()
-        guard FileManager.default.fileExists(atPath: dbURL.path),
-              let db = try? BrowserDatabase.open(at: dbURL) else {
-            return []
-        }
-        defer { db.close() }
-        guard let passkeys = try? db.loadPasskeys() else { return [] }
-        return passkeys.compactMap { pk in
-            guard let sealed = try? db.passkeyPrivateKey(id: pk.id) else { return nil }
-            return .object([
-                "id": .string(pk.id),
-                "rpId": .string(pk.rpID),
-                "userHandleBase64": .string(pk.userHandle.base64EncodedString()),
-                "userName": .string(pk.userName),
-                "displayName": .string(pk.displayName),
-                "sealedPrivateKey": .string(sealed.base64EncodedString()),
-                "signCount": .number(Double(pk.signCount)),
-                "createdAt": .number(pk.createdAt.timeIntervalSince1970),
-                "lastUsedAt": pk.lastUsedAt.map { .number($0.timeIntervalSince1970) } ?? .null,
-            ])
-        }
     }
 }

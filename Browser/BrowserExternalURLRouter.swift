@@ -71,6 +71,10 @@ final class BrowserExternalURLRouter: ObservableObject {
         return registration.id
     }
 
+    func flushSessions() async {
+        for browser in registrations.compactMap(\.browser) { await browser.flushSession() }
+    }
+
     func unregister(id: UUID?) {
         guard let id else {
             return

@@ -66,32 +66,36 @@ final class BrowserDatabase {
     }
 
     func loadSession(sessionID: String = BrowserDatabase.defaultSessionID) throws -> StoredBrowserSession? {
-        let selectedTabID = try loadSelectedTabID(sessionID: sessionID)
-        let tabs = try loadTabs(sessionID: sessionID)
+        let focusedPageID = try loadSelectedPageID(sessionID: sessionID)
+        let tabs = try loadPages(sessionID: sessionID)
 
-        guard selectedTabID != nil || !tabs.isEmpty else {
+        guard focusedPageID != nil || !tabs.isEmpty else {
             return nil
         }
 
-        return StoredBrowserSession(selectedTabID: selectedTabID, tabs: tabs)
+        return StoredBrowserSession(focusedPageID: focusedPageID, pages: tabs)
     }
 
-    func saveSession(sessionID: String = BrowserDatabase.defaultSessionID, tabs: [BrowserTabSnapshot], selectedTabID: UUID?) throws {
+    func saveSession(sessionID: String = BrowserDatabase.defaultSessionID, tabs: [BrowserPageSnapshot], focusedPageID: UUID?,
+                     presentation: AnyJSON, replacing previous: String? = nil) throws {
         try transaction {
+            if let previous, previous != sessionID { try removeSessionRows(previous) }
             let now = Date().timeIntervalSince1970
 
             try withStatement(
                 """
-                INSERT INTO sessions (id, selected_tab_id, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO sessions (id, selected_tab_id, updated_at, presentation)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     selected_tab_id = excluded.selected_tab_id,
+                    presentation = excluded.presentation,
                     updated_at = excluded.updated_at
                 """
             ) { statement in
                 try statement.bind(sessionID, at: 1)
-                try statement.bind(selectedTabID?.uuidString, at: 2)
+                try statement.bind(focusedPageID?.uuidString, at: 2)
                 try statement.bind(now, at: 3)
+                try statement.bind(presentation.jsonString(), at: 4)
                 try statement.stepDone()
             }
 
@@ -123,7 +127,7 @@ final class BrowserDatabase {
         }
     }
 
-    func recordHistoryVisit(url: URL, title: String, tabID: UUID?, journeyID: UUID?, parentVisitID: Int64?) throws -> Int64 {
+    func recordHistoryVisit(url: URL, title: String, pageID: UUID?, journeyID: UUID?, parentVisitID: Int64?) throws -> Int64 {
         var historyVisitID: Int64 = 0
 
         try transaction {
@@ -131,7 +135,7 @@ final class BrowserDatabase {
             let origin = BrowserNavigation.originKey(for: url)
             let resolvedParentVisitID = try resolvedHistoryParentVisitID(
                 parentVisitID,
-                tabID: tabID,
+                pageID: pageID,
                 journeyID: journeyID
             )
             try withStatement(
@@ -142,7 +146,7 @@ final class BrowserDatabase {
             ) { statement in
                 try statement.bind(url.absoluteString, at: 1)
                 try statement.bind(title, at: 2)
-                try statement.bind(tabID?.uuidString, at: 3)
+                try statement.bind(pageID?.uuidString, at: 3)
                 try statement.bind(visitedAt, at: 4)
                 try statement.bind(origin, at: 5)
                 try statement.bind(journeyID?.uuidString, at: 6)
@@ -156,7 +160,7 @@ final class BrowserDatabase {
         return historyVisitID
     }
 
-    private func resolvedHistoryParentVisitID(_ parentVisitID: Int64?, tabID: UUID?, journeyID: UUID?) throws -> Int64? {
+    private func resolvedHistoryParentVisitID(_ parentVisitID: Int64?, pageID: UUID?, journeyID: UUID?) throws -> Int64? {
         guard let journeyID else {
             return nil
         }
@@ -166,11 +170,11 @@ final class BrowserDatabase {
             return parentVisitID
         }
 
-        guard let tabID else {
+        guard let pageID else {
             return nil
         }
 
-        return try latestHistoryVisitID(tabID: tabID, journeyID: journeyID)
+        return try latestHistoryVisitID(pageID: pageID, journeyID: journeyID)
     }
 
     private func isHistoryParentVisitID(_ parentVisitID: Int64, in journeyID: UUID) throws -> Bool {
@@ -189,7 +193,7 @@ final class BrowserDatabase {
         }
     }
 
-    private func latestHistoryVisitID(tabID: UUID, journeyID: UUID) throws -> Int64? {
+    private func latestHistoryVisitID(pageID: UUID, journeyID: UUID) throws -> Int64? {
         return try withStatement(
             """
             SELECT id
@@ -200,7 +204,7 @@ final class BrowserDatabase {
             LIMIT 1
             """
         ) { statement in
-            try statement.bind(tabID.uuidString, at: 1)
+            try statement.bind(pageID.uuidString, at: 1)
             try statement.bind(journeyID.uuidString, at: 2)
             return try statement.step() == SQLite.row ? statement.int64(at: 0) : nil
         }
@@ -476,7 +480,7 @@ final class BrowserDatabase {
             FROM sqlite_master
             WHERE type = 'table'
               AND name NOT LIKE 'sqlite_%'
-              AND name NOT IN ('login_credentials', 'passkeys', 'password_never_save')
+              AND name NOT IN ('login_credentials', 'passkeys', 'password_never_save', 'credential_import')
             ORDER BY name ASC
             """
         ) { statement in
@@ -510,7 +514,8 @@ final class BrowserDatabase {
         return tables
     }
 
-    private static let sdkProtectedCoreTables: Set<String> = [
+    static let sdkProtectedCoreTables: Set<String> = [
+        "credential_import", "bookmarks",
         "sessions",
         "tabs",
         "history_visits",
@@ -528,7 +533,7 @@ final class BrowserDatabase {
     ]
 
     /// Tables holding secrets or isolated per-addon storage, hidden from raw SDK SQL queries.
-    static let sdkHiddenTables: Set<String> = ["login_credentials", "passkeys", "password_never_save", "addon_kv"]
+    static let sdkHiddenTables: Set<String> = ["login_credentials", "passkeys", "password_never_save", "credential_import", "addon_kv", "sessions"]
 
     private func sdkReadConnection() throws -> OpaquePointer {
         if let sdkReadDB {
@@ -537,7 +542,7 @@ final class BrowserDatabase {
         let connection = try Self.open(url, flags: SQLite.openReadOnly | SQLite.openFullMutex,
                                        failure: "Unable to open read-only SDK database connection.")
         sqlite3_busy_timeout(connection, 5_000)
-        sqlite3_set_authorizer(connection, { _, actionCode, arg1, _, dbName, _ in
+        sqlite3_set_authorizer(connection, { _, actionCode, arg1, arg2, dbName, _ in
             if let dbName {
                 let db = String(cString: dbName).lowercased()
                 if db != "main" && db != "temp" {
@@ -570,27 +575,27 @@ final class BrowserDatabase {
         let connection = try Self.open(url, flags: SQLite.openReadWrite | SQLite.openFullMutex,
                                        failure: "Unable to open SDK database connection.")
         sqlite3_busy_timeout(connection, 5_000)
-        sqlite3_set_authorizer(connection, { _, actionCode, arg1, _, dbName, _ in
+        sqlite3_set_authorizer(connection, { _, actionCode, arg1, arg2, dbName, _ in
             if let dbName {
                 let db = String(cString: dbName).lowercased()
                 if db != "main" && db != "temp" {
                     return SQLITE_DENY
                 }
             }
-            let targetTable = arg1.map { String(cString: $0).lowercased() }
+            let targetPagele = arg1.map { String(cString: $0).lowercased() }
             switch actionCode {
             case SQLITE_ATTACH, SQLITE_DETACH, SQLITE_PRAGMA,
                  SQLITE_CREATE_VTABLE, SQLITE_DROP_VTABLE, SQLITE_REINDEX, SQLITE_ANALYZE:
                 return SQLITE_DENY
             case SQLITE_READ:
-                if let targetTable, BrowserDatabase.sdkHiddenTables.contains(targetTable) {
+                if let targetPagele, BrowserDatabase.sdkHiddenTables.contains(targetPagele) {
                     return SQLITE_DENY
                 }
                 return SQLITE_OK
             case SQLITE_INSERT, SQLITE_UPDATE, SQLITE_DELETE,
                  SQLITE_DROP_TABLE, SQLITE_ALTER_TABLE, SQLITE_CREATE_TABLE,
                  SQLITE_CREATE_TRIGGER, SQLITE_DROP_TRIGGER, SQLITE_CREATE_INDEX, SQLITE_DROP_INDEX:
-                if let targetTable, BrowserDatabase.sdkProtectedCoreTables.contains(targetTable) {
+                if [targetPagele, arg2.map { String(cString: $0).lowercased() }].compactMap({ $0 }).contains(where: BrowserDatabase.sdkProtectedCoreTables.contains) {
                     return SQLITE_DENY
                 }
                 return SQLITE_OK
@@ -922,31 +927,33 @@ final class BrowserDatabase {
 
     /// Saves a passkey, replacing any this site made before for the same account, as WebAuthn asks.
     func savePasskey(_ passkey: StoredPasskey, sealedPrivateKey: Data) throws {
-        try transaction {
-            try withStatement("DELETE FROM passkeys WHERE rp_id = ? AND user_handle = ?") { statement in
-                try statement.bind(passkey.rpID, at: 1)
-                try statement.bind(passkey.userHandle, at: 2)
-                try statement.stepDone()
-            }
-            try withStatement(
-                """
-                INSERT OR REPLACE INTO passkeys (
-                    id, rp_id, user_handle, user_name, display_name, private_key, sign_count, created_at, last_used_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """
-            ) { statement in
-                try statement.bind(passkey.id, at: 1)
-                try statement.bind(passkey.rpID, at: 2)
-                try statement.bind(passkey.userHandle, at: 3)
-                try statement.bind(passkey.userName, at: 4)
-                try statement.bind(passkey.displayName, at: 5)
-                try statement.bind(sealedPrivateKey, at: 6)
-                try statement.bind(Int64(passkey.signCount), at: 7)
-                try statement.bind(passkey.createdAt.timeIntervalSince1970, at: 8)
-                try statement.bind(passkey.lastUsedAt?.timeIntervalSince1970, at: 9)
-                try statement.stepDone()
-            }
+        try transaction { try upsertPasskey(passkey, sealedPrivateKey: sealedPrivateKey) }
+    }
+
+    private func upsertPasskey(_ passkey: StoredPasskey, sealedPrivateKey: Data) throws {
+        try withStatement("DELETE FROM passkeys WHERE rp_id = ? AND user_handle = ?") { statement in
+            try statement.bind(passkey.rpID, at: 1)
+            try statement.bind(passkey.userHandle, at: 2)
+            try statement.stepDone()
+        }
+        try withStatement(
+            """
+            INSERT OR REPLACE INTO passkeys (
+                id, rp_id, user_handle, user_name, display_name, private_key, sign_count, created_at, last_used_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        ) { statement in
+            try statement.bind(passkey.id, at: 1)
+            try statement.bind(passkey.rpID, at: 2)
+            try statement.bind(passkey.userHandle, at: 3)
+            try statement.bind(passkey.userName, at: 4)
+            try statement.bind(passkey.displayName, at: 5)
+            try statement.bind(sealedPrivateKey, at: 6)
+            try statement.bind(Int64(passkey.signCount), at: 7)
+            try statement.bind(passkey.createdAt.timeIntervalSince1970, at: 8)
+            try statement.bind(passkey.lastUsedAt?.timeIntervalSince1970, at: 9)
+            try statement.stepDone()
         }
     }
 
@@ -1503,6 +1510,94 @@ final class BrowserDatabase {
                 try execute("PRAGMA user_version = 14")
             }
         }
+        if version < 15 {
+            try transaction {
+                guard try userVersion() < 15 else { return }
+                try execute("ALTER TABLE sessions ADD COLUMN presentation TEXT")
+                try execute("UPDATE sessions SET presentation = (SELECT value FROM addon_kv WHERE namespace = '$aria.pages' AND key = sessions.id)")
+                try execute("DELETE FROM addon_kv WHERE namespace = '$aria.pages'")
+                try execute("CREATE TABLE credential_import (id INTEGER PRIMARY KEY, collection TEXT, payload TEXT)")
+                try execute("PRAGMA user_version = 15")
+            }
+        }
+        // An add-on's data cannot be a prerequisite for opening the native profile.
+        if version < 15 { stagePreviousVault() }
+    }
+
+    func loadPresentation(sessionID: String) throws -> AnyJSON? {
+        try withStatement("SELECT presentation FROM sessions WHERE id = ?") { stmt in
+            try stmt.bind(sessionID, at: 1)
+            guard try stmt.step() == SQLite.row, let json = stmt.text(at: 0) else { return nil }
+            return try? JSONDecoder().decode(AnyJSON.self, from: Data(json.utf8))
+        }
+    }
+
+    /// Only quarantine old local documents. Their contents and migration flags are untrusted.
+    /// No legacy row can automatically delete, replace or enter the native vault.
+    private func stagePreviousVault() {
+        do {
+            try transaction {
+                guard try withStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='addon_documents'",
+                                        { try $0.step() == SQLite.row }) else { return }
+                let filter = "collection IN ('sealed_logins','sealed_passkeys','password_never_save')"
+                try execute("INSERT INTO credential_import (collection, payload) SELECT collection, data FROM addon_documents WHERE " + filter)
+                try execute("DELETE FROM addon_documents WHERE " + filter)
+            }
+        } catch {
+            NSLog("Previous password data could not be staged. Original records retained.")
+        }
+    }
+
+    func pendingImports() throws -> [CredentialImport] {
+        try withStatement("SELECT id, collection, payload FROM credential_import") { statement in
+            var result: [CredentialImport] = []
+            while try statement.step() == SQLite.row {
+                let json = Data((statement.text(at: 2) ?? "").utf8)
+                let row = try? JSONDecoder().decode(AnyJSON.self, from: json)
+                result.append(CredentialImport(id: statement.int64(at: 0), collection: statement.text(at: 1) ?? "", row: row))
+            }
+            return result
+        }
+    }
+
+    /// Only the authenticated native review UI calls this. Read the row again and
+    /// reject identity changes and conflicts rather than replacing live credentials.
+    func reviewImport(_ item: CredentialImport, include: Bool) throws {
+        let invalid = BrowserDatabaseError.sqliteFailure("This record is invalid or conflicts with a saved credential.")
+        try transaction {
+            guard let entry = try pendingImports().first(where: { $0.id == item.id }), item == entry else { throw invalid }
+            if include {
+                guard let row = item.row, let site = item.site else { throw invalid }
+                let created = Date(timeIntervalSince1970: row["createdAt"]?.number ?? 0)
+                let used = row["lastUsedAt"]?.number.map(Date.init(timeIntervalSince1970:))
+                switch item.collection {
+                case "sealed_logins":
+                    guard let origin = URL(string: site), let host = origin.host, let scheme = origin.scheme,
+                          let sealed = row["sealedPassword"]?.string.flatMap({ Data(base64Encoded: $0) }), !sealed.isEmpty,
+                          try !loadLoginCredentials(forOrigin: site).contains(where: { $0.username == item.account }) else { throw invalid }
+                    let login = StoredLoginCredential(id: UUID(), origin: site, scheme: scheme, host: host, port: origin.port,
+                        username: item.account, usernameFieldName: row["usernameFieldName"]?.string,
+                        passwordFieldName: row["passwordFieldName"]?.string,
+                        createdAt: created, updatedAt: Date(timeIntervalSince1970: row["updatedAt"]?.number ?? 0), lastUsedAt: used)
+                    try upsertLogin(login, sealed: sealed)
+                case "sealed_passkeys":
+                    guard let id = row["id"]?.string, !id.isEmpty,
+                          let handle = row["userHandleBase64"]?.string.flatMap({ Data(base64Encoded: $0) }),
+                          let sealed = row["sealedPrivateKey"]?.string.flatMap({ Data(base64Encoded: $0) }), !sealed.isEmpty,
+                          try !loadPasskeys().contains(where: { $0.id == id || ($0.rpID == site && $0.userHandle == handle) }) else { throw invalid }
+                    let key = StoredPasskey(id: id, rpID: site, userHandle: handle, userName: item.account,
+                        displayName: row["displayName"]?.string ?? "", signCount: row["signCount"]?.number.flatMap(UInt32.init(exactly:)) ?? 0,
+                        createdAt: created, lastUsedAt: used)
+                    try upsertPasskey(key, sealedPrivateKey: sealed)
+                case "password_never_save": try setNeverSave(origin: site, true)
+                default: throw invalid
+                }
+            }
+            try withStatement("DELETE FROM credential_import WHERE id = ?") {
+                try $0.bind(item.id, at: 1)
+                try $0.stepDone()
+            }
+        }
     }
 
     private func createAutocompleteFrequencyTables() throws {
@@ -1667,17 +1762,17 @@ final class BrowserDatabase {
     }
 
     /// Removes a window session and its tabs.
-    func deleteSession(sessionID: String) throws {
-        try transaction {
-            try withStatement("DELETE FROM tabs WHERE session_id = ?") { statement in
-                try statement.bind(sessionID, at: 1)
-                try statement.stepDone()
-            }
-            try withStatement("DELETE FROM sessions WHERE id = ?") { statement in
-                try statement.bind(sessionID, at: 1)
+    private func removeSessionRows(_ id: String) throws {
+        for query in ["DELETE FROM tabs WHERE session_id = ?", "DELETE FROM sessions WHERE id = ?"] {
+            try withStatement(query) { statement in
+                try statement.bind(id, at: 1)
                 try statement.stepDone()
             }
         }
+    }
+
+    func deleteSession(sessionID: String) throws {
+        try transaction { try removeSessionRows(sessionID) }
     }
 
     /// Removes every session not in `keeping`, such as rows left by secondary windows after a crash.
@@ -1695,12 +1790,12 @@ final class BrowserDatabase {
         guard !staleIDs.isEmpty else { return }
         try transaction {
             for id in staleIDs {
-                try deleteSession(sessionID: id)
+                try removeSessionRows(id)
             }
         }
     }
 
-    private func loadSelectedTabID(sessionID: String) throws -> UUID? {
+    private func loadSelectedPageID(sessionID: String) throws -> UUID? {
         try withStatement("SELECT selected_tab_id FROM sessions WHERE id = ?") { statement in
             try statement.bind(sessionID, at: 1)
 
@@ -1716,7 +1811,7 @@ final class BrowserDatabase {
         }
     }
 
-    private func loadTabs(sessionID: String) throws -> [StoredBrowserTab] {
+    private func loadPages(sessionID: String) throws -> [StoredBrowserPage] {
         let tabRows = try withStatement(
             """
             SELECT id, position, title, url
@@ -1749,12 +1844,12 @@ final class BrowserDatabase {
         let origins = Set(tabRows.compactMap { $0.url.flatMap(BrowserNavigation.originKey(for:)) })
         let faviconsByOrigin = try loadFavicons(forOrigins: origins)
 
-        var tabs: [StoredBrowserTab] = []
-        tabs.reserveCapacity(tabRows.count)
+        var pages: [StoredBrowserPage] = []
+        pages.reserveCapacity(tabRows.count)
         for row in tabRows {
             let origin = row.url.flatMap(BrowserNavigation.originKey(for:))
-            tabs.append(
-                StoredBrowserTab(
+            pages.append(
+                StoredBrowserPage(
                     id: row.id,
                     position: row.position,
                     title: row.title,
@@ -1764,7 +1859,7 @@ final class BrowserDatabase {
             )
         }
 
-        return tabs
+        return pages
     }
 
     private func faviconData(for url: URL?) throws -> Data? {

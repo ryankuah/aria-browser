@@ -47,32 +47,11 @@ declare const prop: {
 /** A token for favicon(): a tab's, a bookmark's, or a history entry's. */
 type FaviconToken = string;
 
-interface Tab {
-  readonly id: string;
-  readonly title: string;
-  readonly url: string;
-  readonly host: string;
-  readonly subtitle: string;
-  readonly isActive: boolean;
-  readonly isLoading: boolean;
-  /** Playing sound. */
-  readonly isAudible: boolean;
-  readonly isMuted: boolean;
-  readonly isBookmarked: boolean;
-  readonly favicon: FaviconToken;
-}
-
-/** A bookmark. Opening one gives it a tab of its own, which isn't in `tabs`. */
 interface Bookmark {
   readonly id: string;
   readonly title: string;
   readonly url: string;
   readonly host: string;
-  /** Its tab, while it has one open. */
-  readonly tabId: string | null;
-  readonly isOpen: boolean;
-  /** Its tab is the active one. */
-  readonly isActive: boolean;
   readonly favicon: FaviconToken;
 }
 
@@ -125,14 +104,14 @@ interface PageState {
 /** Shared state for address editing across address fields and suggestions. */
 interface AddressState {
   readonly editing: boolean;
-  readonly mode: "navigate" | "newTab";
+  readonly mode: "navigate" | "new";
   /** What the address field shows: what was typed, or text an add-on previews with `address.preview`. */
   readonly text: string;
   /** What was typed. Lists that filter by the address read this, so a preview doesn't change their rows. */
   readonly query: string;
   readonly focus: number;
   /** The tab that was active when editing started, or null. */
-  readonly tabId: string | null;
+  readonly pageId: string | null;
 }
 
 interface Option {
@@ -290,15 +269,55 @@ interface PasswordsState {
 }
 
 /** The parts of the state a component names in `uses` to read them. */
-type StateSection = "address" | "inputs" | "tabs" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "profiles" | "db" | "passwords" | "console" | "notices";
+type StateSection = "pages" | "address" | "inputs" | "platform" | "session" | "bookmarks" | "downloads" | "history" | "page" | "settings" | "profiles" | "db" | "passwords" | "console" | "notices";
 
 /**
  * What render, when() rules and functions can read. The first group is always
  * there. The rest only when the component lists it in `uses`, so components
  * redraw only when what they read changes; reading one that isn't listed throws.
  */
+interface BrowserPage {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly internal: boolean;
+  readonly subtitle: string;
+  readonly title: string;
+  readonly url: string;
+  readonly host: string | null;
+  readonly favicon: FaviconToken;
+  readonly focused: boolean;
+  readonly visible: boolean;
+  readonly isLoading: boolean;
+  readonly isAudible: boolean;
+  readonly isMuted: boolean;
+}
+interface PagesState {
+  /** Live web pages in this window, including bookmarked pages. */
+  readonly all: readonly BrowserPage[];
+  readonly visible: readonly string[];
+  readonly channels: Readonly<Record<string, Readonly<Record<string, JSONData>>>>;
+  readonly focused: string | null;
+  readonly workspace: string | null;
+  readonly workspaces: readonly { name: string; title: string; icon: string }[];
+  /** Scoped to this component and restored with the page. Up to 16 KiB per page and 256 KiB per component. */
+  readonly metadata: Readonly<Record<string, JSONData>>;
+}
+type LinkRules = Partial<Record<string, "source" | "foreground" | "background" | "adjacent">>;
+interface WorkspacePlan {
+  /** Normalized fractions of the page area. Include the focused page exactly once. */
+  panes: readonly { id: string; x: number; y: number; width: number; height: number; movable?: boolean }[];
+  links?: LinkRules;
+  /** Specific pane to receive links with the adjacent disposition. */
+  adjacent?: string;
+}
 interface BrowserState {
-  readonly tabCount: number;
+  /** Requires uses: ["pages"]. */
+  readonly pages: PagesState;
+  readonly pageCount: number;
+  readonly session: { recent: readonly {id: string; url: string | null; title: string; position: number}[] };
+  readonly platform: { version: number; contracts: Record<string, ServiceDescription>; sections: string[]; events: string[];
+    hooks: Record<string, string[]>; routing: Record<string, string>; providers: Record<string, string>;
+    components: Record<string, JSONData>[]; services: Record<string, JSONData>[] };
   readonly activeDownloadCount: number;
   /** There is an active tab. */
   readonly hasPage: boolean;
@@ -317,8 +336,6 @@ interface BrowserState {
   readonly address: AddressState;
   /** What's typed into Fields set up as named inputs, by name. Needs uses: ["inputs"]. */
   readonly inputs: Readonly<Record<string, string>>;
-  /** Open tabs, in order. Needs uses: ["tabs"]. */
-  readonly tabs: readonly Tab[];
   /** Needs uses: ["bookmarks"]. */
   readonly bookmarks: readonly Bookmark[];
   /** Newest first. Needs uses: ["downloads"]. */
@@ -357,15 +374,9 @@ type Local = { readonly [key: string]: JSONData };
  * Page: back, forward, reload (stops while loading), stop, retry, zoomIn, zoomOut,
  *   resetZoom, copyLink, copy (text), togglePermission ("camera" | "microphone"),
  *   find ({ query, backwards } or the query), findNext, findPrevious, clearFind,
- *   evalPage ({ code, tabId? } or code string; interactive actions only).
- * Tabs: newTab (an address, or nothing for a blank tab), closeTab (id, or the active tab),
- *   reopenTab, selectTab (id), selectItem (1 to 9: bookmarks, then tabs),
- *   moveTab ({ id, before }), muteTab (id), bookmarkTab (id), unpinTab (id).
- * Profiles: switchProfile (id), openProfiles.
- * Database: refreshDatabase, queryDatabase ({ id, sql, params?, limit? }),
- *   executeDatabase ({ sql, params?, refreshQueryId? } or sql), clearDatabaseQuery (id),
- *   setDatabaseKV ({ namespace, key, value }), removeDatabaseKV ({ namespace, key }),
- *   clearDatabaseKV (namespace), setDatabaseSetting ({ key, value }), openDatabaseFolder.
+ *   evalPage ({ code, pageId? } or code string; interactive actions only).
+ * Pages: newPage, closePage, movePage, focusPage, navigatePage, mutePage, restorePage.
+ * Add-ons can register arbitrary namespaced commands with handles.
  * Bookmarks: openBookmark, editBookmark, copyBookmark, removeBookmark (each takes an id).
  * Downloads: openDownload (direct click only), revealDownload, cancelDownload, retryDownload,
  *   copyDownloadPath, copyDownloadSource (each takes an id), openDownloadsFolder.
@@ -384,10 +395,12 @@ type Local = { readonly [key: string]: JSONData };
  * Any command can be taken over: see `handles`.
  */
 type Command =
+  | `${string}.${string}`
+  | "useWorkspace" | "openPage" | "pageMetadata" | "closePage" | "focusPage" | "requestService"
   | "back" | "forward" | "reload" | "stop" | "retry" | "zoomIn" | "zoomOut" | "resetZoom" | "copyLink" | "copy"
   | "togglePermission" | "find" | "findNext" | "findPrevious" | "clearFind" | "evalPage"
-  | "newTab" | "closeTab" | "reopenTab" | "selectTab" | "selectItem" | "moveTab"
-  | "muteTab" | "bookmarkTab" | "unpinTab"
+  | "newPage" | "closePage" | "reopenPage" | "restorePage" | "movePage" | "navigatePage"
+  | "mutePage" | "saveBookmark"
   | "switchProfile" | "openProfiles" | "openKeybinds" | "resetLayout"
   | "refreshDatabase" | "queryDatabase" | "executeDatabase" | "clearDatabaseQuery"
   | "setDatabaseKV" | "removeDatabaseKV" | "clearDatabaseKV" | "setDatabaseSetting" | "openDatabaseFolder"
@@ -401,7 +414,7 @@ type Command =
   | "moveSelection" | "chooseSelection" | "listKey" | "setInput" | "blurInput";
 
 interface ActionValue {
-  readonly kind: "open" | "close" | "toggle" | "command" | "set" | "openTab" | "navigate";
+  readonly kind: "open" | "close" | "toggle" | "command" | "set" | "openAddress" | "navigate";
   readonly target: string;
 }
 
@@ -416,7 +429,7 @@ declare function run(command: Command, arg?: JSONData): ActionValue;
 /** Sets a key of the component's own state. Without a value, it takes the event's: the text typed, say. */
 declare function set(key: string, value?: JSONData): ActionValue;
 /** Opens an address or search in a new tab. */
-declare function openTab(address: string): ActionValue;
+declare function openAddress(address: string): ActionValue;
 /** Opens an address or search in the active tab. */
 declare function navigate(address: string): ActionValue;
 
@@ -448,30 +461,8 @@ interface HistoryAPI<R> {
   refresh(limit?: number): R;
 }
 
-interface TabsAPI<R> {
-  /** Opens a new tab, optionally at an address or search query. */
-  "new"(address?: string): R;
-  /** Opens an address or search query in a new tab. */
-  open(address: string): R;
-  /** Closes the given tab id, or the active tab when omitted. */
-  close(id?: string): R;
-  /** Reopens the most recently closed tab. */
-  reopen(): R;
-  /** Activates the given tab id. */
-  select(id: string): R;
-  /** Activates bookmark or tab slot 1–9. */
-  selectItem(index: number): R;
-  /** Moves tab `id` before `before` (or to the end when omitted). */
-  move(id: string, before?: string | null): R;
-  /** Toggles audio mute on the given tab id, or the active tab when omitted. */
-  mute(id?: string): R;
-  /** Bookmarks the given tab id, or the active tab when omitted. */
-  bookmark(id?: string): R;
-  /** Unpins a bookmarked tab into a regular tab. */
-  unpin(id: string): R;
-}
-
 interface BookmarksAPI<R> {
+  save(pageOrSite?: string | {url:string;title?:string}): R;
   open(id: string): R;
   edit(id: string): R;
   copy(id: string): R;
@@ -495,8 +486,8 @@ interface PageAPI<R> {
   findPrevious(): R;
   clearFind(): R;
   editAddress(): R;
-  /** Evaluates JavaScript in the active tab (or `tabId`). Interactive actions only. */
-  eval(code: string | (() => void), tabId?: string): R;
+  /** Evaluates JavaScript in the active tab (or `pageId`). Interactive actions only. */
+  eval(code: string | (() => void), pageId?: string): R;
 }
 
 interface ProfilesAPI<R> {
@@ -571,7 +562,7 @@ interface ShowNoticeAction {
   label: string;
   primary?: boolean;
   destructive?: boolean;
-  /** One or more declarative SDK actions (e.g. `sdk.db.set(...)`, `sdk.tabs.open(...)`, `open(...)`). */
+  /** One or more declarative SDK actions (e.g. `sdk.db.set(...)`, `sdk.pages.openAddress(...)`, `open(...)`). */
   action?: Command | ActionValue | readonly (Command | ActionValue)[];
 }
 
@@ -607,9 +598,9 @@ interface ClipboardAPI<R> {
 
 interface WindowAPI<R> {
   customize(): R;
-  /** Sets the window accent color (`#RRGGBB`), or `null` to reset. Pass `tabId` to scope to one tab. */
+  /** Sets the window accent color (`#RRGGBB`), or `null` to reset. Pass `pageId` to scope to one tab. */
   /** @deprecated Has no effect. Aria follows the system's light or dark mode and accent color. */
-  setAccent(hex: string | null, tabId?: string): R;
+  setAccent(hex: string | null, pageId?: string): R;
 }
 
 /**
@@ -664,12 +655,27 @@ interface InputsAPI<R> {
 
 /** Structured SDK exposing browser capabilities to add-ons. */
 interface AriaSDK<R> {
+  /** The service response replaces local[key]. Automatic requests can read state, describe, metadata and contributions. Actions need user input. */
+  readonly services: { request(contract: string, method: string, payload: JSONData, key: string): R };
+  readonly pages: {
+    focus(id: string): R;
+    open(url: string, background?: boolean, metadata?: JSONData): R;
+    openAddress(address: string): R;
+    new(address?: string): R;
+    close(id?: string): R;
+    restore(id: string): R;
+    move(id: string, before?: string | null): R;
+    navigate(id: string, url: string): R;
+    mute(id?: string): R;
+    /** Toggle a workspace or pass null for the built-in single pane. */
+    workspace(name: string | null, active?: boolean): R;
+    metadata(id: string, value: JSONData): R;
+  };
   readonly address: AddressAPI<R>;
   readonly lists: ListsAPI<R>;
   readonly inputs: InputsAPI<R>;
   readonly downloads: DownloadsAPI<R>;
   readonly history: HistoryAPI<R>;
-  readonly tabs: TabsAPI<R>;
   readonly bookmarks: BookmarksAPI<R>;
   readonly page: PageAPI<R>;
   readonly profiles: ProfilesAPI<R>;
@@ -692,7 +698,7 @@ interface Aria extends AriaSDK<void> {
   close(name?: string): void;
   toggle(name?: string): void;
   run(command: Command, arg?: JSONData): void;
-  openTab(address: string): void;
+  openAddress(address: string): void;
   navigate(address: string): void;
   /** Sets one key of the component's own state, or several from an object. */
   set(key: string, value: JSONData): void;
@@ -926,8 +932,8 @@ interface PageEvent {
   readonly href: string;
   /** Whether the emitting frame is the tab's top-level main frame. */
   readonly isMainFrame: boolean;
-  readonly tabId: string;
-  readonly isActiveTab: boolean;
+  readonly pageId: string;
+  readonly isFocusedPage: boolean;
 }
 
 /** JavaScript injected into matching web pages by a component. */
@@ -955,6 +961,38 @@ interface ComponentPreset<Props extends Record<string, PropDeclaration<JSONValue
 }
 
 interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>> {
+  priority?: number;
+  /** Publish this component's private per-page annotations on a discoverable channel. */
+  publishes?: string;
+  hooks?: readonly ({host?: string; tag?: string; workspace?: string; focused?: boolean; gesture?: string; crossOrigin?: boolean} & (
+    { hook: "link.route"; value: "source" | "background" | "foreground" | "adjacent" } |
+    { hook: "page.insert"; value: "afterSource" | "beforeSource" | "first" | "last" } |
+    { hook: "page.afterClose"; value: "opener" | "previous" | "next" | "first" | "last" | "lastFocused" } |
+    { hook: "session.focus"; value: "saved" | "first" | "last" } |
+    { hook: "page.remember" | "session.capture" | "session.restore" | "history.record"; value: "allow" | "skip" }
+  ))[];
+  arrange?(children: readonly {id:string; type:string; width:number|null; height:number|null}[],
+           props: ResolvedProps<Props>, state: BrowserState, local: Local,
+           area: { id: string; width: number; height: number; spacing: number; splitRatio: number }):
+             readonly {id:string; x:number; y:number; width:number; height:number}[];
+  /** A host and its providers use the same area name and version. */
+  accepts?: string;
+  merge?: { ranked?: boolean; sharedKeys?: boolean; bestKeys?: readonly string[] };
+  contributes?: string;
+  /** Declarative Item nodes keyed by the provider's own row kind. */
+  templates?: Record<string, JSONData>;
+  /** Public service contracts, e.g. { "ui.reading": "^1" }. */
+  services?: Record<string, string>;
+  /** An editable Panel subtree available to drag into the layout editor. */
+  blueprint?: JSONData;
+  /** Starting layout. A Panel or WebView may name a child slot with a "slot" property. */
+  shell?: { id: string; root: readonly JSONData[]; props?: Record<string, Record<string, JSONValue>>;
+            features?: Record<string, readonly string[]>; rules?: readonly JSONData[] };
+  /** A placement can itself introduce a slot. The root window accepts "window". */
+  placements?: readonly { slot: string; contract?: string; node: JSONData; order?: number; styles?: readonly string[] }[];
+  /** Keys are click or a chord in cmd+shift+opt+ctrl order. */
+  linkRules?: LinkRules;
+  workspace?(pages: PagesState, local: Local, props: ResolvedProps<Props>): WorkspacePlan | undefined;
   /** The component's name. Starts with a capital letter; letters and digits only. */
   name: string;
   /** The name shown in the layout editor. Defaults to `name`. */
@@ -1024,7 +1062,7 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   keys?: { [keys: string]: Action };
   /**
    * Commands it takes over, from menus, keys and other components, like
-   * { newTab: open() }. The event is the command's argument. When the component
+   * { newPage: open() }. The event is the command's argument. When the component
    * runs a command it handles, Aria runs it, so it can take one over and still use it.
    */
   handles?: Partial<Record<Command, Action>>;
@@ -1074,18 +1112,20 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
    *  `item.action` holds the button's `id` (or `"dismiss"`). */
   select?(aria: Aria, state: BrowserState, local: Local, item: ListItem, props: ResolvedProps<Props>,
           input: Readonly<Record<string, string>>): void;
+  /** Dropped plain text, and the next row id (null at the end). */
+  drop?(aria: Aria, state: BrowserState, local: Local, event: { text: string; before: string | null }): void;
   /** A key the list doesn't use itself, like "tab", from a Field steering it. */
   key?(aria: Aria, state: BrowserState, local: Local, key: string, props: ResolvedProps<Props>,
-       input: Readonly<Record<string, string>>): void;
+       input: Readonly<Record<string, string>>, item: ListItem | null): void;
   /** The arrow keys moved onto a provider's row (`item`), or off every row (`item` is null). */
   highlight?(aria: Aria, state: BrowserState, local: Local, item: ListItem | null, props: ResolvedProps<Props>,
              input: Readonly<Record<string, string>>): void;
   /**
    * Runs when something happens in the browser, while the component is active:
-   * - `pageChanged`: the active tab committed a navigation to another page. The event is `{ tabId, url }`.
-   * - `tabChanged`: another tab became active. The event is `{ tabId }`.
+   * - `pageChanged`: the active tab committed a navigation to another page. The event is `{ pageId, url }`.
+   * - `pageFocused`: another tab became active. The event is `{ pageId }`.
    */
-  on?: Partial<Record<"pageChanged" | "tabChanged", Action>>;
+  on?: Partial<Record<"pageChanged" | "pageFocused" | "pageCreated" | "pageClosed" | "pagesReordered" | "workspaceChanged" | "paneMoved" | "serviceChanged" | "bookmarksChanged" | "downloadsChanged" | "historyChanged" | "sessionChanged" | "credentialsChanged" | "profileChanged" | "visibilityChanged" | "metadataChanged", Action>>;
 }
 
 interface ComponentPreviewRule {
@@ -1129,7 +1169,7 @@ interface ProviderSpec {
 }
 
 /** One declarative button on a provider's row (for `ItemActions`). Clicking invokes `select` with `item.action = id`. */
-interface ListItemAction {
+type ListItemAction = {
   readonly id: string;
   readonly label: string;
   readonly primary?: boolean;
@@ -1138,6 +1178,15 @@ interface ListItemAction {
 
 /** One thing a list shows. See `items`. */
 interface ListItem {
+  /** The highlighted matching row (or first match when merge.bestKeys allows it) is the seventh argument of key(). */
+  readonly keys?: readonly string[];
+  readonly menu?: readonly ({ id: string; label: string; icon?: string; destructive?: boolean; enabled?: boolean } | { divider: true })[];
+  readonly drag?: string;
+  readonly iconAction?: string;
+  readonly closeOnHover?: boolean;
+  readonly score?: number;
+  readonly deduplicate?: string;
+  readonly fallback?: boolean;
   readonly id: string;
   readonly kind: string;
   readonly title?: string;
@@ -1160,13 +1209,13 @@ interface ListItem {
 
 /**
  * The row a component placed inside a list item is drawn for: `state.item`. Besides what every
- * list row has, each source adds its own: a tab's or bookmark's `tabId` and `url`, a download's
+ * list row has, each source adds its own: a tab's or bookmark's `pageId` and `url`, a download's
  * `downloadId`, `status` and `progress`, a notice's `source` and `actions`, a visit's `url`.
  */
 interface ListRow extends ListItem {
   /** The current tab, bookmark or profile. */
   readonly active?: boolean;
-  readonly tabId?: string | null;
+  readonly pageId?: string | null;
   readonly url?: string;
   readonly downloadId?: string | null;
   readonly status?: "info" | "pending" | "success" | "failure";
@@ -1310,7 +1359,7 @@ interface KernelFetchResponse {
   readonly json: JSONData;
 }
 
-interface KernelBrowserTab {
+interface KernelBrowserPage {
   readonly id: string;
   readonly title: string;
   readonly url: string | null;
@@ -1324,7 +1373,7 @@ interface KernelBrowserTab {
 }
 
 interface KernelBrowserTarget {
-  /** A tab id from `tabs()`. Defaults to the active tab of the front window. */
+  /** A tab id from `pages()`. Defaults to the active tab of the front window. */
   tabId?: string;
 }
 
@@ -1339,16 +1388,16 @@ interface KernelBrowserWait extends KernelBrowserTarget {
  * Aria's own `browser://` pages can't be opened, read, scripted or captured.
  */
 interface KernelBrowser {
-  tabs(): Promise<KernelBrowserTab[]>;
-  open(options: { url: string; background?: boolean; wait?: boolean; timeoutMs?: number }): Promise<KernelBrowserTab>;
-  navigate(options: KernelBrowserWait & { url: string }): Promise<KernelBrowserTab>;
-  back(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
-  forward(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
-  reload(options?: KernelBrowserWait): Promise<KernelBrowserTab>;
-  select(options: { tabId: string }): Promise<KernelBrowserTab>;
+  pages(): Promise<KernelBrowserPage[]>;
+  open(options: { url: string; background?: boolean; wait?: boolean; timeoutMs?: number }): Promise<KernelBrowserPage>;
+  navigate(options: KernelBrowserWait & { url: string }): Promise<KernelBrowserPage>;
+  back(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
+  forward(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
+  reload(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
+  select(options: { tabId: string }): Promise<KernelBrowserPage>;
   close(options: { tabId: string }): Promise<boolean>;
   /** Resolves once the tab isn't loading (after a short grace period for a load that hasn't started). */
-  waitForLoad(options?: KernelBrowserTarget & { timeoutMs?: number }): Promise<KernelBrowserTab>;
+  waitForLoad(options?: KernelBrowserTarget & { timeoutMs?: number }): Promise<KernelBrowserPage>;
   /**
    * Runs `code` in the page as the body of an async function and resolves with what it returns
    * (JSON values only). Each key of `args` is a parameter of that function. It runs in a separate
@@ -1457,12 +1506,7 @@ interface AddonKernel {
      */
     serve(options: { port: number }, handler: (request: KernelHTTPRequest) => KernelHTTPResponse | Promise<KernelHTTPResponse>): Promise<KernelHTTPServerHandle>;
   };
-  /** Requires `"secrets"` permission. Exports legacy sealed ciphertext rows for lossless migration. */
-  readonly vault: {
-    exportLegacySealedLogins(): Promise<Record<string, any>[]>;
-    exportLegacyNeverSaveOrigins(): Promise<string[]>;
-    exportLegacySealedPasskeys(): Promise<Record<string, any>[]>;
-  };
+
 }
 
 interface AddonAnchorSpec {
@@ -1474,14 +1518,6 @@ interface AddonAnchorSpec {
 interface KnownServiceContracts {
   storage: StorageService;
   sql: SQLService;
-  history: Record<string, any>;
-  bookmarks: Record<string, any>;
-  downloads: Record<string, any>;
-  settings: Record<string, any>;
-  session: Record<string, any>;
-  tabs: Record<string, any>;
-  passwords: Record<string, any>;
-  passkeys: Record<string, any>;
   [contract: string]: any;
 }
 
@@ -1495,7 +1531,39 @@ interface AddonSetupContext<Deps = Partial<KnownServiceContracts> & Record<strin
   };
 }
 
+/** Aria keeps one JSON document per service in the active profile. Schema and state
+ * keys must match when replacing a provider. Null initial values are nullable or polymorphic. */
+interface ServiceDeclaration {
+  schema: string;
+  initial: Record<string, JSONData>;
+  actions: readonly string[];
+  events?: readonly string[];
+  hooks?: readonly string[];
+  metadata?: boolean;
+  contributions?: readonly string[];
+}
+interface ServiceExtension {
+  hooks?: readonly string[];
+  contributions?: readonly string[];
+}
+interface ServiceDescription extends ServiceExtension {
+  version: string; schema: string; provider: string | null; candidates: string[];
+  eventChannel: string; stateType?: string; pointerOnly?: string[];
+  state: string[]; actions: string[]; events: string[]; metadata: boolean;
+  uses: StateSection | null; storage: "contract" | "browser";
+  replacement: "provider" | "ordering" | "protected"; orderedField: string | null;
+  extensions: (ServiceExtension & { id: string })[];
+}
+interface ServiceContext<T> {
+  state: T;
+  caller: { component?: string; instance?: string; origin?: string; windowId?: string; service?: string };
+}
+interface ServiceUpdate<T> { state: T; event?: string }
 interface AddonSpec {
+  /** Public contract keyed by a name in provides. Action methods return {state, event?}. */
+  readonly contracts?: Readonly<Record<string, ServiceDeclaration>>;
+  /** Join points on a versioned dependency. Export matching callbacks under the target key. */
+  readonly extends?: Readonly<Record<string, ServiceExtension>>;
   readonly name: string;
   readonly version?: string;
   readonly title?: string;

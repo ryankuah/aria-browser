@@ -78,19 +78,6 @@ function probe(source, fileName) {
   };
 }
 
-// Contracts add-ons bundled in the app provide. Aria no longer bundles any, so this is normally empty.
-function coreContracts() {
-  const dir = path.join(panelDefaults, "Addons");
-  const contracts = new Set();
-  if (!fs.existsSync(dir)) return contracts;
-  for (const file of jsFiles(dir)) {
-    for (const contract of Object.keys(probe(fs.readFileSync(path.join(dir, file), "utf8"), file).provides)) {
-      contracts.add(contract);
-    }
-  }
-  return contracts;
-}
-
 function loadPrivateKey() {
   let seed;
   try {
@@ -159,7 +146,7 @@ function build() {
     const data = fs.readFileSync(path.join(addonsDir, file));
     const manifest = probe(data.toString("utf8"), file);
     for (const contract of Object.keys(manifest.provides)) {
-      if (provided.has(contract)) fail(`${file} and ${provided.get(contract)} both provide ${contract}`);
+      // Multiple candidates are legitimate. Only the profile can select a provider.
       provided.set(contract, file);
     }
     for (const contract of Object.keys(manifest.requires)) requirements.push([file, contract]);
@@ -189,9 +176,15 @@ function build() {
       listed.add(file);
     }
   }
-  const core = coreContracts();
+  const styleIds = new Set();
+  for (const style of features.styles ?? []) {
+    if (!style.id || style.id === "minimal" || styleIds.has(style.id)) fail("Invalid or duplicate shell id");
+    if (!entries.some((item) => item.name === style.layout && item.kind === "component")) fail("Missing shell " + style.layout);
+    styleIds.add(style.id);
+    listed.add(style.layout);
+  }
   for (const [file, contract] of requirements) {
-    if (!provided.has(contract) && !core.has(contract)) {
+    if (!provided.has(contract) && !contract.startsWith("browser.")) {
       fail(`${file} requires ${contract}, which neither the app nor the catalog provides`);
     }
   }
@@ -199,7 +192,7 @@ function build() {
     console.warn(`warning: ${file} isn’t part of any feature; it can only be installed as a dependency`);
   }
 
-  const text = stableStringify({ schema: 1, features: features.features, files: entries }) + "\n";
+  const text = stableStringify({ schema: 2, features: features.features, styles: features.styles, files: entries }) + "\n";
   const signature = crypto.sign(null, Buffer.from(text), loadPrivateKey()).toString("base64") + "\n";
   for (const [file, contents] of [[catalogPath, text], [signaturePath, signature], [snapshotPath, text], [snapshotSignaturePath, signature]]) {
     fs.writeFileSync(file, contents);

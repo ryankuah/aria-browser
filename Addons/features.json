@@ -1,14 +1,25 @@
 {
-  "schema": 1,
-  "minAppVersion": "1.8.0",
+  "schema": 2,
+  "minAppVersion": "2.0.0",
   "features": [
     {
       "id": "tabs",
       "title": "Tabs",
       "icon": "square.on.square",
-      "summary": "Keep several pages open at once and bring them back when Aria relaunches.",
+      "summary": "Organize open pages with draggable, editable tab rows and number shortcuts.",
       "files": [
         "Tabs.js",
+        "PageTabs.js",
+        "LinkGestures.js"
+      ],
+      "recommended": true
+    },
+    {
+      "id": "session",
+      "title": "Session controls",
+      "icon": "clock.arrow.circlepath",
+      "summary": "Set startup focus and reopen closed pages with ⇧⌘T.",
+      "files": [
         "Session.js"
       ],
       "recommended": true
@@ -19,7 +30,11 @@
       "icon": "text.magnifyingglass",
       "summary": "Suggests open tabs, bookmarks and history as you type an address, and fills in the one you arrow to.",
       "files": [
-        "Suggestions.js"
+        "Suggestions.js",
+        "Omnibox.js",
+        "HistoryMatches.js",
+        "BookmarkMatches.js",
+        "TabMatches.js"
       ],
       "recommended": true
     },
@@ -29,7 +44,8 @@
       "icon": "bookmark",
       "summary": "Save pages to a bookmark bar or grid.",
       "files": [
-        "Bookmarks.js"
+        "Bookmarks.js",
+        "SavedSites.js"
       ],
       "recommended": true
     },
@@ -37,10 +53,10 @@
       "id": "history",
       "title": "History",
       "icon": "clock.arrow.circlepath",
-      "summary": "Remember the pages you visit and browse them at browser://history.",
+      "summary": "Browse previous visits and navigation journeys.",
       "files": [
-        "History.js",
-        "HistoryPage.js"
+        "HistoryPage.js",
+        "VisitList.js"
       ],
       "recommended": true
     },
@@ -50,7 +66,7 @@
       "icon": "arrow.down.circle",
       "summary": "A Downloads panel that shows progress, retries and finished files.",
       "files": [
-        "Downloads.js"
+        "DownloadShelf.js"
       ],
       "recommended": true
     },
@@ -60,10 +76,9 @@
       "icon": "key",
       "summary": "Fill and save sign-ins, use passkeys, and manage logins at browser://passwords.",
       "files": [
-        "Passwords.js",
-        "Passkeys.js",
         "AutofillDetector.js",
-        "PasswordManager.js"
+        "PasswordManager.js",
+        "CredentialPanel.js"
       ],
       "recommended": true
     },
@@ -73,18 +88,18 @@
       "icon": "play.rectangle",
       "summary": "Playback speed, skip and Picture in Picture controls over videos.",
       "files": [
-        "VideoDetector.js"
+        "VideoDetector.js",
+        "MediaPanel.js"
       ],
       "recommended": false
     },
     {
       "id": "storage",
-      "title": "Editable Storage",
+      "title": "Add-on storage",
       "icon": "externaldrive",
-      "summary": "Stores settings, history and bookmarks through add-ons you can edit or swap, such as for a cloud database. Without it Aria uses its built-in storage.",
+      "summary": "Local document storage for extensions such as the reading shelf.",
       "files": [
-        "Storage.js",
-        "Settings.js"
+        "Storage.js"
       ],
       "recommended": true
     },
@@ -118,14 +133,219 @@
         "ClaudeCodePage.js"
       ],
       "recommended": false
+    },
+    {
+      "id": "quickSettings",
+      "title": "Quick Settings Panel",
+      "icon": "gearshape",
+      "summary": "Add a reusable panel with profile, site permission and appearance controls.",
+      "files": [
+        "QuickSettings.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "workspaces",
+      "title": "Page Layouts",
+      "icon": "rectangle.3.group",
+      "summary": "Choose a layout with ⌥⌘K, keep a reference beside other pages with ⌥⌘A or place an adaptive pair in the editor.",
+      "files": [
+        "WorkspacePicker.js",
+        "SplitView.js",
+        "CompareGrid.js",
+        "PageCanvas.js",
+        "LinkPeek.js",
+        "Follower.js",
+        "ReferenceDesk.js",
+        "AdaptivePair.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "profiles",
+      "title": "Profile Switcher",
+      "icon": "person.crop.circle",
+      "summary": "Switch all windows to another profile or manage profiles with ⌥⌘P.",
+      "files": [
+        "ProfilePicker.js",
+        "ProfileList.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "pageTree",
+      "title": "Page Tree",
+      "icon": "list.bullet.indent",
+      "summary": "Trace open pages back to the links that opened them with ⌥⌘T.",
+      "files": [
+        "PageTree.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "instantAnswers",
+      "title": "Calculator and Units",
+      "icon": "function",
+      "summary": "Add calculations and unit conversions to Address Suggestions. Return copies the answer.",
+      "files": [
+        "Calculator.js",
+        "UnitMatches.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "readingShelf",
+      "title": "Reading List",
+      "icon": "books.vertical",
+      "summary": "Save pages with ⌥⌘R. Type @read in Address Suggestions to search them. Requires Add-on storage.",
+      "files": [
+        "ShelfStore.js",
+        "ReadingShelf.js",
+        "ShelfMatches.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "stacks",
+      "title": "Page Stacks",
+      "icon": "square.stack",
+      "summary": "Group open pages by name in Workbench or drag the Page Stacks panel into another layout.",
+      "files": [
+        "PageStacks.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "activity",
+      "title": "Activity Cards",
+      "icon": "bell",
+      "summary": "See playing audio, duplicate pages and add-on messages in Workbench or an Activity panel you place.",
+      "files": [
+        "ActivityFeed.js",
+        "SoundCards.js",
+        "DuplicateCards.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "recentSearch",
+      "title": "Search Closed Pages",
+      "icon": "clock.arrow.circlepath",
+      "summary": "Type @closed and a title or URL in Address Suggestions. Press Return to reopen a result.",
+      "files": [
+        "ClosedMatches.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "temporary",
+      "title": "Temporary Pages",
+      "icon": "clock.badge.xmark",
+      "summary": "Toggle ⌥⌘U to exclude a page from the session and recently closed. Activity Cards show temporary pages. History and cookies are unchanged.",
+      "files": [
+        "TemporaryPages.js",
+        "TemporaryCards.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "spaces",
+      "title": "Spaces",
+      "icon": "square.grid.2x2",
+      "summary": "Create named spaces and assign open pages with ⌥⌘X.",
+      "files": [
+        "Spaces.js",
+        "SpaceSwitcher.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "spaceTemplates",
+      "title": "Space Templates",
+      "icon": "text.badge.plus",
+      "summary": "Add suggested names and tidy spacing when creating or renaming spaces.",
+      "files": [
+        "SpaceTemplates.js"
+      ],
+      "recommended": false
+    },
+    {
+      "id": "bookmarkOrder",
+      "title": "Alphabetical Bookmarks",
+      "icon": "textformat.abc",
+      "summary": "Add an alphabetical provider to Service Contracts. Select it for browser.bookmarks to change the order.",
+      "files": [
+        "AlphabeticalBookmarks.js"
+      ],
+      "recommended": false
     }
   ],
-  "fileOverrides": {
-    "ClaudeCode.js": {
-      "minAppVersion": "1.9.0"
+  "styles": [
+    {
+      "id": "sidebar",
+      "title": "Sidebar",
+      "summary": "A sidebar that slides in from the left edge, with vertical tabs, a bookmark grid and an edge-to-edge page.",
+      "icon": "sidebar.left",
+      "layout": "SidebarShell.js",
+      "highlights": [
+        {
+          "icon": "sidebar.left",
+          "text": "Hover the left edge to open the sidebar"
+        },
+        {
+          "icon": "list.bullet",
+          "text": "Vertical tabs with room for long titles"
+        },
+        {
+          "icon": "sparkles",
+          "text": "Minimal chrome, so the page fills the window"
+        }
+      ],
+      "features": {}
     },
-    "ClaudeCodePage.js": {
-      "minAppVersion": "1.9.0"
+    {
+      "id": "topbar",
+      "title": "Top Bar",
+      "summary": "A tab strip, toolbar and bookmarks bar above the page that are always visible.",
+      "icon": "rectangle.topthird.inset.filled",
+      "layout": "TopbarShell.js",
+      "highlights": [
+        {
+          "icon": "rectangle.topthird.inset.filled",
+          "text": "Horizontal tab strip"
+        },
+        {
+          "icon": "magnifyingglass",
+          "text": "Full-width address bar"
+        },
+        {
+          "icon": "bookmark",
+          "text": "Bookmarks bar under the toolbar"
+        }
+      ],
+      "recommendedWhen": [
+        "tabs",
+        "bookmarks"
+      ],
+      "features": {}
+    },
+    {
+      "id": "workbench",
+      "title": "Workbench",
+      "layout": "WorkbenchShell.js",
+      "icon": "sidebar.right",
+      "summary": "A flexible toolbar and a right-hand page list. Enable Page Stacks to group pages by name.",
+      "features": {},
+      "highlights": [
+        {
+          "icon": "square.stack",
+          "text": "Arrange groups in the right rail"
+        },
+        {
+          "icon": "rectangle.3.group",
+          "text": "Combine with split view or the canvas"
+        }
+      ]
     }
-  }
+  ]
 }

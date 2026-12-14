@@ -201,6 +201,8 @@ struct AddonManifest: Equatable, Identifiable, Sendable {
     var permissions: [AddonPermission]
     /// Page overlay anchors declared by this add-on for the layout editor.
     var anchors: [AddonPageAnchor] = []
+    var contracts: [String: ServiceContract] = [:]
+    var extensions: [String: ServiceExtension] = [:]
     var fileName: String
     var sourceURL: URL?
     var isBundled: Bool

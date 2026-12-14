@@ -17,11 +17,6 @@ struct SettingsAddonsSection: View {
     @State private var replacingFeature: AddonCatalog.Feature?
     @State private var removingFeature: AddonCatalog.Feature?
 
-    private static let coreContracts = [
-        "storage", "sql", "settings", "downloads", "history", "bookmarks",
-        "session", "tabs", "passwords", "passkeys", "autofillDetector", "videoDetector",
-    ]
-
     var body: some View {
         SettingsScrollPage(
             title: "Add-ons",
@@ -222,7 +217,13 @@ struct SettingsAddonsSection: View {
                 ProgressView().controlSize(.small)
             } else {
                 HStack(spacing: 6) {
-                    if statuses.contains(.notInstalled) {
+                    if !statuses.contains(.notInstalled), let selected = addonRuntime.stateFile.selectedFeatures,
+                       !selected.contains(feature.id) {
+                        Button("Enable") {
+                            addonRuntime.updateState { $0.selectedFeatures = selected + [feature.id] }
+                            layoutStore.reloadComponents(force: true)
+                        }
+                    } else if statuses.contains(.notInstalled) {
                         Button("Install") {
                             let wanted = catalog.files(for: [feature.id]).filter {
                                 catalog.status(of: $0, state: addonRuntime.stateFile) == .notInstalled
@@ -287,7 +288,7 @@ struct SettingsAddonsSection: View {
             } else {
                 actionError = failures.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
             }
-            layoutStore.reloadComponents()
+            layoutStore.reloadComponents(force: true)
         }
     }
 
@@ -326,7 +327,7 @@ struct SettingsAddonsSection: View {
                             SettingsPill(label: "Active", tint: .orange)
                         }
                     }
-                    Text("Turns every service add-on off without changing any files in your Addons folder, so Aria’s native versions of storage, history, bookmarks and the rest run instead. Useful if an edited add-on breaks startup.")
+                    Text("Turns off service and UI add-ons without changing any files in your Addons folder, so Aria’s native versions of storage, history, bookmarks and the rest run instead. Useful if an edited add-on breaks startup.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -334,7 +335,7 @@ struct SettingsAddonsSection: View {
                 Spacer()
                 Toggle("", isOn: Binding(
                     get: { addonRuntime.safeMode },
-                    set: { addonRuntime.setSafeMode($0) }
+                    set: { addonRuntime.setSafeMode($0); layoutStore.reloadComponents(force: true) }
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
@@ -357,18 +358,13 @@ struct SettingsAddonsSection: View {
     // MARK: - Active Contracts
 
     private var contractsCard: some View {
-        let allContracts = Array(
-            Set(Self.coreContracts)
-                .union(addonRuntime.activeProviders.keys)
-                .union(addonRuntime.providersByContract.keys)
-        ).sorted { lhs, rhs in
-            let li = Self.coreContracts.firstIndex(of: lhs) ?? Int.max
-            let ri = Self.coreContracts.firstIndex(of: rhs) ?? Int.max
-            return li != ri ? li < ri : lhs < rhs
-        }
+        let allContracts = Set(addonRuntime.activeProviders.keys).union(addonRuntime.providersByContract.keys).sorted()
 
         return SettingsCard(title: "Service Contracts", icon: "point.3.connected.trianglepath.dotted") {
             VStack(spacing: 0) {
+                if let issue = addonRuntime.providerError {
+                    Text(issue).foregroundStyle(.orange).font(.caption)
+                }
                 ForEach(Array(allContracts.enumerated()), id: \.element) { idx, contract in
                     if idx > 0 { Divider().opacity(0.45).padding(.vertical, 8) }
                     contractRow(contract)
@@ -380,26 +376,29 @@ struct SettingsAddonsSection: View {
     private func contractRow(_ contract: String) -> some View {
         let active = addonRuntime.activeProviders[contract]
         let candidates = addonRuntime.providersByContract[contract] ?? []
+        let version = addonRuntime.publicContract(contract)?.version ??
+            addonRuntime.records.first { $0.manifest.name == active }?.manifest.provides[contract]
         return HStack(spacing: 12) {
-            Text("\(contract)@1")
+            Text(contract + (version.map { "@" + $0 } ?? ""))
                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 .frame(width: 150, alignment: .leading)
 
             if let active {
-                SettingsPill(label: active, tint: .green)
+                SettingsPill(label: active == ServiceContract.native ? "Aria" : active, tint: .green)
             } else {
-                SettingsPill(label: "Native fallback", tint: .secondary)
+                SettingsPill(label: "Unavailable", tint: .secondary)
             }
 
             Spacer()
 
-            if candidates.count > 1 && !addonRuntime.safeMode {
+            if !candidates.isEmpty && (active == nil || candidates.count > 1) && !addonRuntime.safeMode {
                 Picker("Provider", selection: Binding(
-                    get: { active ?? candidates.first ?? "" },
+                    get: { active ?? "" },
                     set: { addonRuntime.setPreferredProvider($0, forContract: contract) }
                 )) {
+                    if active == nil { Text("Choose…").tag("") }
                     ForEach(candidates, id: \.self) { name in
-                        Text(name).tag(name)
+                        Text(name == ServiceContract.native ? "Aria" : name).tag(name)
                     }
                 }
                 .labelsHidden()
