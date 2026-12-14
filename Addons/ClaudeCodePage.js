@@ -2,24 +2,11 @@
 /// <reference path="../aria.d.ts" />
 
 // Setup page for the Claude Code add-on, at browser://claude-code.
-// Reads the server status and token ClaudeCode.js keeps in the add-on key/value store ("claudeCode").
+// The server token is a private, transient reply, never a public snapshot.
 
-const NAMESPACE = "claudeCode";
-
-/** A 64-character hex token. */
-const newToken = () => {
-  const bytes = new Uint8Array(32);
-  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
-    globalThis.crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-};
-
-/** @param {BrowserState} state */
-const setupOf = (state) => {
-  const kv = state.db.kv[NAMESPACE] || {};
+/** @param {any} local */
+const setupOf = (local) => {
+  const kv = local.connection ?? {};
   const server = /** @type {{ url?: string, status?: string, error?: string | null } | undefined} */ (kv.server || undefined);
   const token = typeof kv.token === "string" ? kv.token : "";
   const url = server?.url || "http://127.0.0.1:47823/mcp";
@@ -51,12 +38,12 @@ export default defineComponent({
   group: "Pages",
   opensAs: "page",
   route: "claude-code",
-  uses: ["db"],
+  services: { agentConnection: "^1" },
   local: { copied: false },
-  onOpen: run("refreshDatabase"),
+  onOpen: sdk.service("agentConnection").configuration(null, "connection"),
 
   render: (props, state, local) => {
-    const { server, command, url } = setupOf(state);
+    const { server, command, url } = setupOf(local);
     const status = server?.status || "unknown";
     const statusPill =
       status === "listening" ? pill("Listening", "green")
@@ -95,7 +82,7 @@ export default defineComponent({
               padding: [14, 7],
               enabled: Boolean(command),
               action: (aria, state) => {
-                const { command } = setupOf(state);
+                const { command } = setupOf(local);
                 if (!command) return;
                 aria.copy(command);
                 aria.set("copied", true);
@@ -110,7 +97,7 @@ export default defineComponent({
               padding: [12, 7],
               help: "Agents set up with the old token stop working until you add Aria again.",
               action: (aria) => {
-                aria.db.set(NAMESPACE, "token", newToken());
+                aria.service("agentConnection").rotateToken(null, "connection");
                 aria.set("copied", false);
               },
             }),
@@ -121,7 +108,7 @@ export default defineComponent({
               hoverBackground: "primary/0.14",
               cornerRadius: 9,
               padding: [12, 7],
-              action: sdk.db.refresh(),
+              action: sdk.service("agentConnection").configuration(null, "connection"),
             }),
           ], { spacing: 8 }),
           step(2, "Check the connection", "In Claude Code, run /mcp. Aria should show as connected, with tools such as list_tabs, snapshot and screenshot."),

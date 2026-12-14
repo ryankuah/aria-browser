@@ -1,0 +1,4 @@
+{
+  "schema": 3, "id": "history-replica", "version": "1.0.0",
+  "title": "Research history", "files": ["HistoryReplica.js", "SyncButton.js"]
+}

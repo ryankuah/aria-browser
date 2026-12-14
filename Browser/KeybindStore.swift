@@ -35,7 +35,8 @@ struct KeybindEntry: Codable, Equatable, Identifiable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = (try? container.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
         keys = try container.decode(String.self, forKey: .keys)
-        command = try container.decode(String.self, forKey: .command)
+        let name = try container.decode(String.self, forKey: .command)
+        command = name
         arg = try container.decodeIfPresent(AnyJSON.self, forKey: .arg)
         shortcut = KeyShortcut(keys)
     }
@@ -61,10 +62,10 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
     }
 
     static let all: [KeybindCommandOption] = [
-        .init(command: "newTab", arg: nil, label: "New Tab"),
+        .init(command: "newPage", arg: nil, label: "New Tab"),
         .init(command: "editAddress", arg: nil, label: "Open Location"),
-        .init(command: "reopenTab", arg: nil, label: "Reopen Closed Tab"),
-        .init(command: "closeTab", arg: nil, label: "Close Tab"),
+        .init(command: "reopenPage", arg: nil, label: "Reopen Closed Tab"),
+        .init(command: "closePage", arg: nil, label: "Close Tab"),
         .init(command: "reload", arg: nil, label: "Reload Page"),
         .init(command: "back", arg: nil, label: "Back"),
         .init(command: "forward", arg: nil, label: "Forward"),
@@ -81,14 +82,9 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
         .init(command: "zoomIn", arg: nil, label: "Zoom In"),
         .init(command: "zoomOut", arg: nil, label: "Zoom Out"),
         .init(command: "resetZoom", arg: nil, label: "Actual Size"),
-        .init(command: "muteTab", arg: nil, label: "Mute Tab"),
-        .init(command: "bookmarkTab", arg: nil, label: "Bookmark Tab"),
+        .init(command: "mutePage", arg: nil, label: "Mute Tab"),
+        .init(command: "saveBookmark", arg: nil, label: "Bookmark Tab"),
     ]
-
-    /// Commands that can't be bound to keys: they're reached from menus instead, or have been retired.
-    static func isRetired(_ command: String) -> Bool {
-        command == "selectItem" || command == "customize" || command == "quickSettings"
-    }
 
     static func label(for command: String, arg: AnyJSON?) -> String {
         if let match = all.first(where: { $0.command == command && $0.arg == arg }) {
@@ -110,42 +106,11 @@ struct KeybindCommandOption: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Stored format for `keybinds.json`. Legacy v1 files (bare arrays or objects without `version`) are
-/// migrated once on load so page-tool shortcuts are added once and stay removed if the user deletes them.
 private struct KeybindFile: Codable {
-    static let currentVersion = 2
-
-    var version: Int
+    static let currentVersion = 3
+    var version = currentVersion
     var browser: [KeybindEntry]
     var components: [String: String]
-    private enum CodingKeys: CodingKey { case version, browser, components }
-
-    init(version: Int = Self.currentVersion, browser: [KeybindEntry], components: [String: String]) {
-        self.version = version
-        self.browser = browser
-        self.components = components
-    }
-
-    init(from decoder: Decoder) throws {
-        if let fields = try? decoder.container(keyedBy: CodingKeys.self) {
-            version = try fields.decodeIfPresent(Int.self, forKey: .version) ?? 1
-            browser = try fields.decode([KeybindEntry].self, forKey: .browser)
-            components = try fields.decodeIfPresent([String: String].self, forKey: .components) ?? [:]
-        } else {
-            version = 1
-            browser = try [KeybindEntry](from: decoder)
-            components = [:]
-        }
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var fields = encoder.container(keyedBy: CodingKeys.self)
-        try fields.encode(version, forKey: .version)
-        try fields.encode(browser, forKey: .browser)
-        if !components.isEmpty {
-            try fields.encode(components, forKey: .components)
-        }
-    }
 }
 
 /// Manages Aria's built-in keyboard shortcuts in `keybinds.json`.
@@ -167,37 +132,9 @@ final class KeybindStore: ObservableObject {
     var fileURL: URL { directory.appendingPathComponent("keybinds.json") }
     private var lastLoadedData: Data?
 
-    static let defaultKeybinds: [KeybindEntry] = [
-        KeybindEntry(keys: "cmd+t", command: "newTab"),
-        KeybindEntry(keys: "cmd+shift+t", command: "reopenTab"),
-        KeybindEntry(keys: "cmd+w", command: "closeTab"),
-        KeybindEntry(keys: "cmd+l", command: "editAddress"),
-        KeybindEntry(keys: "cmd+r", command: "reload"),
-        KeybindEntry(keys: "cmd+[", command: "back"),
-        KeybindEntry(keys: "cmd+]", command: "forward"),
-        KeybindEntry(keys: "cmd+y", command: "history"),
-        KeybindEntry(keys: "cmd+f", command: "find"),
-        KeybindEntry(keys: "cmd+g", command: "findNext"),
-        KeybindEntry(keys: "cmd+shift+g", command: "findPrevious"),
-        KeybindEntry(keys: "cmd+=", command: "zoomIn"),
-        KeybindEntry(keys: "cmd+shift+plus", command: "zoomIn"),
-        KeybindEntry(keys: "cmd+-", command: "zoomOut"),
-        KeybindEntry(keys: "cmd+0", command: "resetZoom"),
-    ]
-
-    /// Commands that moved from component files into the browser's own keybinds. A file from before
-    /// gets their defaults, where nothing else uses the keys.
-    private static let pageToolCommands: Set<String> = ["find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom"]
-
-    private static func addingPageTools(to entries: [KeybindEntry]) -> [KeybindEntry] {
-        let commands = Set(entries.map(\.command))
-        let taken = Set(entries.compactMap(\.shortcut))
-        let missing = defaultKeybinds.filter { entry in
-            pageToolCommands.contains(entry.command) && !commands.contains(entry.command)
-                && entry.shortcut.map { !taken.contains($0) } ?? false
-        }
-        return entries + missing
-    }
+    // Ordinary shortcuts belong to installed packages. This list is only
+    // populated by the user in Settings.
+    static let defaultKeybinds: [KeybindEntry] = []
 
     init(directory: URL? = nil) {
         self.directory = directory ?? ProfileStore.shared.activeDirectory
@@ -261,17 +198,12 @@ final class KeybindStore: ObservableObject {
             let data = try Data(contentsOf: fileURL)
             guard data != lastLoadedData || hasReadError else { return }
             let decoded = try JSONDecoder().decode(KeybindFile.self, from: data)
-            let filtered = decoded.browser.filter { !KeybindCommandOption.isRetired($0.command) }
-            let needsMigration = decoded.version < KeybindFile.currentVersion
-            let current = needsMigration ? Self.addingPageTools(to: filtered) : filtered
+            guard decoded.version == KeybindFile.currentVersion else { throw CocoaError(.fileReadCorruptFile) }
             lastLoadedData = data
-            keybinds = current
+            keybinds = decoded.browser
             componentOverrides = decoded.components
             fileError = nil
             hasReadError = false
-            if needsMigration {
-                try? save(current, overrides: decoded.components, allowOverwriteCorrupt: true)
-            }
         } catch {
             fileError = "Couldn’t read keybinds.json: \(error.localizedDescription)"
             hasReadError = true
@@ -325,7 +257,7 @@ final class KeybindStore: ObservableObject {
 
     @discardableResult
     func add(keys: String, command: String, arg: AnyJSON? = nil) -> Bool {
-        guard !KeybindCommandOption.isRetired(command), let shortcut = KeyShortcut(keys) else { return false }
+        guard !AriaSDK.Policy.protectedHostCommands.contains(command), let shortcut = KeyShortcut(keys) else { return false }
         if let conflict = conflictingEntry(for: keys) {
             let label = KeybindCommandOption.label(for: conflict.command, arg: conflict.arg)
             validationError = "\(shortcut.display) is already assigned to \(label). Remove or rebind it first."
@@ -387,13 +319,20 @@ final class KeybindStore: ObservableObject {
         }
     }
 
-    func rebind(_ row: ComponentShortcutRow, to keys: String?, among rows: [ComponentShortcutRow]) {
+    static func canShare(_ a: ComponentShortcutRow, _ b: ComponentShortcutRow, in document: LayoutDocument?) -> Bool {
+        let panel = LayoutDocument.panelID(a.component) != nil ? a : b
+        let command = panel.id == a.id ? b : a
+        return LayoutDocument.panelID(panel.component) != nil && LayoutDocument.panelID(command.component) == nil &&
+            (command.action.kind == .command || document?.places(command.component, inside: panel.component) == true)
+    }
+
+    func rebind(_ row: ComponentShortcutRow, to keys: String?, among rows: [ComponentShortcutRow], in document: LayoutDocument? = nil) {
         let shortcut = keys.flatMap(KeyShortcut.init) ?? row.original
         guard !AriaSDK.Policy.isReservedSystemShortcut(shortcut) else {
             validationError = "\(shortcut.display) is reserved by macOS."
             return
         }
-        if let other = rows.first(where: { $0.id != row.id && $0.shortcut == shortcut }) {
+        if let other = rows.first(where: { $0.id != row.id && $0.shortcut == shortcut && !Self.canShare(row, $0, in: document) }) {
             validationError = "\(shortcut.display) is already assigned to \(other.label)."
             return
         }
@@ -421,6 +360,7 @@ final class KeybindStore: ObservableObject {
         if let inside = matches.first(where: { document?.places($0.component, inside: panel.component) == true }) {
             return .overriddenBy(inside)
         }
+        if let command = matches.first(where: { $0.action.kind == .command }) { return .overriddenBy(command) }
         return .showsPanel(panel)
     }
 
@@ -442,7 +382,7 @@ enum ShortcutGroup {
 
     static func forCommand(_ name: String) -> String? {
         switch name {
-        case "newTab", "reopenTab", "closeTab", "muteTab", "bookmarkTab", "selectTab", "moveTab": "Tabs"
+        case "newPage", "reopenPage", "closePage", "mutePage", "saveBookmark", "focusPage", "movePage": "Tabs"
         case "editAddress", "back", "forward", "reload", "history", "copyLink", "navigate": "Navigation"
         case "find", "findNext", "findPrevious", "zoomIn", "zoomOut", "resetZoom": "Page tools"
         case "downloads": "Downloads"
@@ -483,7 +423,7 @@ struct ComponentShortcutRow: Identifiable {
         case .open: "Open \(target)"
         case .close: "Close \(target)"
         case .command: KeybindCommandOption.label(for: action.target, arg: action.arg)
-        case .openTab: "Open Tab"
+        case .openAddress: "Open Tab"
         case .navigate: "Navigate"
         case .set: "Update \(action.target)"
         case .fn: title
@@ -513,7 +453,7 @@ struct KeybindsEditorContent: View {
     @State private var recorderID = UUID()
     @State private var hostWindowNumber: Int?
     @State private var recordingTarget: RecordingTarget?
-    @State private var selectedOptionID: String = KeybindCommandOption.all.first?.id ?? "newTab"
+    @State private var selectedOptionID: String = KeybindCommandOption.all.first?.id ?? "newPage"
     @State private var newKeys: String = ""
     @State private var keyMonitor: Any?
 
@@ -690,12 +630,16 @@ struct KeybindsEditorContent: View {
                   case .showsPanel(let panel) = KeybindStore.sharing(shortcut, among: componentShortcuts, in: document) else { return false }
             return panel.id == row.id
         }
-        let title = shared == nil ? row.label : "Show \(row.title)"
-        let note = shared.map { ShortcutNote(text: "With \(KeybindCommandOption.label(for: $0.command, arg: $0.arg))", warning: false) }
+        let paired = componentShortcuts.first { other in
+            row.id != other.id && row.shortcut == other.shortcut && KeybindStore.canShare(row, other, in: document)
+        }
+        let isSharedPanel = paired != nil && LayoutDocument.panelID(row.component) != nil
+        let title = shared == nil && !isSharedPanel ? row.label : "Show \(row.title)"
+        let note = paired.map { ShortcutNote(text: "With \($0.label)", warning: false) } ?? shared.map { ShortcutNote(text: "With \(KeybindCommandOption.label(for: $0.command, arg: $0.arg))", warning: false) }
         return shortcutRow(title, icon: row.icon, note: note, keys: row.shortcut.display, target: .component(row.id)) {
             if row.shortcut != row.original {
                 rowButton("arrow.uturn.backward", label: "Restore \(row.original.display)") {
-                    store.rebind(row, to: nil, among: componentShortcuts)
+                    store.rebind(row, to: nil, among: componentShortcuts, in: document)
                 }
             } else {
                 Color.clear.frame(width: 26, height: 26)
@@ -817,7 +761,7 @@ struct KeybindsEditorContent: View {
             switch target {
             case .component(let id):
                 if let row = componentShortcuts.first(where: { $0.id == id }) {
-                    store.rebind(row, to: captured, among: componentShortcuts)
+                    store.rebind(row, to: captured, among: componentShortcuts, in: document)
                 }
             case .existing(let id):
                 guard canAssignBrowserShortcut(captured) else { stopRecording(); return nil }

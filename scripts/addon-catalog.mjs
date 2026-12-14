@@ -10,6 +10,7 @@
 // bundle as `catalog-snapshot.json`, so the setup screen can list features before the network is reachable.
 
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -45,12 +46,21 @@ const jsFiles = (dir) => fs.readdirSync(dir).filter((f) => f.endsWith(".js")).so
 
 /** Evaluates an add-on file with stub defineAddon/defineComponent and returns its manifest. */
 function probe(source, fileName) {
-  // Like the app, only service add-ons are evaluated; components may touch \`sdk\` and other globals at load.
+  // Read exactly the declarations that the worker exposes, including UI services
+  // and site scripts. Never embed executable source or property values in the catalog.
   if (!source.includes("defineAddon")) {
-    if (!/defineComponent\s*\(/.test(source)) fail(`${fileName} doesn’t call defineAddon(...) or defineComponent(...)`);
-    const field = (key) => source.match(new RegExp(`^\\s*${key}:\\s*"([^"]+)"`, "m"))?.[1];
-    return { kind: "component", name: field("name"), version: field("version") || "1.0.0", title: field("title"),
-             provides: {}, requires: {}, optionalRequires: {}, permissions: [] };
+    const worker = vm.createContext({ onmessage: null, source, postMessage: undefined });
+    const prelude = fs.readFileSync(path.join(panelDefaults, "sandbox-prelude.js"), "utf8");
+    vm.runInContext("let answer; postMessage = r => { answer = r }; \n" + prelude +
+      '\nonmessage({data:{seq:1,mode:"describe",source}});', worker, { filename: fileName, timeout: 2000 });
+    const result = vm.runInContext("answer", worker);
+    if (!result?.value || result.error) fail(fileName + ": " + (result?.error || "Missing UI description"));
+    const spec = JSON.parse(result.value);
+    const permissions = (spec.uses || []).map(section => "ui:" + section);
+    if (spec.pageScripts?.length) permissions.push("site-scripts");
+    if (spec.application) permissions.push("offline-app");
+    return { kind: "component", name: spec.name, version: spec.version || "1.0.0", title: spec.title,
+             provides: {}, requires: spec.services || {}, optionalRequires: {}, permissions };
   }
   const body = source.replace(/^\s*export\s+default\s+/m, "return ");
   const sandbox = {
@@ -76,19 +86,6 @@ function probe(source, fileName) {
     optionalRequires: strings(s.optionalRequires),
     permissions: Array.isArray(s.permissions) ? s.permissions.filter((p) => typeof p === "string") : [],
   };
-}
-
-// Contracts add-ons bundled in the app provide. Aria no longer bundles any, so this is normally empty.
-function coreContracts() {
-  const dir = path.join(panelDefaults, "Addons");
-  const contracts = new Set();
-  if (!fs.existsSync(dir)) return contracts;
-  for (const file of jsFiles(dir)) {
-    for (const contract of Object.keys(probe(fs.readFileSync(path.join(dir, file), "utf8"), file).provides)) {
-      contracts.add(contract);
-    }
-  }
-  return contracts;
 }
 
 function loadPrivateKey() {
@@ -148,7 +145,8 @@ function stableStringify(value, indent = 0) {
 function build() {
   const features = readJSON(featuresPath);
   if (!Array.isArray(features.features)) fail("features.json has no features");
-  const defaultMinAppVersion = features.minAppVersion || "1.0.0";
+  if (features.schema !== 3) fail("Expected package catalog schema 3");
+  const defaultMinAppVersion = features.minAppVersion;
   const overrides = features.fileOverrides || {};
 
   const files = jsFiles(addonsDir);
@@ -159,7 +157,7 @@ function build() {
     const data = fs.readFileSync(path.join(addonsDir, file));
     const manifest = probe(data.toString("utf8"), file);
     for (const contract of Object.keys(manifest.provides)) {
-      if (provided.has(contract)) fail(`${file} and ${provided.get(contract)} both provide ${contract}`);
+      // Multiple candidates are legitimate. Only the profile can select a provider.
       provided.set(contract, file);
     }
     for (const contract of Object.keys(manifest.requires)) requirements.push([file, contract]);
@@ -183,23 +181,41 @@ function build() {
   const listed = new Set();
   for (const feature of features.features) {
     if (!feature.id || ids.has(feature.id)) fail(`feature ids must be unique and non-empty (${feature.id})`);
+    if (!/^[a-zA-Z][a-zA-Z0-9.-]*$/.test(feature.id) || !/^\d+\.\d+\.\d+$/.test(feature.version) || !feature.files?.length) fail("Invalid package " + feature.id);
     ids.add(feature.id);
     for (const file of feature.files || []) {
       if (!files.includes(file)) fail(`feature ${feature.id} lists ${file}, which isn’t in Addons/`);
+      if (listed.has(file)) fail("More than one owner for " + file);
       listed.add(file);
     }
   }
-  const core = coreContracts();
+  const resolved = new Set();
+  function visit(id, stack) {
+    if (resolved.has(id)) return;
+    const pkg = features.features.find(feature => feature.id === id);
+    if (!pkg || stack.includes(id)) fail("Invalid package dependency " + [...stack, id].join(" → "));
+    for (const dep of pkg.dependencies || []) visit(dep, [...stack, id]);
+    resolved.add(id);
+  }
+  for (const id of ids) visit(id, []);
+  const styleIds = new Set();
+  for (const style of features.styles ?? []) {
+    if (!style.id || style.id === "minimal" || styleIds.has(style.id)) fail("Invalid or duplicate shell id");
+    if (!entries.some((item) => item.name === style.layout && item.kind === "component")) fail("Missing shell " + style.layout);
+    styleIds.add(style.id);
+    if (listed.has(style.layout)) fail("More than one owner for " + style.layout);
+    listed.add(style.layout);
+  }
   for (const [file, contract] of requirements) {
-    if (!provided.has(contract) && !core.has(contract)) {
+    if (!provided.has(contract) && !contract.startsWith("browser.")) {
       fail(`${file} requires ${contract}, which neither the app nor the catalog provides`);
     }
   }
   for (const file of files.filter((f) => !listed.has(f))) {
-    console.warn(`warning: ${file} isn’t part of any feature; it can only be installed as a dependency`);
+    fail("Unowned file " + file);
   }
 
-  const text = stableStringify({ schema: 1, features: features.features, files: entries }) + "\n";
+  const text = stableStringify({ schema: 3, features: features.features, styles: features.styles, files: entries }) + "\n";
   const signature = crypto.sign(null, Buffer.from(text), loadPrivateKey()).toString("base64") + "\n";
   for (const [file, contents] of [[catalogPath, text], [signaturePath, signature], [snapshotPath, text], [snapshotSignaturePath, signature]]) {
     fs.writeFileSync(file, contents);
@@ -233,10 +249,56 @@ function verify() {
   console.log(`Catalog OK: ${catalog.files.length} files verified`);
 }
 
-const commands = { keygen, build, verify };
+// Authoring command only. Like build(), it executes the author's declarations.
+// Never execute a recipient's code to generate a review preview.
+function fork() {
+  verify();
+  const [parent, edits, id, output] = process.argv.slice(3);
+  const catalog = readJSON(catalogPath);
+  const base = catalog.features.find(f => f.id === parent);
+  if (!base || !edits || !output || !/^[a-zA-Z][a-zA-Z0-9.-]*$/.test(id) ||
+      catalog.features.some(f => f.id === id) || fs.existsSync(output)) {
+    fail("fork <signed feature id> <your edits folder> <new id> <new output folder>");
+  }
+  const changed = jsFiles(edits);
+  if (!changed.length || changed.some(name => !base.files.includes(name))) fail("Expected edits to this feature's files only.");
+  const files = new Map();
+  const before = {}, hashes = {}, permissions = {}, requires = {};
+  let patch = "";
+  for (const name of base.files) {
+    const original = path.join(addonsDir, name);
+    const source = changed.includes(name) ? path.join(edits, name) : original;
+    const info = fs.lstatSync(source);
+    if (!info.isFile() || info.size > 4194304) fail("Expected an ordinary package file for " + name);
+    const data = fs.readFileSync(source);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    if (text.includes("\0")) fail("Expected JavaScript source in " + name);
+    const spec = probe(text, name);
+    before[name] = catalog.files.find(f => f.name === name).sha256;
+    hashes[name] = sha256(data);
+    permissions[name] = spec.permissions;
+    requires[name] = spec.requires;
+    files.set(name, data);
+    if (before[name] !== hashes[name]) {
+      const diff = spawnSync("diff", ["-u", original, "-"], { input: data, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+      if (diff.status !== 1 || !diff.stdout.startsWith("--- ")) fail("Cannot compare " + name);
+      patch += "--- a/" + name + "\n+++ b/" + name + "\n" + diff.stdout.split("\n").slice(2).join("\n");
+    }
+  }
+  if (!patch) fail("No changes to share.");
+  const manifest = { schema: 3, id, title: base.title + " (" + id + ")", version: "1.0.0", files: base.files,
+    fork: { signed: false, parent: "aria." + base.id, version: base.version, base: before, hashes, permissions, requires } };
+  fs.mkdirSync(output);
+  for (const [name, data] of files) fs.writeFileSync(path.join(output, name), data, { flag: "wx" });
+  fs.writeFileSync(path.join(output, "changes.patch"), patch, { flag: "wx" });
+  fs.writeFileSync(path.join(output, "manifest.json"), stableStringify(manifest) + "\n", { flag: "wx" });
+  console.log("Created unsigned local package " + id + ". Review the source before approval.");
+}
+
+const commands = { keygen, build, verify, fork };
 const command = commands[process.argv[2]];
 if (!command) {
-  console.log("usage: node scripts/addon-catalog.mjs keygen|build|verify");
+  console.log("usage: node scripts/addon-catalog.mjs keygen|build|verify|fork");
   process.exit(2);
 }
 command();

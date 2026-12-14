@@ -1,19 +1,23 @@
+import AppKit
 import CryptoKit
 import Foundation
 
 /// The signed list of features and add-on files Aria can download, generated from the repository's
 /// `Addons/` folder by `scripts/addon-catalog.mjs`.
 struct AddonCatalog: Codable, Equatable, Sendable {
-    static let supportedSchema = 1
+    static let supportedSchema = 3
 
-    /// Something a person chooses in setup, made of one or more add-on files.
+    /// A package offered as a choice or included automatically with a catalog layout.
     struct Feature: Codable, Equatable, Identifiable, Sendable {
         var id: String
         var title: String
         var icon: String
         var summary: String
         var files: [String]
+        var version: String
+        var dependencies: [String]
         var recommended: Bool?
+        var requiredForSetup: Bool?
     }
 
     /// One downloadable add-on or component file.
@@ -37,6 +41,29 @@ struct AddonCatalog: Codable, Equatable, Sendable {
     var schema: Int
     var features: [Feature]
     var files: [File]
+    var styles: [LayoutStyle]?
+
+    /// Blank recovery and local shells are independent of catalog defaults.
+    func requiredFeatureIDs(for styleID: String?) -> Set<String> {
+        guard let styleID, styles?.contains(where: { $0.id == styleID }) == true else { return [] }
+        return Set(features.filter { $0.requiredForSetup == true }.map(\.id))
+    }
+
+    func resolve(_ requested: [String]) throws -> [Feature] {
+        var active = Set<String>(), done = Set<String>(), result: [Feature] = []
+        func include(_ id: String) throws {
+            if done.contains(id) { return }
+            guard active.insert(id).inserted, let package = feature(id) else {
+                throw AddonCatalogError.invalidName("Missing or cyclic dependency \(id)")
+            }
+            for dependency in package.dependencies { try include(dependency) }
+            active.remove(id)
+            done.insert(id)
+            result.append(package)
+        }
+        for id in requested { try include(id) }
+        return result
+    }
 
     func file(named name: String) -> File? { files.first { $0.name == name } }
     func feature(_ id: String) -> Feature? { features.first { $0.id == id } }
@@ -175,6 +202,22 @@ final class AddonCatalogStore: ObservableObject {
         for file in decoded.files where file.name.range(of: Self.fileNamePattern, options: .regularExpression) == nil {
             throw AddonCatalogError.invalidName(file.name)
         }
+        let packages = decoded.features
+        let owners = packages.flatMap(\.files) + (decoded.styles ?? []).map(\.layout)
+        guard Set(packages.map(\.id)).count == packages.count,
+              Set(owners).count == owners.count, Set(owners) == Set(decoded.files.map(\.name)),
+              owners.count == decoded.files.count, packages.allSatisfy({
+                !$0.files.isEmpty && AddonSemver($0.version) != nil &&
+                $0.id.range(of: #"^[a-zA-Z][a-zA-Z0-9.-]*$"#, options: .regularExpression) != nil
+              }) else { throw AddonCatalogError.invalidName("Invalid package inventory") }
+        _ = try decoded.resolve(packages.map(\.id))
+        var ids = Set<String>()
+        for style in decoded.styles ?? [] {
+            guard style.id != LayoutStyle.recovery.id, ids.insert(style.id).inserted,
+                  decoded.file(named: style.layout)?.kind == "component" else {
+                throw AddonCatalogError.invalidName(style.layout)
+            }
+        }
         return decoded
     }
 
@@ -199,25 +242,38 @@ final class AddonCatalogStore: ObservableObject {
     // MARK: Resolving
 
     /// The files the features need, plus any catalog files that provide contracts they require.
+    func packageIDs(for selection: [String]) -> [String] {
+        let members = Set(files(for: selection).map(\.name))
+        return catalog?.features.filter { !members.isDisjoint(with: $0.files) }.map(\.id) ?? []
+    }
+
     func files(for featureIDs: [String]) -> [AddonCatalog.File] {
         guard let catalog else { return [] }
-        var names: [String] = []
-        for id in featureIDs {
-            for file in catalog.feature(id)?.files ?? [] where !names.contains(file) { names.append(file) }
-        }
+        return (try? resolvedFiles(for: featureIDs, in: catalog)) ?? []
+    }
+
+    func resolvedFiles(for ids: [String], in catalog: AddonCatalog, styleID: String? = nil) throws -> [AddonCatalog.File] {
+        var packages = try catalog.resolve(ids + catalog.requiredFeatureIDs(for: styleID).sorted())
         var index = 0
-        while index < names.count {
-            if let file = catalog.file(named: names[index]) {
-                let provided = Set(names.compactMap(catalog.file(named:)).flatMap(\.provides.keys))
-                for contract in file.requires.keys.sorted() where !provided.contains(contract) {
-                    if let provider = catalog.files.first(where: { $0.provides[contract] != nil }), !names.contains(provider.name) {
-                        names.append(provider.name)
+        while index < packages.count {
+            let package = packages[index]
+            for file in package.files.compactMap(catalog.file(named:)) {
+                for (name, range) in file.requires.sorted(by: { $0.key < $1.key }) {
+                    if let native = ServiceContract.browser[name], AddonSemver(native.version)?.satisfies(range) == true { continue }
+                    let candidates = catalog.files.filter { entry in
+                        guard let raw = entry.provides[name] else { return false }
+                        return AddonSemver(raw)?.satisfies(range) == true
                     }
+                    if candidates.contains(where: { candidate in packages.contains { $0.files.contains(candidate.name) } }) { continue }
+                    guard candidates.count == 1, let provider = catalog.features.first(where: { $0.files.contains(candidates[0].name) }) else {
+                        throw AddonCatalogError.invalidName("Choose a provider for \(name) \(range)")
+                    }
+                    packages = try catalog.resolve(packages.map(\.id) + [provider.id])
                 }
             }
             index += 1
         }
-        return names.compactMap(catalog.file(named:))
+        return packages.flatMap(\.files).compactMap(catalog.file(named:))
     }
 
     // MARK: Status
@@ -244,20 +300,6 @@ final class AddonCatalogStore: ObservableObject {
         return .customized
     }
 
-    /// A feature is installed when every file it lists is in the folder.
-    func isInstalled(_ feature: AddonCatalog.Feature) -> Bool {
-        feature.files.allSatisfy { localHashes[$0] != nil }
-    }
-
-    /// Features whose files are all present in `directory`. Reads the folder directly rather than
-    /// through `localHashes`, so it's safe to call while a view is being built.
-    func installedFeatureIDs(in directory: URL) -> [String] {
-        let fm = FileManager.default
-        return catalog?.features.filter { feature in
-            feature.files.allSatisfy { fm.fileExists(atPath: directory.appendingPathComponent($0).path) }
-        }.map(\.id) ?? []
-    }
-
     // MARK: Installing
 
     /// Downloads and verifies each file, then writes it into `directory`. A file that's already there is
@@ -270,12 +312,98 @@ final class AddonCatalogStore: ObservableObject {
         }
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let appVersion = Self.appVersion
-        let wanted = files.filter { replacingExisting || !fm.fileExists(atPath: directory.appendingPathComponent($0.name).path) }
+        let runtime = AddonRuntime.shared
+        let profile = directory.deletingLastPathComponent()
+        guard runtime.isActiveProfile(profile), files.allSatisfy({ catalog?.file(named: $0.name) == $0 }) else {
+            return ["catalog": "The active profile or catalog has changed."]
+        }
+        func digest(_ file: AddonCatalog.File) -> String? {
+            (try? Data(contentsOf: directory.appendingPathComponent(file.name))).map(Self.sha256)
+        }
+        let starting = Dictionary(uniqueKeysWithValues: files.map { ($0.name, digest($0) ?? "") })
+        let wanted = files.filter { file in
+            replacingExisting || !fm.fileExists(atPath: directory.appendingPathComponent(file.name).path)
+        }
+        if replacingExisting {
+            let changes = wanted.compactMap { file -> String? in
+                let previous = runtime.stateFile.catalogInstalls[file.name]
+                let added = previous?.additions(for: file) ?? file.permissions
+                return added.isEmpty ? nil : file.title + " — " + added.joined(separator: ", ")
+            }
+            if !changes.isEmpty {
+                let prompt = NSAlert()
+                prompt.messageText = "Allow new package access?"
+                prompt.informativeText = changes.joined(separator: "\n")
+                prompt.addButton(withTitle: "Cancel")
+                prompt.addButton(withTitle: "Allow and Update")
+                guard prompt.runModal() == .alertSecondButtonReturn else { return ["permissions": "Update cancelled."] }
+            }
+        }
         beginInstalling(wanted.map(\.name))
         defer { endInstalling(wanted.map(\.name)) }
 
-        let results = await withTaskGroup(of: (AddonCatalog.File, Result<Data, Error>).self) { group in
+        let results = await fetch(wanted, from: baseURL)
+        let failed = results.compactMap { file, result -> (String, String)? in
+            if case .failure(let error) = result { return (file.name, error.localizedDescription) }
+            return nil
+        }
+        if !failed.isEmpty { return Dictionary(uniqueKeysWithValues: failed) }
+        guard runtime.isActiveProfile(profile), files.allSatisfy({ catalog?.file(named: $0.name) == $0 }) else {
+            return ["profile": "The profile or catalog changed during installation."]
+        }
+        // No suspension between the first rename and publishing the new grants.
+        // Keep unrelated files in place and roll back the complete batch on failure.
+        let stage = profile.appendingPathComponent(".install-" + UUID().uuidString, isDirectory: true)
+        let backup = stage.appendingPathComponent("previous", isDirectory: true)
+        var written: [String] = []
+        var backedUp: [String] = []
+        do {
+            try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            for (file, result) in results {
+                try result.get().write(to: stage.appendingPathComponent(file.name))
+            }
+            for file in wanted {
+                let target = directory.appendingPathComponent(file.name)
+                guard (digest(file) ?? "") == starting[file.name] else { throw AddonCatalogError.integrity(file.name) }
+                if fm.fileExists(atPath: target.path) {
+                    let attrs = try target.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    guard replacingExisting, attrs.isRegularFile == true, attrs.isSymbolicLink != true else {
+                        throw AddonCatalogError.invalidName(file.name)
+                    }
+                    try fm.moveItem(at: target, to: backup.appendingPathComponent(file.name))
+                    backedUp.append(file.name)
+                }
+                try fm.moveItem(at: stage.appendingPathComponent(file.name), to: target)
+                written.append(file.name)
+            }
+            var verified: [String: AddonCatalogInstall] = [:]
+            for file in files where digest(file) == file.sha256 {
+                if runtime.stateFile.catalogInstalls[file.name]?.sha256 != file.sha256 {
+                    verified[file.name] = .init(file)
+                }
+            }
+            try runtime.recordInstall(verified)
+            try? fm.removeItem(at: stage)
+            rescan(directory)
+            return [:]
+        } catch {
+            let problem = error.localizedDescription
+            do {
+                for name in written { try fm.removeItem(at: directory.appendingPathComponent(name)) }
+                for name in backedUp {
+                    try fm.moveItem(at: backup.appendingPathComponent(name), to: directory.appendingPathComponent(name))
+                }
+                try? fm.removeItem(at: stage)
+            } catch {
+                return ["install": problem + " Recover the previous files from " + backup.path]
+            }
+            return ["install": problem]
+        }
+    }
+
+    func fetch(_ wanted: [AddonCatalog.File], from baseURL: URL) async -> [(AddonCatalog.File, Result<Data, Error>)] {
+        let appVersion = Self.appVersion
+        return await withTaskGroup(of: (AddonCatalog.File, Result<Data, Error>).self) { group in
             for file in wanted {
                 group.addTask {
                     do {
@@ -296,60 +424,6 @@ final class AddonCatalogStore: ObservableObject {
             for await result in group { collected.append(result) }
             return collected
         }
-
-        var failures: [String: String] = [:]
-        var installed: [String: AddonCatalogInstall] = [:]
-        for (file, result) in results {
-            switch result {
-            case .success(let data):
-                do {
-                    try data.write(to: directory.appendingPathComponent(file.name), options: .atomic)
-                    installed[file.name] = AddonCatalogInstall(sha256: file.sha256, version: file.version, installedAt: Date())
-                } catch {
-                    failures[file.name] = error.localizedDescription
-                }
-            case .failure(let error):
-                failures[file.name] = error.localizedDescription
-            }
-        }
-        // Files that were already present and match the catalog count as installed from it.
-        for file in files where installed[file.name] == nil && failures[file.name] == nil {
-            if let data = try? Data(contentsOf: directory.appendingPathComponent(file.name)), Self.sha256(data) == file.sha256 {
-                installed[file.name] = AddonCatalogInstall(sha256: file.sha256, version: file.version, installedAt: Date())
-            }
-        }
-        // The profile may have changed while downloading; its state isn't this folder's to record.
-        if AddonRuntime.shared.isActiveProfile(directory.deletingLastPathComponent()) {
-            AddonRuntime.shared.updateState { state in
-                state.catalogInstalls.merge(installed) { _, new in new }
-                state.pendingCatalogFiles.removeAll { installed[$0] != nil }
-            }
-            rescan(directory)
-        }
-        return failures
-    }
-
-    /// Retries files setup couldn't download. Runs only for files the person already chose.
-    func installPending(into directory: URL) async -> [String: String] {
-        let pending = AddonRuntime.shared.stateFile.pendingCatalogFiles
-        guard !pending.isEmpty else { return [:] }
-        await refreshIfStale()
-        guard let catalog else {
-            return Dictionary(uniqueKeysWithValues: pending.map { ($0, lastError ?? "The add-on catalog isn’t available.") })
-        }
-        let files = pending.compactMap { catalog.file(named: $0) }
-        let failures = await install(files, into: directory)
-        guard AddonRuntime.shared.isActiveProfile(directory.deletingLastPathComponent()) else { return failures }
-        // Only settle the names this retry started with: ones now in the folder, or that the catalog no
-        // longer has. Names added meanwhile, and ones that failed again, stay.
-        let dropped = Set(pending.filter { name in
-            catalog.file(named: name) == nil || (failures[name] == nil
-                && FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path))
-        })
-        AddonRuntime.shared.updateState { state in
-            state.pendingCatalogFiles.removeAll { dropped.contains($0) }
-        }
-        return failures
     }
 
     private func beginInstalling(_ names: [String]) {
@@ -371,78 +445,6 @@ final class AddonCatalogStore: ObservableObject {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// SHA-256 of every version of each file earlier versions of Aria shipped inside the app, so an
-    /// unedited copy in an upgraded profile can be recognised.
-    static let previouslyBundled: [String: Set<String>] = [
-        "Button.js": [
-            "42f41e9678c3c9611980bb4d87bd8e45e6719f954755c4de46fba6c74d5432e0",
-            "9dea70a35d2814a0631f19947844cc84ccc1b06d4802f4d6702e6dbfc109081b",
-            "a314a72b0b65c98f570f11363b0cb3bbbb823ee2825bd248670f2ce8edcc2f51",
-        ],
-        "Console.js": [
-            "1f7d924435791041d47a44166186941d908c1506fbed7d9d7f21d37cb6286a4a",
-            "604dffbe29ba578921f5bd77e54e443e8fcceb7d3b8ffaa2da671128c85e0bc0",
-            "84b3a86169e367170fcce42fd4859a2320b520f8b247625c6d6bc985ef0cd86b",
-            "91dc17782a229ccb2db6e6f16904b6cb3807c622f75c9d80f9877696a683d9ea",
-            "a1a97ae9aba671b3262034d18dd702b23088ef6d0095bbe08229cc50d407d220",
-            "c3e6f3b2f8be484f8d7a55b046665b96df06193233d4e1d504dd9636590548b1",
-            "d1c801df6ae44230ab9a0bada1f210602338d828282811f4fbed3948f6af4918",
-        ],
-        "Divider.js": [
-            "17e1101f67a06f12db828696b6f0862605d1b73c0dde9e2ac58a26e412082f5e",
-        ],
-        "Field.js": [
-            "8a47b9930f8c24df3172fd8f84de19a67c6e322bcd0611db1b9fd59ac9f667fd",
-            "9def8bd67e420abdea81dfda0265572df1b36a8a8f38b557e7527aba1cd49901",
-            "a742085fe5db80fcebf65dda88a9f519309b0818c1fc72a72ae219e5c0ccc9b3",
-            "bf716372eb43bc29f365e24c491a6c7d9362e1c6e2382970b3d5f6eb436fc4aa",
-            "c6c727f85e4e7ceb403421ef27759c6cbfaa993f7c2737305eadd1d2341dc265",
-        ],
-        "HistoryPage.js": [
-            "29db2868a2d47e2ab438c3003204da86df8d5af203ebfb0231067455a906db36",
-            "7f1622d6762dd1b145ccd4f64670ccc93042f01eeca810e03417a634e94c36d7",
-            "85bf43828590af0b9da276a99f375d0c4cb1dcca75855749a98932d639829502",
-            "9d4b9dc213ad47b48df0c4f62c9c751c6d19a0ee615421ba59a8a3ed0b7fc77b",
-            "c289bd11920b73d949d971847fec6bbefa17782f87cda8fee179e743d789db19",
-        ],
-        "PageAccent.js": [
-            "a9d7611d5d552bf43fbb603792405e74088fcc45524dc5119aa5f1ae50be22d1",
-            "a9f9900affdf8b89228d25dcd3899323e02797d8604344e627e72f2b0c5b9eb6",
-            "d9f8d1aba4b81995735b3b5f2c05815d7108566873479a926e8bff54bed2f53d",
-        ],
-        "PageFailure.js": [
-            "4976c015f637e461f6769294e01b905820d67c3a82ad492c18e8ff9f71af4b30",
-            "4bf774a3da417c4384659ef2c227a5710f9cf1af22052ae9e58168527fe99022",
-            "50059502cc1f797a628fc7aad7313fed34f34bd88bcb994eb4115c967d760531",
-            "c1c3b662a8d5347b62b6905060e852a306a5f19e70e0a8d90f206164f1712baa",
-        ],
-        "PasswordManager.js": [
-            "2206f3350dfca9cc998e8b199c7ebfb4615523532087ed548515d74777b71bec",
-            "76976bdfad51e442254523ec2f90184ba1b173e99349f9451dc1baa579ad706b",
-            "96e1e6a4f5e268325714af603e497ccf26a02c35035056112cce6dd5023ef779",
-            "a48355dfd4fd254c5dfcf08e64a146c265b5296b8b3b80758c871d27ee490b9b",
-            "b84fb630de5d5ac191b715453952104db0c53fcbf510b2e9607708475a7aabb5",
-            "baa6b75e0a832996669c1cbd6480dbf02c3fe918797d2d31b4efc3c6331ac6ad",
-            "f60bf0435b2cef6c8df70ce1d37682085cf8d5d9a17c15a311beb66754959098",
-            "f9788224f2b6bfb7f1d46be90ad9cd768438c27780a53a5c68f1e8d042a1d9c9",
-        ],
-        "Picker.js": [
-            "0b0cd24384235380cdd6ccb1f4987548b4d48868e3dacd9343d846997cbf025d",
-            "dbb0f61845828f40ebd0a1356b01fef295f07c5582aed300c9de219a69d80e6b",
-        ],
-        "Suggestions.js": [
-            "3a6dda49801636776c1ef89423a8dbbe897c03a93d83ddfa544d545e98c36edd",
-            "3fa1074220a8be825ddbd12c130d9919f0366a28a9e25fc6573b684ceb5e2cf4",
-            "4c00616ac5b8463b0ec4d57dd93e2d5541e1b741126d35d213a8891d58ba6214",
-            "7410d1e39bf40e20b936905fb5404540970f43b8e88d7b9aa7de73b0e3ab5f16",
-            "dbbc3cf7aa004156947a57dca449b82ca0b5bb9c95d7f9dca1080aa38c9e151d",
-        ],
-        "Text.js": [
-            "8daa5eb28debc2f038fd3121021fa17eed46f9e427c5f1b5ad9470bf64a1e7c6",
-            "95d5a714663c83fe2f9e36bf98b595e9c9b27c066ac616537a1db3e54ae3fc4a",
-            "d8e221b04d4d104ba5b181f6261cf13021b6ccd1e96e679299f2ac53dbded435",
-        ],
-    ]
 }
 
 /// Follows a redirect only to another HTTPS URL, so a download can't be downgraded to plain HTTP.

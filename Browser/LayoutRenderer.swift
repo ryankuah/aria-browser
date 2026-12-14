@@ -40,6 +40,8 @@ struct LayoutEnvironment {
     var favicon: (String) -> NSImage? = { _ in nil }
     /// Renders an embedded WebView primitive (`webview({ tab })`) keyed by stable tab ID.
     var webView: ((String?, CGFloat) -> AnyView)? = nil
+    var surface: ((LayoutNode) -> AnyView)? = nil
+    var arrangements: Arrangements = [:]
     var accent: Color = .accentColor
     /// What each kind of list shows, newest first where that matters, as `ListRows` makes them.
     var listItems: [ListSource: [AnyJSON]] = [:]
@@ -194,12 +196,13 @@ struct LayoutWindowView: View {
         ZStack(alignment: .topLeading) {
             Color.clear.allowsHitTesting(false)
             ForEach(document.root.filter {
-                $0.type != LayoutDocument.webViewType && $0.role != .hover && !hidden.contains($0.id)
+                ($0.type != LayoutDocument.webViewType || environment.surface != nil) && $0.role != .hover && !hidden.contains($0.id)
             }) { node in
                 if let rect = frames.frames[node.id], rect.width > 0, rect.height > 0 {
                     let definition = environment.definition(node.name)
                     PlacedNodeView(node: node, rect: rect, frames: frames, hidden: hidden, host: node.name,
                                    environment: environment, occludes: occludesWebView)
+                        .zIndex(node.flattened.contains { $0.type == LayoutDocument.webViewType } ? 0 : 1)
                         .transition(ComponentMotion.transition(definition, edge: ComponentMotion.edge(definition, rect: rect, in: size),
                                                                reveal: rect))
                 }
@@ -253,6 +256,8 @@ struct PlacedNodeView: View {
             .help(environment.definition(node.type)?.title ?? "Panel")
             .accessibilityLabel(environment.definition(node.type)?.title ?? "Panel")
             .modifier(OcclusionModifier(enabled: occludes))
+        } else if node.type == LayoutDocument.webViewType {
+            environment.surface?(node)
         } else if node.isPanel {
             PanelView(node: node, frames: frames, hidden: hidden, host: host, environment: environment,
                       occludes: occludes && !clickThrough)
@@ -281,6 +286,7 @@ struct PanelView: View {
 
     var body: some View {
         let settings = node.settings
+        let containsPage = node.flattened.contains { $0.type == LayoutDocument.webViewType }
         let frame = frames.frames[node.id] ?? .zero
         let style = settings.background
         let radius = CGFloat(settings.cornerRadius)
@@ -298,7 +304,8 @@ struct PanelView: View {
                     let local = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
                     let definition = environment.definition(child.name)
                     PlacedNodeView(node: child, rect: local, frames: frames, hidden: hidden, host: host,
-                                   environment: environment, occludes: occludes && style == "none")
+                                   environment: environment, occludes: occludes && (style == "none" || containsPage))
+                        .zIndex(child.flattened.contains { $0.type == LayoutDocument.webViewType } ? 0 : 1)
                         .transition(ComponentMotion.transition(
                             definition, edge: ComponentMotion.edge(definition, rect: local, in: frame.size), reveal: local))
                 }
@@ -310,7 +317,7 @@ struct PanelView: View {
         }
         .clipShape(shape)
         .overlay { ComponentBorder(edge: settings.border, shape: shape).allowsHitTesting(false) }
-        .modifier(OcclusionModifier(enabled: occludes && style != "none"))
+        .modifier(OcclusionModifier(enabled: occludes && style != "none" && !containsPage))
     }
 }
 
@@ -376,12 +383,15 @@ struct ItemListView: View {
         let shows = geometry.size.width > 0 && geometry.size.height > 0
         let edge = settings.slideFrom ?? settings.anchor
         let animates = settings.animation == .slide
+        let drop = settings.provider.flatMap { environment.definition($0)?.onListDrop }
         let items = ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                 let rect = index < geometry.items.count ? geometry.items[index] : .zero
                 ItemView(node: row.item, source: settings.source, data: row.data, size: rect.size, host: host,
                          environment: environment, occludes: occludes && style == "none", list: context)
+                    .frame(width: rect.width, height: rect.height)
+                    .id(row.id)
                     .position(x: rect.midX, y: rect.midY)
                     .transition(animates
                         ? .asymmetric(insertion: ComponentMotion.reveal(from: edge, in: rect).combined(with: .opacity),
@@ -393,8 +403,9 @@ struct ItemListView: View {
             }
         }
         .frame(width: geometry.content.width, height: geometry.content.height)
-        .modifier(TabListDrop(enabled: settings.source == .tabs && !environment.isPreview,
-                              tabs: rows.map { $0.data["tabId"]?.string },
+        .modifier(ListDrop(enabled: drop != nil && !environment.isPreview,
+                              ids: rows.map { $0.data["_originalID"]?.string },
+                              action: drop, owner: LayoutStore.providerName(of: node),
                               rects: Array(geometry.items.prefix(rows.count)), horizontal: settings.isRow,
                               gap: $dropGap, environment: environment))
         return ZStack(alignment: .topLeading) {
@@ -405,7 +416,13 @@ struct ItemListView: View {
             if hasItems {
                 Group {
                     if geometry.scrolls {
-                        ScrollView(settings.isRow ? .horizontal : .vertical) { items }.scrollIndicators(.automatic)
+                        ScrollViewReader { proxy in
+                            ScrollView(settings.isRow ? .horizontal : .vertical) { items }
+                                .scrollIndicators(.automatic)
+                                .onChange(of: rows.first(where: { $0.data["selected"]?.bool == true })?.id, initial: true) { _, id in
+                                    if let id { proxy.scrollTo(id) }
+                                }
+                        }
                     } else {
                         items
                     }
@@ -425,15 +442,13 @@ struct ItemListView: View {
         .overlay { if shows { ComponentBorder(edge: settings.border, shape: shape).allowsHitTesting(false) } }
         .modifier(SolidIf(enabled: style != "none" && shows))
         .modifier(OcclusionModifier(enabled: occludes && style != "none" && shows))
-        .modifier(BookmarkListDrop(enabled: settings.source == .bookmarks && !environment.isPreview,
-                                   environment: environment))
         .frame(width: frame.width, height: frame.height, alignment: settings.grow == .up ? .bottom : .topLeading)
         .animation(animates ? .spring(duration: 0.35, bounce: 0.12) : nil, value: rows.map(\.id))
         .onAppear {
             // History lists, and providers that rank history, need it fetched while they show.
             let ranksHistory = settings.provider.flatMap { environment.definition($0)?.uses.contains("history") } == true
-            if ranksHistory || settings.source == .history {
-                let limit = settings.source == .history ? max(200, settings.limit * 4) : 200
+            if ranksHistory {
+                let limit = max(200, settings.limit * 4)
                 environment.perform(PieceAction(kind: .command, target: "refreshHistory", arg: AnyJSON(limit)), "", host, .lifecycle, nil)
             }
         }
@@ -623,9 +638,10 @@ struct ItemView: View {
         .onHover { hovering in if node.isItem && !environment.isPreview { isHovered = hovering } }
         .onTapGestureIf(tap != nil) { if let tap { environment.perform(tap, "", host, .userAction, nil) } }
         .cursor(tap != nil ? .pointingHand : .arrow)
-        .help(trusted ? data?["help"]?.string ?? "" : "")
-        .modifier(DragIf(payload: trusted && !environment.isPreview ? data?["drag"]?.string : nil))
-        .modifier(RowMenu(entries: trusted && !environment.isPreview ? data?["menu"]?.array ?? [] : [], environment: environment))
+        .help(data?["help"]?.string ?? "")
+        .modifier(DragIf(payload: !environment.isPreview ? data?["drag"]?.string : nil))
+        .modifier(RowMenu(entries: !environment.isPreview ? data?["menu"]?.array ?? [] : [],
+                          list: context, id: row, environment: environment))
         .modifier(OcclusionModifier(enabled: occludes && node.isItem))
     }
 }
@@ -643,7 +659,16 @@ extension LayoutNode {
 /// A row's right-click menu: `{ label, icon, command, arg, destructive, enabled }` entries, or `{ divider: true }`.
 private struct RowMenu: ViewModifier {
     let entries: [AnyJSON]
+    let list: ItemListContext
+    let id: String?
     let environment: LayoutEnvironment
+
+    private func action(_ entry: AnyJSON) -> PieceAction? {
+        if list.trusted { return ListRowAction.decode(entry) }
+        guard let id, let choice = entry["id"]?.string else { return nil }
+        return PieceAction(kind: .command, target: "chooseRow",
+            arg: ["list": AnyJSON(list.listID), "id": AnyJSON(id), "action": AnyJSON(choice)])
+    }
 
     func body(content: Content) -> some View {
         if entries.isEmpty {
@@ -653,7 +678,7 @@ private struct RowMenu: ViewModifier {
                 ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
                     if entry["divider"]?.bool == true {
                         Divider()
-                    } else if let label = entry["label"]?.string, let action = ListRowAction.decode(entry) {
+                    } else if let label = entry["label"]?.string, let action = action(entry) {
                         Button(role: entry["destructive"]?.bool == true ? .destructive : nil) {
                             environment.perform(action, "", "", .userAction, nil)
                         } label: {
@@ -667,13 +692,12 @@ private struct RowMenu: ViewModifier {
     }
 }
 
-/// Takes a tab dragged into a tab list, over its rows. One target spans every row, and where the
-/// tab lands comes from the pointer: before the first row whose middle is past it, else at the end.
-/// (A target on each row inside one on the list let the list's take the drop, so tabs went to the end.)
-private struct TabListDrop: ViewModifier {
+/// One target spans all rows. The provider decides how to interpret the text.
+private struct ListDrop: ViewModifier {
     let enabled: Bool
-    /// Each row's tab, in order.
-    let tabs: [String?]
+    let ids: [String?]
+    let action: PieceAction?
+    let owner: String
     /// Each row's frame, in the coordinates of the view this is on.
     let rects: [CGRect]
     let horizontal: Bool
@@ -693,14 +717,16 @@ private struct TabListDrop: ViewModifier {
     }
 
     @MainActor
-    fileprivate func move(tab: String, before index: Int) {
-        let before = index < tabs.count ? tabs[index].map(AnyJSON.init) ?? .null : .null
-        environment.perform(PieceAction(kind: .command, target: "moveTab", arg: ["id": AnyJSON(tab), "before": before]),
-                            "", "", .userAction, nil)
+    fileprivate func move(_ text: String, before index: Int) {
+        let before = index < ids.count ? ids[index].map(AnyJSON.init) ?? .null : .null
+        if let action {
+            environment.perform(action, owner, owner, .userAction, ["text": AnyJSON(text), "before": before])
+            return
+        }
     }
 
     private struct Delegate: DropDelegate {
-        let modifier: TabListDrop
+        let modifier: ListDrop
 
         func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.plainText]) }
 
@@ -720,40 +746,11 @@ private struct TabListDrop: ViewModifier {
             guard let provider = info.itemProviders(for: [.plainText]).first else { return false }
             let modifier = modifier
             _ = provider.loadObject(ofClass: NSString.self) { value, _ in
-                guard let text = value as? String, text.hasPrefix("tab:") else { return }
-                let tab = String(text.dropFirst(4))
-                DispatchQueue.main.async { modifier.move(tab: tab, before: index) }
+                guard let text = value as? String else { return }
+                DispatchQueue.main.async { modifier.move(text, before: index) }
             }
             return true
         }
-    }
-}
-
-/// Takes a tab dragged anywhere onto a bookmark list, and bookmarks it.
-private struct BookmarkListDrop: ViewModifier {
-    let enabled: Bool
-    let environment: LayoutEnvironment
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.onDrop(of: [.plainText], isTargeted: nil) { providers in
-                guard let provider = providers.first else { return false }
-                let modifier = self
-                _ = provider.loadObject(ofClass: NSString.self) { value, _ in
-                    guard let text = value as? String, text.hasPrefix("tab:") else { return }
-                    let tab = String(text.dropFirst(4))
-                    DispatchQueue.main.async { modifier.bookmark(tab: tab) }
-                }
-                return true
-            }
-        } else {
-            content
-        }
-    }
-
-    @MainActor
-    private func bookmark(tab: String) {
-        environment.perform(PieceAction(kind: .command, target: "bookmarkTab", arg: AnyJSON(tab)), "", "", .userAction, nil)
     }
 }
 
@@ -821,6 +818,13 @@ struct ItemPartView: View {
             return Choice(id: actionID, label: label, primary: action["primary"]?.bool ?? false,
                           destructive: action["destructive"]?.bool ?? false, action: run)
         }
+    }
+
+    private var iconAction: PieceAction? {
+        if trusted { return ListRowAction.decode(item["iconTap"]) }
+        guard let action = item["iconAction"]?.string, !id.isEmpty else { return nil }
+        return PieceAction(kind: .command, target: "chooseRow",
+            arg: ["list": AnyJSON(context.listID), "id": AnyJSON(id), "action": AnyJSON(action)])
     }
 
     private var close: PieceAction? {
@@ -897,7 +901,7 @@ struct ItemPartView: View {
                     .font(.system(size: max(8, side * 0.7)))
                     .foregroundStyle(tint)
                     .frame(width: size.width, height: size.height)
-                if let iconTap = trusted ? ListRowAction.decode(item["iconTap"]) : nil {
+                if let iconTap = iconAction {
                     Button { perform(iconTap) } label: { glyph.contentShape(Rectangle()) }.buttonStyle(.plain)
                 } else {
                     glyph
@@ -966,7 +970,7 @@ struct ItemPartView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(source == .tabs ? "Close Tab" : "Dismiss")
+            .help(item["dismissLabel"]?.string ?? "Dismiss")
         case "ItemField":
             NoticeFieldsView(item: item, size: size, environment: environment) {
                 if let primary = choices.first(where: \.primary) { perform(primary.action) }
@@ -1091,19 +1095,7 @@ enum ListSamples {
     static func item(_ source: ListSource, kind: String, finished: Bool = false, provider: ProviderSpec? = nil) -> AnyJSON {
         switch source {
         case .notices: notice(kind: kind, finished: finished)
-        case .downloads: download(finished: finished)
         case .component: provider?.sample(kind: kind) ?? ["id": AnyJSON("preview-\(kind)"), "kind": AnyJSON(kind)]
-        case .tabs:
-            ["id": "preview-tab", "kind": "tab", "title": "Aria — a browser you arrange", "message": "github.com",
-             "favicon": "", "icon": "speaker.wave.2.fill", "active": true, "close": ["command": "closeTab"]]
-        case .bookmarks:
-            ["id": "preview-bookmark", "kind": "bookmark", "title": "Reading list", "message": "example.com",
-             "favicon": "", "close": ["command": "closeTab"]]
-        case .history:
-            ["id": "preview-visit", "kind": "visit", "title": "How browsers paint", "message": "web.dev/articles/rendering",
-             "favicon": "", "badge": "2 hr ago"]
-        case .profiles:
-            ["id": "preview-profile", "kind": "profile", "title": "Personal", "icon": "person.crop.circle", "active": true]
         case .autofill:
             switch kind {
             case "passkey":
@@ -1285,7 +1277,14 @@ struct ComponentView: View {
         let border = props["border"]?.string ?? "none"
         let shape = ComponentShape(radius: style == "none" && border != "outline" ? 0 : radius, corners: corners)
         Group {
-            if let tree = environment.trees[node.name] {
+            if let definition = environment.definition(node.name), let app = definition.application, let owner = definition.identity {
+                if environment.isPreview {
+                    Label(definition.title, systemImage: definition.icon).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    InstalledApplication(surface: ApplicationSurface(document: app, owner: owner,
+                        export: definition.baseType ?? definition.type, range: definition.services[app.contract] ?? ""))
+                }
+            } else if let tree = environment.trees[node.name] {
                 PieceView(piece: tree, path: "0", node: node, host: host, axis: axis, environment: environment)
             } else if environment.isPreview {
                 let error = environment.errors[node.name]
@@ -1916,7 +1915,7 @@ struct PieceTextField: View {
                 return
             }
             @MainActor func firstWebView(in view: NSView) -> WKWebView? {
-                if let web = view as? WKWebView, !web.isHidden, web.window != nil, web.bounds.width > 1 { return web }
+                if let web = view as? BrowserWebView, web.isFocusedPane, !web.isHidden, web.window != nil, web.bounds.width > 1 { return web }
                 for subview in view.subviews {
                     if let found = firstWebView(in: subview) { return found }
                 }

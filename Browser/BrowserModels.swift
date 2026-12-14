@@ -222,7 +222,6 @@ struct BrowserBookmark: Identifiable, Equatable {
     var title: String
     var url: URL
     var favicon: NSImage?
-    var tabID: BrowserTab.ID?
 
     var displayTitle: String {
         browserDisplayTitle(title, url: url)

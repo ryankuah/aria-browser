@@ -18,10 +18,10 @@ const normalizeSiteOrigin = (rawInput) => {
   return scheme + "://" + authority;
 };
 
-/** @param {PasswordItem} item @param {boolean} canFill */
-/** How the add-login fields look. */
+/** @type {Omit<TextFieldOptions, "bind">} */
 const fieldLook = { size: 13, padding: [10, 7], background: "primary/0.07", cornerRadius: 8 };
 
+/** @param {PasswordItem} item @param {boolean} canFill */
 const credentialRow = (item, canFill) => {
   const siteLabel = item.displayHost || item.origin;
   return row([

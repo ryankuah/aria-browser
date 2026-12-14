@@ -88,10 +88,10 @@ enum NativeControls {
     }
 
     private static let buttonActionOrder = [
-        "none", "back", "forward", "reload", "stop", "home", "newTab", "reopenTab", "closeTab", "editAddress",
-        "copyLink", "bookmarkTab", "muteTab", "zoomIn", "zoomOut", "resetZoom", "find", "findNext", "findPrevious",
+        "none", "back", "forward", "reload", "stop", "home", "newPage", "reopenPage", "closePage", "editAddress",
+        "copyLink", "saveBookmark", "mutePage", "zoomIn", "zoomOut", "resetZoom", "find", "findNext", "findPrevious",
         "history", "downloads", "downloadsFolder", "revealLatestDownload", "settings", "profiles", "customize",
-        "makeDefaultBrowser", "console", "camera", "microphone", "open", "toggle", "close", "navigate", "openTab",
+        "makeDefaultBrowser", "console", "camera", "microphone", "open", "toggle", "close", "navigate", "openAddress",
     ]
 
     private static let buttonActions: [String: ButtonAction] = [
@@ -101,13 +101,13 @@ enum NativeControls {
         "reload": ButtonAction(icon: "arrow.clockwise", label: "Reload", run: cmd("reload"), enabled: { $0.bool("hasPage") }),
         "stop": ButtonAction(icon: "xmark", label: "Stop", run: cmd("stop"), enabled: { $0.bool("isLoading") }),
         "home": ButtonAction(icon: "house", label: "Home"),
-        "newTab": ButtonAction(icon: "plus", label: "New Tab", run: cmd("newTab")),
-        "reopenTab": ButtonAction(icon: "arrow.uturn.backward", label: "Reopen Closed Tab", run: cmd("reopenTab")),
-        "closeTab": ButtonAction(icon: "xmark", label: "Close Tab", run: cmd("closeTab"), enabled: { $0.bool("hasPage") }),
+        "newPage": ButtonAction(icon: "plus", label: "New Tab", run: cmd("newPage")),
+        "reopenPage": ButtonAction(icon: "arrow.uturn.backward", label: "Reopen Closed Tab", run: cmd("reopenPage")),
+        "closePage": ButtonAction(icon: "xmark", label: "Close Tab", run: cmd("closePage"), enabled: { $0.bool("hasPage") }),
         "editAddress": ButtonAction(icon: "magnifyingglass", label: "Open Location", run: cmd("editAddress")),
         "copyLink": ButtonAction(icon: "link", label: "Copy Link", run: cmd("copyLink"), enabled: { $0.bool("hasPage") }),
-        "bookmarkTab": ButtonAction(icon: "bookmark", label: "Bookmark Tab", run: cmd("bookmarkTab"), enabled: { $0.bool("hasPage") }),
-        "muteTab": ButtonAction(icon: "speaker.slash", label: "Mute Tab", run: cmd("muteTab"), enabled: { $0.bool("hasPage") }),
+        "saveBookmark": ButtonAction(icon: "bookmark", label: "Bookmark Tab", run: cmd("saveBookmark"), enabled: { $0.bool("hasPage") }),
+        "mutePage": ButtonAction(icon: "speaker.slash", label: "Mute Tab", run: cmd("mutePage"), enabled: { $0.bool("hasPage") }),
         "zoomIn": ButtonAction(icon: "plus.magnifyingglass", label: "Zoom In", run: cmd("zoomIn"), enabled: { $0.bool("hasPage") }),
         "zoomOut": ButtonAction(icon: "minus.magnifyingglass", label: "Zoom Out", run: cmd("zoomOut"), enabled: { $0.bool("hasPage") }),
         "resetZoom": ButtonAction(icon: "1.magnifyingglass", label: "Actual Size", run: cmd("resetZoom"), enabled: { $0.bool("hasPage") }),
@@ -135,7 +135,7 @@ enum NativeControls {
         "toggle": ButtonAction(icon: "rectangle.on.rectangle", label: "Open or Close"),
         "close": ButtonAction(icon: "xmark", label: "Close"),
         "navigate": ButtonAction(icon: "arrow.forward", label: "Go"),
-        "openTab": ButtonAction(icon: "plus.square", label: "Open in New Tab"),
+        "openAddress": ButtonAction(icon: "plus.square", label: "Open in New Tab"),
     ]
 
     private static let securityColor = [
@@ -151,7 +151,7 @@ enum NativeControls {
         return make(
             type: type, icon: "button.horizontal",
             summary: "A button. Choose what it shows, what clicking it does, and how it looks.",
-            group: "Generic", width: 28, height: 28, uses: ["page", "downloads", "settings"],
+            group: "Generic", width: 28, height: 28, uses: ["page", "pages", "bookmarks", "downloads", "settings"],
             props: [
                 choice("content", ["icon", "label", "icon and label", "address", "download count"], "icon", "Shows"),
                 textProp("icon", "", "Icon (SF Symbol; empty uses the action’s)"),
@@ -170,9 +170,9 @@ enum NativeControls {
                   summary: "Shows the page’s address. Clicking it opens the address field’s panel, like ⌘L.",
                   width: 216, height: 34, ["content": "address", "action": "editAddress", "style": "address"]),
                 p("Copy link", "link", "Navigation", ["action": "copyLink"]),
-                p("New tab", "plus", "Tabs", ["action": "newTab"]),
-                p("Reopen closed tab", "arrow.uturn.backward", "Tabs", ["action": "reopenTab"]),
-                p("Bookmark tab", "bookmark", "Bookmarks", ["action": "bookmarkTab"]),
+                p("New tab", "plus", "Tabs", ["action": "newPage"]),
+                p("Reopen closed tab", "arrow.uturn.backward", "Tabs", ["action": "reopenPage"]),
+                p("Bookmark tab", "bookmark", "Bookmarks", ["action": "saveBookmark"]),
                 p("Zoom in", "plus.magnifyingglass", "Find & zoom", ["action": "zoomIn"]),
                 p("Zoom out", "minus.magnifyingglass", "Find & zoom", ["action": "zoomOut"]),
                 p("Actual size", "1.magnifyingglass", "Find & zoom", ["action": "resetZoom"]),
@@ -209,21 +209,23 @@ enum NativeControls {
         case "none": return nil
         case "home":
             let address = target.isEmpty ? "https://www.google.com" : target
-            return PieceAction(kind: state.bool("hasPage") ? .navigate : .openTab, target: address)
+            return PieceAction(kind: state.bool("hasPage") ? .navigate : .openAddress, target: address)
         case "revealLatestDownload":
             return state.array("downloads").first?["id"]?.string.map { cmd("revealDownload", AnyJSON($0)) }
         case "open": return target.isEmpty ? nil : PieceAction(kind: .open, target: target)
         case "toggle": return target.isEmpty ? nil : PieceAction(kind: .toggle, target: target)
         case "close": return PieceAction(kind: .close, target: target)
         case "navigate": return target.isEmpty ? nil : PieceAction(kind: .navigate, target: target)
-        case "openTab": return target.isEmpty ? nil : PieceAction(kind: .openTab, target: target)
-        default: return buttonActions[name]?.run
+        case "openAddress": return target.isEmpty ? nil : PieceAction(kind: .openAddress, target: target)
+        default:
+            if name.hasPrefix("command.") { return cmd(String(name.dropFirst(8)), target.isEmpty ? nil : AnyJSON(target)) }
+            return buttonActions[name]?.run
         }
     }
 
     private static func renderButton(_ props: [String: JSONValue], _ state: State) -> Piece {
         let name = props["action"]?.string ?? "none"
-        let entry = buttonActions[name] ?? buttonActions["none"]!
+        let entry = buttonActions[name] ?? ButtonAction(icon: "bolt", label: String(name.dropFirst(8)))
         let action = buttonAction(name, target: props["target"]?.string ?? "", state: state)
         let enabled = action != nil && entry.enabled(state)
         let active = entry.active(state)

@@ -247,7 +247,7 @@ export default defineAddon({
       summary: "It keeps to the video’s nearest corner. Double-click a row to move its parts.",
     },
   },
-  permissions: [],
+  permissions: ["site-script:videoDetector"],
 
   async setup() {
     return {

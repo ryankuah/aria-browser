@@ -8,37 +8,15 @@ import SwiftUI
 /// `.field`-anchored panels hang from the focused field, `.video`-anchored panels keep their distance
 /// from the video's nearest corner, and `.page`-anchored panels sit directly inside the WebView frame.
 enum PageContentLayout {
-    /// Legacy standalone filename imported once when migrating v14/v15 profiles to v16.
-    static let legacyFileName = "page-content.json"
-    static let autofillPanelID = "autofill"
-    static let videoPanelID = "video"
-
     static func anchor(of panel: LayoutNode) -> PanelSettings.PageAnchor {
         if let anchor = panel.settings.anchor { return anchor }
-        if panel.id == videoPanelID || panel.children.contains(where: { $0.isList && $0.listSettings.source == .video }) {
+        if panel.children.contains(where: { $0.isList && $0.listSettings.source == .video }) {
             return .video
         }
-        if panel.id == autofillPanelID || panel.children.contains(where: { $0.isList && $0.listSettings.source == .autofill }) {
+        if panel.children.contains(where: { $0.isList && $0.listSettings.source == .autofill }) {
             return .field
         }
         return .page
-    }
-
-    /// Normalizes legacy or default page overlay panels to pinned top-left coordinates in `canvasSize`
-    /// and ensures each panel carries an explicit `anchor`.
-    static func normalizedPanels(from panels: [LayoutNode], natural: (LayoutNode) -> CGSize = { _ in CGSize(width: 260, height: 160) }) -> [LayoutNode] {
-        let reference = CGRect(origin: .zero, size: canvasSize)
-        return panels.map { panel in
-            var panel = panel
-            let rect = panel.layout.rect(in: reference, natural: natural(panel))
-            panel.layout = Placement(left: rect.minX, top: rect.minY, width: rect.width, height: rect.height)
-            var settings = panel.settings
-            if settings.anchor == nil {
-                settings.anchor = anchor(of: panel)
-                panel.panel = settings
-            }
-            return panel
-        }
     }
 
     // MARK: Reference geometry for saved layouts
@@ -49,32 +27,6 @@ enum PageContentLayout {
     static let field = CGRect(x: 48, y: 128, width: 272, height: 30)
     /// Its video, which video-anchored panels sit over.
     static let video = CGRect(x: 368, y: 56, width: 352, height: 198)
-
-    static var defaultPanels: [LayoutNode] {
-        var autofill = PanelSettings(title: "Autofill")
-        autofill.cornerRadius = 11
-        autofill.border = "outline"
-        autofill.animation = .none
-        autofill.anchor = .field
-        var control = PanelSettings(title: "Video control")
-        control.cornerRadius = 10
-        control.animation = .none
-        control.anchor = .video
-        return [
-            LayoutNode(id: autofillPanelID, type: LayoutDocument.panelType,
-                       layout: Placement(left: field.minX, top: field.maxY + 4, width: 300, height: 166),
-                       panel: autofill,
-                       children: [.list(.autofill, id: "autofill-list", layout: Placement(left: 5, top: 5, right: 5, bottom: 5))]),
-            LayoutNode(id: videoPanelID, type: LayoutDocument.panelType,
-                       layout: Placement(left: video.minX + 10, top: video.minY + 10, width: 150, height: 38),
-                       panel: control,
-                       children: [.list(.video, id: "video-list", layout: Placement(left: 4, top: 4, right: 4, bottom: 4))]),
-        ]
-    }
-
-    static var defaultDocument: LayoutDocument {
-        LayoutDocument(root: defaultPanels)
-    }
 
     // MARK: Placing it on a page
 

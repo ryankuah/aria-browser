@@ -9,6 +9,7 @@ struct BrowserStartupData: Sendable {
     var neverSaveOrigins: [String] = []
     var passkeys: [StoredPasskey] = []
     var session: StoredBrowserSession?
+    var presentation: AnyJSON?
     var databaseOverview: StoredDatabaseOverview?
 }
 
@@ -43,8 +44,6 @@ actor BrowserPersistenceStore {
     private var didAttemptOpen = false
     private var didRunDownloadRecovery = false
     private var didPruneSessions = false
-    private var didMigratePlaintextPasswords = false
-    private var didMigrateKeychainPasswords = false
 
     init(profileID: String = BrowserProfile.defaultID, databaseURL: URL? = nil) {
         self.profileID = profileID
@@ -56,8 +55,6 @@ actor BrowserPersistenceStore {
         database = nil
         didAttemptOpen = false
         didRunDownloadRecovery = false
-        didMigratePlaintextPasswords = false
-        didMigrateKeychainPasswords = false
     }
 
     func loadStartupData(
@@ -83,25 +80,18 @@ actor BrowserPersistenceStore {
             return recent
         }
         data.bookmarks = load(default: []) { try $0.loadBookmarks() }
-        data.loginCredentials = load(default: []) { database in
-            migratePlaintextPasswordsIfNeeded(database: database)
-            let credentials = try database.loadLoginCredentials()
-            migrateKeychainPasswordsIfNeeded(credentials, database: database)
-            return credentials
-        }
+        data.loginCredentials = loadLoginCredentials()
         data.neverSaveOrigins = load(default: []) { try $0.loadNeverSaveOrigins() }
         data.passkeys = load(default: []) { try $0.loadPasskeys() }
+        data.presentation = load(default: AnyJSON?.none) { try $0.loadPresentation(sessionID: sessionID) }
         data.session = load(default: StoredBrowserSession?.none) { try $0.loadSession(sessionID: sessionID) }
         return data
     }
 
-    func saveSession(
-        sessionID: String = BrowserDatabase.defaultSessionID,
-        tabs: [BrowserTabSnapshot],
-        selectedTabID: UUID?
-    ) {
-        save("Browser session save failed") {
-            try $0.saveSession(sessionID: sessionID, tabs: tabs, selectedTabID: selectedTabID)
+    func saveSession(_ snapshot: WindowSnapshot, sessionID: String, replacing previous: String? = nil) {
+        save("Window snapshot save failed") {
+            try $0.saveSession(sessionID: sessionID, pages: snapshot.pages, focusedPageID: snapshot.focused,
+                               presentation: snapshot.presentation, replacing: previous)
         }
     }
 
@@ -125,24 +115,11 @@ actor BrowserPersistenceStore {
     }
 
     func loadLoginCredentials() -> [StoredLoginCredential] {
-        load(default: []) { database in
-            migratePlaintextPasswordsIfNeeded(database: database)
-            let credentials = try database.loadLoginCredentials()
-            migrateKeychainPasswordsIfNeeded(credentials, database: database)
-            return credentials
-        }
+        load(default: []) { try $0.loadLoginCredentials() }
     }
 
     func loadLoginCredentials(forOrigin origin: String) -> [StoredLoginCredential] {
-        load(default: []) { database in
-            migratePlaintextPasswordsIfNeeded(database: database)
-            let credentials = try database.loadLoginCredentials(forOrigin: origin)
-            if !didMigrateKeychainPasswords {
-                let all = try database.loadLoginCredentials()
-                migrateKeychainPasswordsIfNeeded(all, database: database)
-            }
-            return credentials
-        }
+        load(default: []) { try $0.loadLoginCredentials(forOrigin: origin) }
     }
 
     func saveLoginCredentialsBatch(_ entries: [(credential: StoredLoginCredential, password: String)]) -> Int {
@@ -304,7 +281,7 @@ actor BrowserPersistenceStore {
     func recordHistoryVisit(
         url: URL,
         title: String,
-        tabID: UUID?,
+        pageID: UUID?,
         journeyID: UUID?,
         parentVisitID: Int64?
     ) -> Int64? {
@@ -312,7 +289,7 @@ actor BrowserPersistenceStore {
             try database.recordHistoryVisit(
                 url: url,
                 title: title,
-                tabID: tabID,
+                pageID: pageID,
                 journeyID: journeyID,
                 parentVisitID: parentVisitID
             )
@@ -328,75 +305,6 @@ actor BrowserPersistenceStore {
     func loadHistorySnapshot(limit: Int) -> StoredHistorySnapshot {
         load(default: StoredHistorySnapshot(visits: [], treeNodes: [], faviconsByOrigin: [:])) {
             try $0.loadRecentHistorySnapshot(limit: limit)
-        }
-    }
-
-    /// Copy older Keychain credentials. Keep the originals for people returning to 1.5.4.
-    private func migrateKeychainPasswordsIfNeeded(_ credentials: [StoredLoginCredential], database: BrowserDatabase) {
-        guard !didMigrateKeychainPasswords else { return }
-        didMigrateKeychainPasswords = true
-        guard let missing = try? database.credentialIDsWithoutSecret(), !missing.isEmpty else { return }
-        var secretsToSave: [(id: UUID, sealed: Data)] = []
-        for credential in credentials where missing.contains(credential.id) {
-            guard let password = try? BrowserCredentialKeychain.password(for: credential, profileID: profileID) else {
-                continue
-            }
-            do {
-                secretsToSave.append((credential.id, try BrowserSecretBox.seal(password, profileID: profileID)))
-            } catch {
-                NSLog("Failed to move a Keychain password into the database: \(error.localizedDescription)")
-            }
-        }
-        if !secretsToSave.isEmpty {
-            do {
-                try database.savePasswordSecretsBatch(secretsToSave)
-            } catch {
-                NSLog("Failed to save migrated Keychain passwords: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    /// Migrates any plaintext logins previously written to `addon_kv["passwords"]` into
-    /// `login_credentials`, sealed, and scrubs the plaintext rows from SQLite.
-    private func migratePlaintextPasswordsIfNeeded(database: BrowserDatabase) {
-        guard !didMigratePlaintextPasswords else { return }
-        didMigratePlaintextPasswords = true
-        guard let legacyBucket = try? database.loadAddonKV(namespace: "passwords"), !legacyBucket.isEmpty else { return }
-
-        for (key, raw) in legacyBucket {
-            guard let password = raw["password"]?.string, !password.isEmpty else {
-                continue
-            }
-            let rawOrigin = raw["origin"]?.string ?? raw["host"]?.string ?? ""
-            guard let parsed = StoredLoginCredential.parseOrigin(from: rawOrigin) else {
-                continue
-            }
-            let username = (raw["username"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let updatedAt: Date = {
-                if let ms = raw["updatedAt"]?.number, ms > 0 {
-                    return Date(timeIntervalSince1970: ms > 1_000_000_000_000 ? ms / 1000 : ms)
-                }
-                return Date()
-            }()
-            let credential = StoredLoginCredential(
-                id: UUID(),
-                origin: parsed.origin,
-                scheme: parsed.scheme,
-                host: parsed.host,
-                port: parsed.port,
-                username: username,
-                usernameFieldName: nil,
-                passwordFieldName: nil,
-                createdAt: updatedAt,
-                updatedAt: updatedAt,
-                lastUsedAt: nil
-            )
-            do {
-                let sealed = try BrowserSecretBox.seal(password, profileID: profileID)
-                try database.migrateLegacyLogin(credential, sealed: sealed, sourceKey: key)
-            } catch {
-                NSLog("Failed to migrate a legacy password: \(error.localizedDescription)")
-            }
         }
     }
 

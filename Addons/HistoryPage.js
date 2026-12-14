@@ -52,7 +52,7 @@ const renderTreeNodes = (nodes, depth) => {
         help: node.url,
         menu: [
           { label: "Open", icon: "arrow.right.circle", action: sdk.page.navigate(node.url) },
-          { label: "Open in New Tab", icon: "plus.square", action: sdk.tabs.open(node.url) },
+          { label: "Open in New Tab", icon: "plus.square", action: sdk.pages.openAddress(node.url) },
           "divider",
           { label: "Copy URL", icon: "doc.on.doc", action: sdk.clipboard.copy(node.url) },
         ],
@@ -85,7 +85,7 @@ const visitRow = (visit) =>
     help: visit.url,
     menu: [
       { label: "Open", icon: "arrow.right.circle", action: sdk.page.navigate(visit.url) },
-      { label: "Open in New Tab", icon: "plus.square", action: sdk.tabs.open(visit.url) },
+      { label: "Open in New Tab", icon: "plus.square", action: sdk.pages.openAddress(visit.url) },
       "divider",
       { label: "Copy URL", icon: "doc.on.doc", action: sdk.clipboard.copy(visit.url) },
     ],
@@ -109,6 +109,8 @@ export default defineComponent({
   opensAs: "page",
   route: "history",
   uses: ["history"],
+  hooks: [{ hook: "history.record", value: "allow" }],
+  keys: { "cmd+y": sdk.components.open() },
   handles: {
     history: sdk.components.open(),
   },

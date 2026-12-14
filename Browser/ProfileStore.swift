@@ -80,7 +80,7 @@ struct BrowserProfile: Codable, Equatable, Identifiable, Sendable {
             name: "Personal",
             icon: "person.crop.circle",
             accentHex: "#3B82F6",
-            websiteDataStoreUUID: nil,
+            websiteDataStoreUUID: UUID(),
             createdAt: Date(),
             skipEmptyOnboarding: false
         )
@@ -187,10 +187,7 @@ enum ProfileStoreError: LocalizedError {
 /// Manages browser profiles with isolated layouts, add-ons, keybinds, SQLite databases,
 /// Keychain credentials, and WebKit website data stores (cookies, localStorage, IndexedDB, caches).
 ///
-/// The `"default"` profile lives directly in `~/Library/Application Support/<bundleID>/`
-/// and uses `WKWebsiteDataStore.default()` to remain 100% backwards-compatible with
-/// existing installations. Additional profiles live under `Profiles/<id>/` with their
-/// own persistent `WKWebsiteDataStore(forIdentifier:)`.
+/// Every profile has an isolated website data store, including the initial profile.
 @MainActor
 final class ProfileStore: ObservableObject {
     static let shared = ProfileStore()
@@ -221,6 +218,7 @@ final class ProfileStore: ObservableObject {
     init(rootDirectory: URL? = nil) {
         self.rootDirectory = rootDirectory ?? URL.applicationSupportDirectory
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.ryankuah.browser", isDirectory: true)
+            .appendingPathComponent("Aria3", isDirectory: true)
         loadOrInitialize()
         if !pendingDeletions.isEmpty {
             Task { [weak self] in
@@ -385,10 +383,13 @@ final class ProfileStore: ObservableObject {
         let targetDir = directory(for: target)
         try? FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
 
+        for browser in BrowserWindowCoordinator.shared.browsers where browser.activeProfileID == activeProfileID {
+            browser.prepareForProfileChange()
+        }
         activeProfileID = target.id
         try? persistManifest()
 
-        AddonRuntime.shared.switchProfile(profileID: target.id, directory: targetDir, browserDatabaseURL: databaseURL(for: target))
+        AddonRuntime.shared.switchProfile(profileID: target.id, directory: targetDir)
         LayoutStore.shared.switchDirectory(to: targetDir)
         KeybindStore.shared.switchDirectory(to: targetDir)
     }
@@ -408,7 +409,8 @@ final class ProfileStore: ObservableObject {
         icon: String = "person.crop.circle",
         accentHex: String = "#3B82F6",
         copyConfigurationFrom sourceProfile: BrowserProfile? = nil,
-        switchToNew: Bool = true
+        switchToNew: Bool = true,
+        prepare: ((URL) throws -> Void)? = nil
     ) throws -> BrowserProfile {
         if isManifestReadOnly {
             throw ProfileStoreError.manifestReadOnly(manifestError ?? "unreadable manifest")
@@ -440,7 +442,7 @@ final class ProfileStore: ObservableObject {
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             if let sourceProfile {
                 let sourceDir = directory(for: sourceProfile)
-                for item in ["ui-config.json", "Addons", "Components", "addons-state.json", "keybinds.json", "aria.d.ts"] {
+                for item in ["ui-config.json", "Addons", "keybinds.json"] {
                     let src = sourceDir.appendingPathComponent(item)
                     let dst = stagingDir.appendingPathComponent(item)
                     if fm.fileExists(atPath: src.path) {
@@ -448,6 +450,19 @@ final class ProfileStore: ObservableObject {
                     }
                 }
             }
+            if let sourceProfile {
+                var settings = AddonStateFile.load(from: directory(for: sourceProfile))
+                settings.approvals.removeAll()
+                settings.catalogInstalls.removeAll()
+                let files = stagingDir.appendingPathComponent("Addons")
+                for entry in AddonCatalogStore.shared.catalog?.files ?? [] {
+                    guard let data = try? Data(contentsOf: files.appendingPathComponent(entry.name)),
+                          data.count == entry.size, AddonCatalogStore.sha256(data) == entry.sha256 else { continue }
+                    settings.catalogInstalls[entry.name] = .init(entry)
+                }
+                try JSONEncoder().encode(settings).write(to: stagingDir.appendingPathComponent(AddonStateFile.fileName))
+            }
+            try prepare?(stagingDir)
             try fm.moveItem(at: stagingDir, to: targetDir)
         } catch {
             try? fm.removeItem(at: stagingDir)
@@ -548,7 +563,6 @@ final class ProfileStore: ObservableObject {
     private func executeDeletion(_ record: PendingDeletion) async -> [String] {
         var errors = await Task.detached(priority: .utility) { () -> [String] in
             var backgroundErrors: [String] = []
-            BrowserCredentialKeychain.deleteAllPasswords(for: record.profileID)
             BrowserSecretBox.deleteKey(for: record.profileID)
 
             let fm = FileManager.default

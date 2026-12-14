@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-/// Structured SDK layer exposing browser capabilities (downloads, history, tabs,
+/// Structured SDK layer exposing browser capabilities (downloads, history, pages,
 /// bookmarks, page, engines, database, settings, console, notices, clipboard) to
 /// component add-ons with centralized security policy and memoized state encoding.
 @MainActor
@@ -45,7 +45,10 @@ final class AriaSDK {
             "editBookmark",
             "evalPage",
             "switchProfile",
-        ]).union(passwordCommands.subtracting(["refreshPasswords"]))
+            "useWorkspace", "openPage", "movePage", "navigatePage", "mutePage", "restorePage",
+            "saveBookmark", "removeBookmark", "openBookmark", "copyBookmark",
+            "newPage", "closePage", "reopenPage", "focusPage", "submitAddress", "togglePermission",
+        ]).union(protectedHostCommands).union(passwordCommands.subtracting(["refreshPasswords"]))
 
         /// Commands gated on a specific `uses` section when invoked by a component.
         static let databaseCommands: Set<String> = [
@@ -71,7 +74,7 @@ final class AriaSDK {
 
         /// Add-on-provided UI commands that have no native fallback unless an active component handles them.
         static let addonOnlyCommands: Set<String> = [
-            "find",
+            "find", "reopenPage",
             "editAddress",
             "console",
             "history",
@@ -79,19 +82,21 @@ final class AriaSDK {
         ]
 
         static func denialReason(_ command: String, origin: ActionOrigin, callerComponent: String, callerUses: Set<String>) -> String? {
-            if pointerOnlyCommands.contains(command), origin != .userAction {
-                return "Command \"\(command)\" requires a direct click."
+            if !isAllowed(command, origin: origin) {
+                let trigger = pointerOnlyCommands.contains(command) ? "a direct click" : "user interaction"
+                return "Command \"\(command)\" requires \(trigger)."
             }
-            if interactiveOnlyCommands.contains(command), origin == .lifecycle || origin == .inputChange || origin == .pageEvent {
-                return "Command \"\(command)\" requires user interaction."
-            }
-            if !callerComponent.isEmpty, let required = requiredSection(for: command), !callerUses.contains(required) {
+            if !isAuthorized(command, callerComponent: callerComponent, callerUses: callerUses),
+               let required = requiredSection(for: command) {
                 return "Command \"\(command)\" requires uses: [\"\(required)\"]."
             }
             return nil
         }
 
         static func requiredSection(for command: String) -> String? {
+            if ["useWorkspace", "openPage", "movePage", "navigatePage", "mutePage", "pageMetadata", "focusPage", "closePage"].contains(command) { return "pages" }
+            if command == "restorePage" { return "session" }
+            if ["saveBookmark", "removeBookmark", "openBookmark", "editBookmark", "copyBookmark"].contains(command) { return "bookmarks" }
             if databaseCommands.contains(command) { return "db" }
             if passwordCommands.contains(command) { return "passwords" }
             return nil
@@ -138,9 +143,9 @@ final class AriaSDK {
 
     func state(for browser: BrowserState, isDefaultBrowser: Bool, isDark: Bool, uses: Set<String>,
                includeHistoryData: Bool = true) -> RuntimeState {
-        let tab = browser.activeTab
+        let tab = browser.focusedPage
         let base: [String: AnyJSON] = [
-            "tabCount": AnyJSON(browser.tabs.count),
+            "pageCount": AnyJSON(browser.pages.open.count),
             "activeDownloadCount": AnyJSON(browser.downloads.filter { $0.status == .inProgress }.count),
             "hasPage": AnyJSON(tab != nil),
             "canGoBack": AnyJSON(tab?.canGoBack ?? false),
@@ -158,9 +163,9 @@ final class AriaSDK {
         ]
 
         var sections: [String: AnyJSON] = [:]
-        if uses.contains("tabs") {
-            sections["tabs"] = Tabs.encodeState(browser)
-        }
+        if uses.contains("pages") { sections["pages"] = browser.pageState }
+        if uses.contains("session") { sections["session"] = ["recent": .array(browser.recentlyClosed)] }
+        if uses.contains("platform") { sections["platform"] = LayoutStore.shared.capabilities }
         if uses.contains("bookmarks") {
             sections["bookmarks"] = Bookmarks.encodeState(browser)
         }
@@ -246,11 +251,11 @@ final class AriaSDK {
         switch parts[0] {
         case "tab":
             guard let uuid = UUID(uuidString: value) else { return nil }
-            return browser.tabs.first { $0.id == uuid }?.favicon
+            return browser.pages.open.first { $0.id == uuid }?.favicon
         case "bookmark":
             guard let uuid = UUID(uuidString: value),
                   let bookmark = browser.bookmarks.first(where: { $0.id == uuid }) else { return nil }
-            return bookmark.favicon ?? bookmark.tabID.flatMap { id in browser.tabs.first { $0.id == id }?.favicon }
+            return bookmark.favicon
         case "historyVisit":
             guard let id = Int64(value) else { return nil }
             return browser.historyVisitFaviconsByID[id]
@@ -296,7 +301,7 @@ final class AriaSDK {
             return true
         }
         if Page.execute(name, arg, in: browser) { return true }
-        if Tabs.execute(name, arg, in: browser) { return true }
+        if Pages.execute(name, arg, in: browser) { return true }
         if Profiles.execute(name, arg) { return true }
         if Database.execute(name, arg, callerComponent: callerComponent, in: browser) { return true }
         if Passwords.execute(name, arg, in: browser) { return true }
@@ -306,7 +311,6 @@ final class AriaSDK {
         if Settings.execute(name, arg, in: browser, defaultBrowser: defaultBrowser) { return true }
         if Console.execute(name, arg, in: browser) { return true }
         if Notices.execute(name, arg, callerComponent: callerComponent, in: browser) { return true }
-        if Window.execute(name, arg, in: browser) { return true }
         if Address.execute(name, arg, in: browser) { return true }
         if Clipboard.execute(name, arg) { return true }
 
@@ -480,59 +484,33 @@ final class AriaSDK {
     }
 
     @MainActor
-    enum Tabs {
-        static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            let bookmarkedTabIDs = Set(browser.bookmarks.compactMap(\.tabID))
-            let bookmarkedURLs = browser.bookmarks.map(\.url)
-            let visibleTabs = browser.tabs.filter { !bookmarkedTabIDs.contains($0.id) }
-            return .array(visibleTabs.map { tab in
-                let idString = tab.id.uuidString
-                let isBookmarked = bookmarkedTabIDs.contains(tab.id)
-                    || (tab.url.map { url in bookmarkedURLs.contains { BrowserNavigation.isSameBookmarkPage($0, url) } } ?? false)
-                return [
-                    "id": AnyJSON(idString),
-                    "title": AnyJSON(tab.displayTitle),
-                    "url": AnyJSON(tab.addressText),
-                    "host": AnyJSON(tab.url?.host ?? ""),
-                    "subtitle": AnyJSON(tab.displaySubtitle),
-                    "isActive": AnyJSON(tab.id == browser.selectedTabID),
-                    "isLoading": AnyJSON(tab.isLoading),
-                    "isAudible": AnyJSON(tab.isPlayingAudio),
-                    "isMuted": AnyJSON(tab.isMuted),
-                    "isBookmarked": AnyJSON(isBookmarked),
-                    "favicon": AnyJSON("tab:\(idString)"),
-                ]
-            })
-        }
-
+    enum Pages {
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
-            let text = arg?.string ?? ""
-            let uuid = UUID(uuidString: text)
+            let uuid = arg?.string.flatMap(UUID.init(uuidString:))
             switch name {
-            case "newTab":
-                if text.isEmpty { browser.newTab() } else { _ = browser.openNewTab(from: text) }
-            case "closeTab":
-                if let uuid { browser.closeTab(id: uuid) } else if arg == nil { browser.closeActiveTab() }
-            case "reopenTab":
-                browser.reopenLastClosedTab()
-            case "selectTab", "switchToTab":
-                if let uuid { browser.selectTab(id: uuid) }
-            case "selectItem":
-                if let value = arg?.number, let index = Int(exactly: value) {
-                    browser.selectNavigationItem(atShortcutIndex: index)
-                }
-            case "moveTab":
+            case "newPage":
+                if let address = arg?.string, !address.isEmpty { _ = browser.openNewPage(from: address) }
+                else { browser.newPage() }
+            case "closePage":
+                if let uuid { browser.closePage(id: uuid) }
+                else if arg == nil || arg == .null { browser.closeFocusedPage() }
+            case "restorePage":
+                if let uuid { browser.restoreClosedPage(uuid) }
+            case "focusPage":
+                if let uuid { browser.focusPage(id: uuid) }
+            case "movePage":
                 if let id = arg?["id"]?.string.flatMap(UUID.init(uuidString:)) {
-                    browser.moveVisibleTab(id: id, before: arg?["before"]?.string.flatMap(UUID.init(uuidString:)))
+                    browser.movePage(id: id, before: arg?["before"]?.string.flatMap(UUID.init(uuidString:)))
                 }
-            case "muteTab":
-                if let id = uuid ?? browser.activeTab?.id { browser.toggleMuteTab(id: id) }
-            case "bookmarkTab":
-                if let id = uuid ?? browser.activeTab?.id { browser.bookmarkTab(id: id) }
-            case "unpinTab":
-                if let uuid { browser.unpinTab(id: uuid) }
-            default:
-                return false
+            case "mutePage":
+                if let id = uuid ?? browser.focusedPageID { browser.toggleMutePage(id: id) }
+            case "navigatePage":
+                if let id = arg?["id"]?.string.flatMap(UUID.init(uuidString:)),
+                   let page = browser.openWebPages.first(where: { $0.id == id }),
+                   let address = arg?["url"]?.string, let url = URL(string: address), BrowserNavigation.isAllowedExternalURL(url) {
+                    browser.loadKernelURL(url, in: page)
+                }
+            default: return false
             }
             return true
         }
@@ -541,31 +519,29 @@ final class AriaSDK {
     @MainActor
     enum Bookmarks {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            let selectedTabID = browser.selectedTabID
-            return .array(browser.bookmarks.map { bookmark in
-                let idString = bookmark.id.uuidString
-                return [
-                    "id": AnyJSON(idString),
-                    "title": AnyJSON(bookmark.displayTitle),
-                    "url": AnyJSON(bookmark.url.absoluteString),
-                    "host": AnyJSON(bookmark.url.host ?? ""),
-                    "tabId": AnyJSON(bookmark.tabID?.uuidString),
-                    "isOpen": AnyJSON(bookmark.tabID != nil),
-                    "isActive": AnyJSON(bookmark.tabID != nil && bookmark.tabID == selectedTabID),
-                    "favicon": AnyJSON("bookmark:\(idString)"),
-                ]
+            .array(browser.bookmarks.map { item in
+                ["id": AnyJSON(item.id.uuidString), "title": AnyJSON(item.displayTitle),
+                 "url": AnyJSON(item.url.absoluteString), "host": AnyJSON(item.url.host ?? ""),
+                 "favicon": AnyJSON("bookmark:\(item.id.uuidString)")]
             })
         }
 
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
-            guard let uuid = arg?.string.flatMap(UUID.init(uuidString:)) else {
-                return ["openBookmark", "editBookmark", "copyBookmark", "removeBookmark"].contains(name)
+            if name == "saveBookmark" {
+                if let raw = arg?["url"]?.string, let url = URL(string: raw) {
+                    browser.saveBookmark(url: url, title: arg?["title"]?.string ?? raw)
+                } else if let id = arg?.string.flatMap(UUID.init(uuidString:)) ?? browser.focusedPageID {
+                    browser.savePageBookmark(id: id)
+                }
+                return true
             }
+            guard let uuid = arg?.string.flatMap(UUID.init(uuidString:)) else { return false }
             switch name {
-            case "openBookmark": browser.openBookmark(id: uuid)
+            case "openBookmark":
+                if let item = browser.bookmarks.first(where: { $0.id == uuid }) { browser.newPage(url: item.url) }
             case "editBookmark": browser.promptToEditBookmarkURL(id: uuid)
             case "copyBookmark": browser.copyBookmarkURL(id: uuid)
-            case "removeBookmark": browser.unpinBookmark(id: uuid)
+            case "removeBookmark": browser.removeBookmark(id: uuid)
             default: return false
             }
             return true
@@ -575,7 +551,7 @@ final class AriaSDK {
     @MainActor
     enum Page {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            let tab = browser.activeTab
+            let tab = browser.focusedPage
             let permissions = browser.activeMediaPermissionSnapshot
             let failureJSON: AnyJSON = tab?.pageFailure.map { failure in
                 [
@@ -605,33 +581,33 @@ final class AriaSDK {
 
         static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
             let text = arg?.string ?? ""
-            let targetTabID = (arg?["tabId"]?.string ?? arg?.string).flatMap(UUID.init(uuidString:))
+            let targetPageID = (arg?["pageId"]?.string ?? arg?.string).flatMap(UUID.init(uuidString:))
             switch name {
-            case "back": browser.goBack(tabID: targetTabID)
-            case "forward": browser.goForward(tabID: targetTabID)
-            case "reload": browser.reloadOrStop(tabID: targetTabID)
+            case "back": browser.goBack(pageID: targetPageID)
+            case "forward": browser.goForward(pageID: targetPageID)
+            case "reload": browser.reloadOrStop(pageID: targetPageID)
             case "stop":
-                let target = targetTabID.flatMap { id in browser.tabs.first { $0.id == id } } ?? browser.activeTab
-                if target?.isLoading == true { browser.reloadOrStop(tabID: target?.id) }
-            case "retry": browser.retryActivePageFailure(tabID: targetTabID)
-            case "zoomIn": browser.zoomInActiveTab(tabID: targetTabID)
-            case "zoomOut": browser.zoomOutActiveTab(tabID: targetTabID)
-            case "resetZoom": browser.resetActiveTabZoom(tabID: targetTabID)
-            case "copyLink": browser.copyActivePageLink(tabID: targetTabID)
+                let target = targetPageID.flatMap { id in browser.pages.open.first { $0.id == id } } ?? browser.focusedPage
+                if target?.isLoading == true { browser.reloadOrStop(pageID: target?.id) }
+            case "retry": browser.retryActivePageFailure(pageID: targetPageID)
+            case "zoomIn": browser.zoomInFocusedPage(pageID: targetPageID)
+            case "zoomOut": browser.zoomOutFocusedPage(pageID: targetPageID)
+            case "resetZoom": browser.resetFocusedPageZoom(pageID: targetPageID)
+            case "copyLink": browser.copyActivePageLink(pageID: targetPageID)
             case "togglePermission":
                 if let kind = BrowserMediaDeviceKind(rawValue: text) {
                     browser.toggleActivePageMediaPermission(kind)
                 }
             case "find":
-                let findTabID = arg?["tabId"]?.string.flatMap(UUID.init(uuidString:))
-                browser.find(arg?["query"]?.string ?? text, backwards: arg?["backwards"]?.bool ?? false, tabID: findTabID)
-            case "findNext": browser.findAgain(backwards: false, tabID: targetTabID)
-            case "findPrevious": browser.findAgain(backwards: true, tabID: targetTabID)
-            case "clearFind": browser.clearActiveFindSelection(tabID: targetTabID)
+                let findPageID = arg?["pageId"]?.string.flatMap(UUID.init(uuidString:))
+                browser.find(arg?["query"]?.string ?? text, backwards: arg?["backwards"]?.bool ?? false, pageID: findPageID)
+            case "findNext": browser.findAgain(backwards: false, pageID: targetPageID)
+            case "findPrevious": browser.findAgain(backwards: true, pageID: targetPageID)
+            case "clearFind": browser.clearActiveFindSelection(pageID: targetPageID)
             case "evalPage":
                 let code = arg?["code"]?.string ?? text
-                let tabID = arg?["tabId"]?.string.flatMap(UUID.init(uuidString:))
-                browser.evaluatePageJavaScript(code, tabID: tabID)
+                let pageID = arg?["pageId"]?.string.flatMap(UUID.init(uuidString:))
+                browser.evaluatePageJavaScript(code, pageID: pageID)
             default:
                 return false
             }
@@ -771,7 +747,7 @@ final class AriaSDK {
     @MainActor
     enum Passwords {
         static func encodeState(_ browser: BrowserState) -> AnyJSON {
-            let currentOrigin = StoredLoginCredential.normalizedOrigin(for: browser.activeTab?.url)
+            let currentOrigin = StoredLoginCredential.normalizedOrigin(for: browser.focusedPage?.url)
             let matchingIDs = currentOrigin.map { origin in
                 browser.loginCredentials
                     .filter { $0.normalizedOrigin == origin }
@@ -1002,15 +978,6 @@ final class AriaSDK {
         }
     }
 
-    @MainActor
-    enum Window {
-        static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
-            // Aria follows the system's appearance and accent color, so this no longer does anything.
-            // It's still accepted so add-ons written for older versions don't fail.
-            name == "setAccent"
-        }
-    }
-
     /// The address being typed. Address fields write it; list providers like Suggestions read it.
     @MainActor
     enum Address {
@@ -1024,7 +991,7 @@ final class AriaSDK {
                 "query": AnyJSON(address.text),
                 "focus": AnyJSON(address.focus),
                 // The tab that was active when editing started.
-                "tabId": AnyJSON(address.tabID?.uuidString),
+                "pageId": AnyJSON(address.pageID?.uuidString),
             ]
         }
 
@@ -1079,12 +1046,7 @@ enum ListRows {
         let limit = max(0, limit)
         switch source {
         case .notices: return Array(notices(browser).prefix(limit))
-        case .downloads: return Array(downloads(browser).prefix(limit))
         case .component: return []
-        case .tabs: return tabs(browser, limit: limit)
-        case .bookmarks: return bookmarks(browser, limit: limit)
-        case .history: return history(browser, limit: limit)
-        case .profiles: return Array(profiles().prefix(limit))
         case .autofill: return Array(autofill(browser).prefix(limit))
         case .video: return Array(video(browser).prefix(limit))
         }
@@ -1169,132 +1131,6 @@ enum ListRows {
                 row["actions"] = .array(downloadActions(download))
             }
             return .object(row)
-        }
-    }
-
-    static func downloads(_ browser: BrowserState) -> [AnyJSON] {
-        AriaSDK.Downloads.listItems(browser).enumerated().map { index, json in
-            guard case .object(var row) = json, index < browser.downloads.count else { return json }
-            let download = browser.downloads[index]
-            row["actions"] = .array(downloadActions(download))
-            row["menu"] = downloadMenu(download)
-            if download.status == .finished { row["tap"] = command("openDownload", AnyJSON(download.id.uuidString)) }
-            return .object(row)
-        }
-    }
-
-    static func tabs(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        let bookmarkedTabIDs = Set(browser.bookmarks.compactMap(\.tabID))
-        let bookmarkedURLs = browser.bookmarks.map(\.url)
-        let visibleTabs = browser.tabs.filter { !bookmarkedTabIDs.contains($0.id) }
-        return visibleTabs.prefix(limit).map { tab in
-            let idString = tab.id.uuidString
-            let id = AnyJSON(idString)
-            let bookmarked = bookmarkedTabIDs.contains(tab.id)
-                || (tab.url.map { url in bookmarkedURLs.contains { BrowserNavigation.isSameBookmarkPage($0, url) } } ?? false)
-            let sound = tab.isPlayingAudio || tab.isMuted
-            var menu: [AnyJSON] = [
-                bookmarked ? menuItem("Unpin", icon: "pin.slash", "unpinTab", id) : menuItem("Bookmark", icon: "bookmark", "bookmarkTab", id),
-            ]
-            if sound { menu.append(menuItem(tab.isMuted ? "Unmute Tab" : "Mute Tab", "muteTab", id)) }
-            menu += [
-                divider,
-                menuItem("Copy Link", icon: "link", "copy", AnyJSON(tab.addressText), enabled: !tab.addressText.isEmpty),
-                menuItem("Reopen Closed Tab", icon: "arrow.uturn.backward", "reopenTab"),
-                menuItem("Close Tab", icon: "xmark", "closeTab", id),
-            ]
-            return [
-                "id": id, "kind": "tab", "tabId": id,
-                "title": AnyJSON(tab.displayTitle), "message": AnyJSON(tab.url?.host ?? tab.displaySubtitle),
-                "favicon": AnyJSON("tab:\(idString)"), "url": AnyJSON(tab.addressText),
-                "icon": AnyJSON(sound ? (tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill") : nil),
-                "active": AnyJSON(tab.id == browser.selectedTabID), "isLoading": AnyJSON(tab.isLoading),
-                "help": AnyJSON(tab.addressText.isEmpty ? tab.displayTitle : "\(tab.displayTitle)\n\(tab.addressText)"),
-                "tap": command("selectTab", id),
-                "close": command("closeTab", id), "closeOnHover": true,
-                "iconTap": sound ? command("muteTab", id) : .null,
-                "drag": AnyJSON("tab:\(idString)"),
-                "menu": .array(menu),
-            ]
-        }
-    }
-
-    static func bookmarks(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        let selectedTabID = browser.selectedTabID
-        return browser.bookmarks.prefix(limit).map { bookmark in
-            let idString = bookmark.id.uuidString
-            let id = AnyJSON(idString)
-            let tabID = bookmark.tabID.map { AnyJSON($0.uuidString) }
-            var menu: [AnyJSON] = [
-                menuItem("Open Bookmark", "openBookmark", id),
-                menuItem("Edit URL…", icon: "pencil", "editBookmark", id),
-                menuItem("Copy URL", icon: "link", "copyBookmark", id),
-            ]
-            if let tabID { menu.append(menuItem("Close Tab", icon: "xmark", "closeTab", tabID)) }
-            menu += [divider, menuItem("Remove Bookmark", icon: "trash", "removeBookmark", id, destructive: true)]
-            return [
-                "id": id, "kind": "bookmark", "tabId": tabID ?? .null,
-                "title": AnyJSON(bookmark.displayTitle), "message": AnyJSON(bookmark.url.host ?? ""),
-                "favicon": AnyJSON("bookmark:\(idString)"), "url": AnyJSON(bookmark.url.absoluteString),
-                "active": AnyJSON(bookmark.tabID != nil && bookmark.tabID == selectedTabID), "dim": AnyJSON(bookmark.tabID == nil),
-                "help": AnyJSON("\(bookmark.displayTitle)\n\(bookmark.url.absoluteString)"),
-                "tap": command("openBookmark", id),
-                "close": tabID.map { command("closeTab", $0) } ?? .null, "closeOnHover": true,
-                "menu": .array(menu),
-            ]
-        }
-    }
-
-    private static let ageFormatter: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter
-    }()
-
-    private static var cachedHistoryKey: (profileID: String, revision: UInt64)?
-    private static var cachedUniqueVisits: [BrowserHistoryVisit] = []
-
-    static func history(_ browser: BrowserState, limit: Int) -> [AnyJSON] {
-        let key = (browser.activeProfileID, browser.historyRevision)
-        let visits: [BrowserHistoryVisit]
-        if let cachedHistoryKey, cachedHistoryKey == key {
-            visits = cachedUniqueVisits
-        } else {
-            var seen = Set<URL>()
-            visits = browser.historyVisits.sorted { $0.visitedAt > $1.visitedAt }.filter { seen.insert($0.url).inserted }
-            cachedHistoryKey = key
-            cachedUniqueVisits = visits
-        }
-        let now = Date()
-        return visits.prefix(limit).map { visit in
-            let url = AnyJSON(visit.url.absoluteString)
-            return [
-                "id": AnyJSON(String(visit.id)), "kind": "visit",
-                "title": AnyJSON(visit.displayTitle), "message": AnyJSON(visit.displayURL),
-                "favicon": AnyJSON("historyVisit:\(visit.id)"), "url": url,
-                "badge": AnyJSON(ageFormatter.localizedString(for: visit.visitedAt, relativeTo: now)),
-                "help": AnyJSON("\(visit.displayTitle)\n\(visit.url.absoluteString)"),
-                "tap": command("newTab", url),
-                "menu": [
-                    menuItem("Open in New Tab", icon: "plus", "newTab", url),
-                    menuItem("Open in Current Tab", icon: "arrow.forward", "navigate", url),
-                    divider,
-                    menuItem("Copy Link", icon: "link", "copy", url),
-                ],
-            ]
-        }
-    }
-
-    static func profiles() -> [AnyJSON] {
-        let store = ProfileStore.shared
-        return store.profiles.map { profile in
-            let id = AnyJSON(profile.id)
-            return [
-                "id": id, "kind": "profile",
-                "title": AnyJSON(profile.name), "icon": AnyJSON(profile.icon.isEmpty ? "person.crop.circle" : profile.icon),
-                "active": AnyJSON(profile.id == store.activeProfileID),
-                "tap": command("switchProfile", id),
-            ]
         }
     }
 }

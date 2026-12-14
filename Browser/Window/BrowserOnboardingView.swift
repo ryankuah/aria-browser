@@ -173,7 +173,7 @@ struct BrowserOnboardingView: View {
                     .frame(maxWidth: 560)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                    ForEach(features) { feature in
+                    ForEach(features.filter { $0.requiredForSetup != true }) { feature in
                         featureCard(feature)
                     }
                 }
@@ -187,7 +187,12 @@ struct BrowserOnboardingView: View {
     }
 
     private func featureCard(_ feature: AddonCatalog.Feature) -> some View {
-        let isOn = selectedFeatures.contains(feature.id)
+        let catalog = AddonCatalogStore.shared
+        let needed = catalog.packageIDs(for: Array(selectedFeatures.subtracting([feature.id]))).contains(feature.id)
+        let isOn = selectedFeatures.contains(feature.id) || needed
+        let dependencies = feature.dependencies.compactMap { id in
+            features.first { $0.id == id && $0.requiredForSetup != true }?.title
+        }
         return Button {
             withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                 if isOn { selectedFeatures.remove(feature.id) } else { selectedFeatures.insert(feature.id) }
@@ -204,6 +209,8 @@ struct BrowserOnboardingView: View {
                     Text(feature.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
+                    if needed { Text("Included with your selection").font(.caption).foregroundStyle(accentColor) }
+                    if !dependencies.isEmpty { Text("Includes " + dependencies.joined(separator: ", ")).font(.caption) }
                     Text(feature.summary)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -228,13 +235,14 @@ struct BrowserOnboardingView: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(needed)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
     // MARK: Step 2: layout
 
     private var styleCards: some View {
-        HStack(alignment: .top, spacing: 20) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 20)], spacing: 20) {
             ForEach(styles) { style in
                 styleCard(style)
             }
@@ -332,16 +340,11 @@ struct BrowserOnboardingView: View {
 
     @ViewBuilder
     private func miniature(for style: LayoutStyle) -> some View {
-        switch style.id {
-        case "sidebar": sidebarMiniature(selectedFeatures)
-        case "topbar": topBarMiniature(selectedFeatures)
-        default:
-            ZStack {
-                accentColor.opacity(0.14)
-                Image(systemName: style.icon)
-                    .font(.system(size: 44, weight: .light))
-                    .foregroundStyle(accentColor)
-            }
+        ZStack {
+            accentColor.opacity(0.14)
+            Image(systemName: style.icon)
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(accentColor)
         }
     }
 
@@ -436,218 +439,4 @@ struct BrowserOnboardingView: View {
             isApplying = false
         }
     }
-
-    // MARK: Miniatures
-
-    private func sidebarMiniature(_ features: Set<String>) -> some View {
-        ZStack {
-            LinearGradient(
-                colors: [accentColor.opacity(0.32), accentColor.opacity(0.16)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            HStack(spacing: 6) {
-                // Left sidebar
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.red.opacity(0.85)).frame(width: 6, height: 6)
-                        Circle().fill(Color.yellow.opacity(0.85)).frame(width: 6, height: 6)
-                        Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
-                        Spacer()
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 7))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // Address pill
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.primary.opacity(0.10))
-                        .frame(height: 14)
-                        .overlay(
-                            HStack(spacing: 4) {
-                                Image(systemName: "lock.fill").font(.system(size: 6))
-                                RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.28)).frame(width: 34, height: 4)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 5)
-                            .foregroundStyle(.secondary)
-                        )
-
-                    // Pinned bookmarks grid
-                    if features.contains("bookmarks") {
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.12)).frame(height: 18)
-                            RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.12)).frame(height: 18)
-                            RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(0.12)).frame(height: 18)
-                        }
-                    }
-
-                    // Vertical tabs
-                    if features.contains("tabs") {
-                    VStack(spacing: 4) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.primary.opacity(0.18))
-                            .frame(height: 15)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(height: 13)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.primary.opacity(0.06))
-                            .frame(height: 13)
-                    }
-                    }
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        Circle().fill(Color.primary.opacity(0.16)).frame(width: 10, height: 10)
-                        Circle().fill(Color.primary.opacity(0.16)).frame(width: 10, height: 10)
-                        Spacer()
-                        Circle().fill(Color.primary.opacity(0.16)).frame(width: 10, height: 10)
-                    }
-                }
-                .padding(8)
-                .frame(width: 96)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                // Web content canvas
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor))
-                    .overlay(alignment: .topLeading) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(accentColor.opacity(0.22))
-                                .frame(width: 86, height: 12)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.08))
-                                .frame(height: 8)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.06))
-                                .frame(width: 130, height: 8)
-                            Spacer()
-                            HStack(spacing: 8) {
-                                RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)).frame(height: 52)
-                                RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)).frame(height: 52)
-                            }
-                        }
-                        .padding(14)
-                    }
-            }
-            .padding(8)
-        }
-    }
-
-    private func topBarMiniature(_ features: Set<String>) -> some View {
-        ZStack {
-            LinearGradient(
-                colors: [Color.primary.opacity(0.10), Color.primary.opacity(0.04)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            VStack(spacing: 4) {
-                // Top tab strip
-                HStack(spacing: 5) {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.red.opacity(0.85)).frame(width: 6, height: 6)
-                        Circle().fill(Color.yellow.opacity(0.85)).frame(width: 6, height: 6)
-                        Circle().fill(Color.green.opacity(0.85)).frame(width: 6, height: 6)
-                    }
-                    .padding(.leading, 4)
-
-                    if features.contains("tabs") {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color(nsColor: .textBackgroundColor).opacity(0.92))
-                        .frame(width: 78, height: 17)
-                        .overlay(
-                            HStack(spacing: 4) {
-                                Circle().fill(accentColor.opacity(0.7)).frame(width: 6, height: 6)
-                                RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.35)).frame(width: 40, height: 4)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 6)
-                        )
-
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(Color.primary.opacity(0.08))
-                        .frame(width: 68, height: 16)
-
-                    Image(systemName: "plus")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 6)
-                .padding(.top, 5)
-
-                // Toolbar
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left").font(.system(size: 7))
-                        Image(systemName: "chevron.right").font(.system(size: 7))
-                        Image(systemName: "arrow.clockwise").font(.system(size: 7))
-                    }
-                    .foregroundStyle(.secondary)
-
-                    Capsule()
-                        .fill(Color(nsColor: .textBackgroundColor).opacity(0.9))
-                        .frame(height: 16)
-                        .overlay(
-                            HStack(spacing: 4) {
-                                Image(systemName: "lock.fill").font(.system(size: 6)).foregroundStyle(.secondary)
-                                RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.24)).frame(width: 74, height: 4)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 7)
-                        )
-
-                    Circle().fill(accentColor.opacity(0.3)).frame(width: 12, height: 12)
-                }
-                .padding(.horizontal, 8)
-
-                // Bookmarks bar
-                if features.contains("bookmarks") {
-                HStack(spacing: 8) {
-                    ForEach(0..<4, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(Color.primary.opacity(0.10))
-                            .frame(width: 34, height: 7)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 2)
-                }
-
-                // Web content canvas
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor))
-                    .overlay(alignment: .topLeading) {
-                        VStack(alignment: .leading, spacing: 7) {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(accentColor.opacity(0.22))
-                                .frame(width: 100, height: 11)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.08))
-                                .frame(height: 7)
-                            RoundedRectangle(cornerRadius: 3)
-                                .fill(Color.primary.opacity(0.06))
-                                .frame(width: 155, height: 7)
-                            Spacer()
-                            HStack(spacing: 8) {
-                                RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)).frame(height: 32)
-                                RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)).frame(height: 32)
-                                RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)).frame(height: 32)
-                            }
-                        }
-                        .padding(12)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.bottom, 6)
-            }
-        }
-    }
-
 }

@@ -3,7 +3,7 @@ import Foundation
 import WebKit
 
 @MainActor
-final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate {
+final class BrowserPage: NSObject, ObservableObject, Identifiable, WKNavigationDelegate {
     let id: UUID
     let webView: BrowserWebView
 
@@ -19,17 +19,18 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     @Published private(set) var isPlayingAudio = false
     @Published private(set) var isMuted = false
 
-    var onStateDidChange: ((BrowserTab) -> Void)?
-    var onNavigationDidFinish: ((BrowserTab) -> Void)?
+    var onStateDidChange: ((BrowserPage) -> Void)?
+    var onNavigationDidFinish: ((BrowserPage) -> Void)?
     /// The main frame moved to a new document.
-    var onNavigationDidCommit: ((BrowserTab) -> Void)?
-    var onURLDidChange: ((BrowserTab, URL) -> Void)?
-    var onFaviconDidLoad: ((BrowserTab, NSImage) -> Void)?
-    var onFullscreenStateDidChange: ((BrowserTab) -> Void)?
-    var onDownloadDidBegin: ((BrowserTab, WKDownload, URLRequest?) -> Void)?
-    var onExternalApplicationNavigationRequest: ((BrowserTab, URL, URL?) -> Void)?
+    var onNavigationDidCommit: ((BrowserPage) -> Void)?
+    var onURLDidChange: ((BrowserPage, URL) -> Void)?
+    var onFaviconDidLoad: ((BrowserPage, NSImage) -> Void)?
+    var onFullscreenStateDidChange: ((BrowserPage) -> Void)?
+    var onDownloadDidBegin: ((BrowserPage, WKDownload, URLRequest?) -> Void)?
+    var onLink: ((BrowserPage, URLRequest, NSEvent.ModifierFlags) -> Bool)?
+    var onExternalApplicationNavigationRequest: ((BrowserPage, URL, URL?) -> Void)?
     /// A site asks for a username and password. Answer with the credential, or nil to cancel.
-    var onLoginRequest: ((BrowserTab, URLAuthenticationChallenge, @escaping @MainActor (URLCredential?) -> Void) -> Bool)?
+    var onLoginRequest: ((BrowserPage, URLAuthenticationChallenge, @escaping @MainActor (URLCredential?) -> Void) -> Bool)?
 
     private var fullscreenObservation: NSKeyValueObservation?
     private var urlObservation: NSKeyValueObservation?
@@ -160,7 +161,11 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
     }
 
     func load(_ url: URL) {
-        guard BrowserNavigation.isAllowedNavigationURL(url) else {
+        load(URLRequest(url: url))
+    }
+
+    func load(_ request: URLRequest) {
+        guard let url = request.url, BrowserNavigation.isAllowedNavigationURL(url) else {
             return
         }
 
@@ -187,7 +192,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
             return
         }
 
-        guard webView.load(URLRequest(url: url)) != nil else {
+        guard webView.load(request) != nil else {
             pendingNavigationURL = nil
             isLoading = false
             pageFailure = .navigationRejected(url: url)
@@ -439,6 +444,16 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDe
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
     ) {
         guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+
+        // Route the original click before a user-agent retry loses its modifiers.
+        if navigationAction.navigationType == .linkActivated,
+           navigationAction.sourceFrame.isMainFrame, navigationAction.targetFrame?.isMainFrame != false,
+           !navigationAction.shouldPerformDownload,
+           BrowserNavigation.isAllowedExternalURL(url),
+           onLink?(self, navigationAction.request, navigationAction.modifierFlags) == true {
             decisionHandler(.cancel)
             return
         }

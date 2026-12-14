@@ -1,11 +1,17 @@
 import Foundation
 
-struct StoredBrowserSession: Sendable {
-    let selectedTabID: UUID?
-    let tabs: [StoredBrowserTab]
+struct WindowSnapshot: Sendable {
+    let pages: [BrowserPageSnapshot]
+    let focused: UUID?
+    let presentation: AnyJSON
 }
 
-struct StoredBrowserTab: Sendable {
+struct StoredBrowserSession: Sendable {
+    let focusedPageID: UUID?
+    let pages: [StoredBrowserPage]
+}
+
+struct StoredBrowserPage: Sendable {
     let id: UUID
     let position: Int
     let title: String
@@ -13,7 +19,7 @@ struct StoredBrowserTab: Sendable {
     let faviconData: Data?
 }
 
-struct BrowserTabSnapshot: Sendable {
+struct BrowserPageSnapshot: Sendable {
     let id: UUID
     let position: Int
     let title: String

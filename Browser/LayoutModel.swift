@@ -258,6 +258,14 @@ struct PanelSettings: Codable, Equatable, Sendable {
     /// When placed inside the WebView, what page element the panel anchors to.
     var anchor: PageAnchor?
 
+    var flow: Flow = .free
+    var layoutProvider: String?
+    var splitRatio = 0.5
+    var accepts: String?
+    var capacity: Int?
+    var spacing: Double = 6
+    var columnCount = 2
+
     static let defaultIcon = "rectangle.expand.vertical"
 
     init(title: String = "Panel") {
@@ -268,7 +276,7 @@ struct PanelSettings: Codable, Equatable, Sendable {
     func opens(by trigger: Trigger) -> Bool { !alwaysShowing && triggers.contains(trigger) }
 
     private enum CodingKeys: String, CodingKey {
-        case title, background, cornerRadius, corners, border
+        case title, background, cornerRadius, corners, border, flow, spacing, columnCount, layoutProvider, splitRatio, accepts, capacity
         case alwaysShowing, triggers, keybinds, icon, closeDelay, closeAfter, clickThrough, animation, slideFrom, anchor
     }
 
@@ -289,10 +297,24 @@ struct PanelSettings: Codable, Equatable, Sendable {
         animation = try c.decodeIfPresent(Animation.self, forKey: .animation) ?? .slide
         slideFrom = try c.decodeIfPresent(PanelEdge.self, forKey: .slideFrom)
         anchor = try c.decodeIfPresent(PageAnchor.self, forKey: .anchor)
+        layoutProvider = try c.decodeIfPresent(String.self, forKey: .layoutProvider)
+        splitRatio = min(0.95, max(0.05, try c.decodeIfPresent(Double.self, forKey: .splitRatio) ?? 0.5))
+        accepts = try c.decodeIfPresent(String.self, forKey: .accepts)
+        capacity = try c.decodeIfPresent(Int.self, forKey: .capacity)
+        flow = try c.decodeIfPresent(Flow.self, forKey: .flow) ?? .free
+        spacing = try c.decodeIfPresent(Double.self, forKey: .spacing) ?? 6
+        columnCount = try c.decodeIfPresent(Int.self, forKey: .columnCount) ?? 2
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(layoutProvider, forKey: .layoutProvider)
+        try c.encodeIfPresent(accepts, forKey: .accepts)
+        try c.encodeIfPresent(capacity, forKey: .capacity)
+        if splitRatio != 0.5 { try c.encode(splitRatio, forKey: .splitRatio) }
+        if flow != .free { try c.encode(flow, forKey: .flow) }
+        if spacing != 6 { try c.encode(spacing, forKey: .spacing) }
+        if columnCount != 2 { try c.encode(columnCount, forKey: .columnCount) }
         try c.encode(title, forKey: .title)
         try c.encode(background, forKey: .background)
         try c.encode(cornerRadius, forKey: .cornerRadius)
@@ -319,18 +341,8 @@ struct PanelSettings: Codable, Equatable, Sendable {
 enum ListSource: String, Codable, CaseIterable, Sendable {
     /// Downloads, permission requests, page dialogs, sign-in requests and `sdk.notices.show`, as cards.
     case notices
-    /// Every download, newest first.
-    case downloads
     /// Rows a component file's `items` provides, like Suggestions ranking what's typed into the address.
     case component
-    /// Open tabs, in order.
-    case tabs
-    /// Bookmarks, in order.
-    case bookmarks
-    /// Recently visited pages, newest first.
-    case history
-    /// Browser profiles.
-    case profiles
     /// Saved logins and passkeys under the sign-in field being typed in, a strong password on sign-up forms,
     /// and a link to the saved passwords. Only in the page content layout.
     case autofill
@@ -377,48 +389,11 @@ enum ListSource: String, Codable, CaseIterable, Sendable {
                     "login": ["ItemIcon", "ItemSource", "ItemTitle", "ItemMessage", "ItemField", "ItemActions", "ItemDismiss"],
                 ]
             ),
-            .downloads: Schema(
-                title: "Downloads list", icon: "arrow.down.circle",
-                summary: "Every download, with its progress.",
-                isCard: true, isTimeline: true,
-                kinds: k(("download", "Download")), fallbackKind: "download",
-                fields: text("title", "message") + [icon],
-                defaultParts: ["ItemIcon", "ItemTitle", "ItemMessage", "ItemProgress", "ItemActions"]
-            ),
             .component: Schema(
                 title: "Provided list", icon: "list.bullet.rectangle",
                 summary: "Rows a component file provides.",
                 kinds: [], fallbackKind: "", fields: [],
                 defaultParts: ItemPartField.providerParts + ["ItemActions", "ItemDismiss", "ItemProgress"]
-            ),
-            .tabs: Schema(
-                title: "Tab list", icon: "rectangle.stack",
-                summary: "Open tabs. Drag one to move it, or onto a bookmark list to bookmark it.",
-                kinds: k(("tab", "Tab")), fallbackKind: "tab",
-                fields: text("title", "message") + [icon, favicon],
-                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemIcon", "ItemDismiss"]
-            ),
-            .bookmarks: Schema(
-                title: "Bookmark list", icon: "bookmark",
-                summary: "Bookmarks. Drop a tab on it to bookmark the tab.",
-                kinds: k(("bookmark", "Bookmark")), fallbackKind: "bookmark",
-                fields: text("title", "message") + [favicon],
-                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemDismiss"]
-            ),
-            .history: Schema(
-                title: "History list", icon: "clock.arrow.circlepath",
-                summary: "Recently visited pages, newest first.",
-                isTimeline: true,
-                kinds: k(("visit", "Visit")), fallbackKind: "visit",
-                fields: text("title", "message", "badge") + [favicon],
-                defaultParts: ["ItemFavicon", "ItemTitle", "ItemMessage", "ItemBadge"]
-            ),
-            .profiles: Schema(
-                title: "Profile list", icon: "person.2",
-                summary: "Browser profiles. Click one to switch to it.",
-                kinds: k(("profile", "Profile")), fallbackKind: "profile",
-                fields: text("title") + [icon],
-                defaultParts: ["ItemIcon", "ItemTitle"]
             ),
             .autofill: Schema(
                 title: "Autofill list", icon: "key",
@@ -520,6 +495,8 @@ struct ListSettings: Codable, Equatable, Sendable {
     var provider: String?
     /// For a provided list, the input each of its provider's inputs reads, by the provider's name for it,
     /// where it differs from the provider's own choice.
+    var disabledProviders: Set<String> = []
+    var knownKinds: Set<String> = []
     var inputs: [String: String] = [:]
     var grow: Grow = .down
     /// Items side by side in a column that grows down or up, like a grid of bookmarks.
@@ -563,24 +540,16 @@ struct ListSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case source, provider, inputs, grow, columns, newestFirst, spacing, limit, padding, background, cornerRadius, border
+        case source, provider, inputs, disabledProviders, knownKinds, grow, columns, newestFirst, spacing, limit, padding, background, cornerRadius, border
         case animation, slideFrom
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let raw = try c.decodeIfPresent(String.self, forKey: .source) ?? ListSource.notices.rawValue
-        if raw == "suggestions" {
-            // Layout v14 and before: the suggestions list Aria drew from the Suggestions component.
-            source = .component
-            provider = "Suggestions"
-        } else {
-            guard let parsed = ListSource(rawValue: raw) else {
-                throw DecodingError.dataCorruptedError(forKey: .source, in: c, debugDescription: "Unknown list source \(raw).")
-            }
-            source = parsed
-            provider = parsed == .component ? try c.decodeIfPresent(String.self, forKey: .provider) : nil
-        }
+        source = try c.decodeIfPresent(ListSource.self, forKey: .source) ?? .notices
+        provider = source == .component ? try c.decode(String.self, forKey: .provider) : nil
+        knownKinds = try c.decodeIfPresent(Set<String>.self, forKey: .knownKinds) ?? []
+        disabledProviders = try c.decodeIfPresent(Set<String>.self, forKey: .disabledProviders) ?? []
         inputs = try c.decodeIfPresent([String: String].self, forKey: .inputs) ?? [:]
         grow = try c.decodeIfPresent(Grow.self, forKey: .grow) ?? .down
         columns = try c.decodeIfPresent(Int.self, forKey: .columns) ?? 1
@@ -599,6 +568,8 @@ struct ListSettings: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(source, forKey: .source)
         try c.encodeIfPresent(provider, forKey: .provider)
+        if !knownKinds.isEmpty { try c.encode(knownKinds.sorted(), forKey: .knownKinds) }
+        if !disabledProviders.isEmpty { try c.encode(disabledProviders.sorted(), forKey: .disabledProviders) }
         if !inputs.isEmpty { try c.encode(inputs, forKey: .inputs) }
         try c.encode(grow, forKey: .grow)
         if columns != 1 { try c.encode(columns, forKey: .columns) }
@@ -716,6 +687,8 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
     /// names what it opens: a component, or a panel as "panel:<id>".
     var type: String
     var role: Role = .view
+    var slot: String?
+    var componentRef: String?
     /// Where it sits in the window, or in the panel that holds it.
     var layout = Placement()
     /// A panel's look and what opens it.
@@ -758,13 +731,15 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 
     static func newID() -> String { UUID().uuidString.prefix(8).lowercased() }
 
-    private enum CodingKeys: String, CodingKey { case id, type, role, title, layout, props, panel, list, item, section, children }
+    private enum CodingKeys: String, CodingKey { case id, type, role, slot, componentRef, title, layout, props, panel, list, item, section, children }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         type = try container.decode(String.self, forKey: .type)
         role = try container.decodeIfPresent(Role.self, forKey: .role) ?? .view
+        slot = try container.decodeIfPresent(String.self, forKey: .slot)
+        componentRef = try container.decodeIfPresent(String.self, forKey: .componentRef)
         layout = try container.decodeIfPresent(Placement.self, forKey: .layout) ?? Placement()
         panel = try container.decodeIfPresent(PanelSettings.self, forKey: .panel)
         list = try container.decodeIfPresent(ListSettings.self, forKey: .list)
@@ -780,6 +755,8 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
         try container.encode(id, forKey: .id)
         try container.encode(type, forKey: .type)
         if role != .view { try container.encode(role, forKey: .role) }
+        try container.encodeIfPresent(slot, forKey: .slot)
+        try container.encodeIfPresent(componentRef, forKey: .componentRef)
         try container.encodeIfPresent(title, forKey: .title)
         if !layout.isEmpty { try container.encode(layout, forKey: .layout) }
         try container.encodeIfPresent(props, forKey: .props)
@@ -843,7 +820,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct LayoutDocument: Codable, Equatable, Sendable {
-    static let currentVersion = 17
+    static let currentVersion = 19
     static let webViewType = "WebView"
     static let trafficLightsType = "TrafficLights"
     static let panelType = "Panel"
@@ -897,6 +874,9 @@ struct LayoutDocument: Codable, Equatable, Sendable {
     var version = currentVersion
     /// Everything placed directly in the window. Later nodes draw on top.
     var root: [LayoutNode]
+    /// Placement owner and local id -> instantiated root id. A missing root means the user deleted it.
+    var placements: [String: String] = [:]
+    var routing: [String: String] = [:]
     /// Prop values set in the editor, by component name. Instances keep theirs on their node.
     var props: [String: [String: JSONValue]] = [:]
 
@@ -905,12 +885,14 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         self.props = props
     }
 
-    private enum CodingKeys: String, CodingKey { case version, root, props }
+    private enum CodingKeys: String, CodingKey { case version, root, props, placements, routing }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
         root = try container.decode([LayoutNode].self, forKey: .root)
+        routing = try container.decodeIfPresent([String: String].self, forKey: .routing) ?? [:]
+        placements = try container.decodeIfPresent([String: String].self, forKey: .placements) ?? [:]
         props = try container.decodeIfPresent([String: [String: JSONValue]].self, forKey: .props) ?? [:]
     }
 
@@ -918,6 +900,8 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(version, forKey: .version)
         try container.encode(root, forKey: .root)
+        if !routing.isEmpty { try container.encode(routing, forKey: .routing) }
+        if !placements.isEmpty { try container.encode(placements, forKey: .placements) }
         let set = props.filter { !$0.value.isEmpty }
         if !set.isEmpty { try container.encode(set, forKey: .props) }
     }
@@ -928,37 +912,9 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         return document
     }
 
-    /// The versions `migrated()` brings up to date.
-    static let migratableVersions: Set<Int> = [14, 15, 16]
-
-    /// The layout in the current version's format, or nil when it's from a version Aria can't bring forward.
-    /// - v14 → v15: `list:suggestions` becomes the `Suggestions` component provider (`list:Suggestions`).
-    /// - v15 → v16: page overlays (autofill, video control) live directly inside `WebView.children` in
-    ///   `ui-config.json` with `PanelSettings.anchor`, eliminating the separate `page-content.json` file.
-    /// - v16 → v17: a clear panel's outline moves onto the list it holds. The list only grows as tall as
-    ///   its rows, so an outline on the panel drew the panel's whole frame around empty space.
-    func migrated(pageContent: LayoutDocument? = nil) -> LayoutDocument? {
-        guard version != Self.currentVersion else { return self }
-        guard Self.migratableVersions.contains(version) else { return nil }
-        var result = self
-        result.version = Self.currentVersion
-        for node in allNodes where node.props?["linked"]?.string == "list:suggestions" {
-            result.update(node.id) { $0.props?["linked"] = .string("list:Suggestions") }
-        }
-        if let web = result.webView, web.children.isEmpty {
-            let panels = PageContentLayout.normalizedPanels(from: pageContent?.root ?? PageContentLayout.defaultPanels)
-            result.update(web.id) { $0.children = panels }
-        }
-        for panel in allNodes where panel.panel?.background == "none" && panel.panel?.border == "outline" {
-            let shown = panel.children.filter { $0.role != .hover }
-            guard shown.count == 1, let list = shown.first?.list, list.background != "none", list.border == "none" else { continue }
-            result.update(panel.id) { $0.panel?.border = "none" }
-            result.update(shown[0].id) { $0.list?.border = "outline" }
-        }
-        return result
-    }
-
-    var webView: LayoutNode? { root.first { $0.type == Self.webViewType } }
+    var webViews: [LayoutNode] { allNodes.filter { $0.type == Self.webViewType } }
+    /// The default docking anchor is independent of page focus.
+    var webView: LayoutNode? { webViews.first { $0.props?["binding"]?.string == "workspace" } ?? webViews.first }
 
     var trafficLights: LayoutNode? { allNodes.first { $0.type == Self.trafficLightsType } }
 
@@ -967,7 +923,11 @@ struct LayoutDocument: Codable, Equatable, Sendable {
 
     /// Window chrome panels (excludes page overlay panels living inside `WebView.children`).
     var panels: [LayoutNode] {
-        root.filter { $0.type != Self.webViewType }.flatMap(\.flattened).filter(\.isPanel)
+        func chrome(_ node: LayoutNode) -> [LayoutNode] {
+            if node.type == Self.webViewType { return [] }
+            return (node.isPanel ? [node] : []) + node.children.flatMap(chrome)
+        }
+        return root.flatMap(chrome)
     }
 
     /// Overlay panels living inside the WebView (autofill, video control, or custom page-anchored panels).
@@ -999,6 +959,10 @@ struct LayoutDocument: Codable, Equatable, Sendable {
             return nil
         }
         return find(root)
+    }
+
+    func values(for node: LayoutNode, type: String? = nil) -> [String: JSONValue] {
+        props(of: type ?? node.type).merging(node.props ?? [:]) { _, instance in instance }
     }
 
     func props(of type: String) -> [String: JSONValue] { props[type] ?? [:] }
@@ -1077,28 +1041,23 @@ struct LayoutDocument: Codable, Equatable, Sendable {
     /// Validates the unified layout document: window chrome and any anchored overlay panels inside `WebView.children`.
     func validate() throws {
         let nodes = allNodes
-        let webID = webView?.id
-        let pageSubtreeIDs: Set<String> = Set(webView?.children.flatMap(\.flattened).map(\.id) ?? [])
-        let pageLists = nodes.filter { $0.isList && $0.listSettings.source.isPageContent }
-        // WebView direct children must be panels; page overlay subtrees hold no WebView, TrafficLights, or triggers.
-        if let web = webView {
-            guard web.children.allSatisfy({ $0.isPanel && $0.role == .view }) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            let pageNodes = web.children.flatMap(\.flattened)
-            guard !pageNodes.contains(where: { $0.role != .view || $0.type == Self.webViewType || $0.type == Self.trafficLightsType }) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
+        for web in webViews {
+            guard web.children.allSatisfy({ $0.isPanel && $0.role == .view }) else { throw CocoaError(.fileReadCorruptFile) }
+            let content = web.children.flatMap(\.flattened)
+            guard !content.contains(where: { $0.role != .view || $0.type == Self.webViewType || $0.type == Self.trafficLightsType }),
+                  parent(of: web.id).map({ $0.isPanel }) ?? true else { throw CocoaError(.fileReadCorruptFile) }
+            let sources = content.filter { $0.isList && $0.listSettings.source.isPageContent }.map { $0.listSettings.source }
+            guard Set(sources).count == sources.count else { throw CocoaError(.fileReadCorruptFile) }
         }
-        // Page-content lists (autofill, video) must live inside a WebView child panel, at most one of each.
-        guard Set(pageLists.map(\.listSettings.source)).count == pageLists.count,
-              pageLists.allSatisfy({ list in
-                  guard pageSubtreeIDs.contains(list.id),
-                        let panel = parent(of: list.id), panel.isPanel,
-                        parent(of: panel.id)?.id == webID else { return false }
-                  return true
-              }) else {
-            throw CocoaError(.fileReadCorruptFile)
+        for node in nodes {
+            if node.isList, node.listSettings.source.isPageContent {
+                guard let panel = parent(of: node.id), panel.isPanel, parent(of: panel.id)?.type == Self.webViewType else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            }
+            if let max = node.panel?.capacity, max < 1 || node.children.filter({ $0.role == .view }).count > max {
+                throw CocoaError(.fileReadCorruptFile)
+            }
         }
         let numbers = nodes.flatMap { node in
             [node.layout.left, node.layout.top, node.layout.right, node.layout.bottom,
@@ -1110,12 +1069,11 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         let builtIn = nodes.filter { Self.builtInTypes.contains($0.type) }
         guard version == Self.currentVersion,
               Set(nodes.map(\.id)).count == nodes.count,
-              root.filter({ $0.type == Self.webViewType }).count <= 1,
               nodes.filter({ $0.type == Self.trafficLightsType }).count <= 1,
               // The WebView, traffic lights and panels are things in themselves, never hover areas.
               !builtIn.contains(where: { $0.role != .view }),
               // The page and components' hover areas belong to the window; only containers hold things.
-              !nested.contains(where: { $0.type == Self.webViewType || ($0.role == .hover && $0.triggerOwnerID == nil) }),
+              !nested.contains(where: { ($0.role == .hover && $0.triggerOwnerID == nil) }),
               !nodes.contains(where: { !$0.holdsChildren && !$0.children.isEmpty }),
               // A list sits in the window or a panel and holds only items, one of each of its kinds, and sections.
               // Items hold their kind's parts and components; sections hold components. Parts sit nowhere else.
@@ -1237,13 +1195,25 @@ struct LayoutClipboardItem: Codable {
             guard ids[node.id] == nil else { return nil }
             ids[node.id] = LayoutNode.newID()
         }
+        // An input is private to the compound view when it contains both
+        // endpoints. A reference to an outside input deliberately stays shared.
+        let fields = Set(nodes.compactMap { $0.props?["input"]?.string })
+        let bindings = Set(nodes.flatMap { Array($0.list?.inputs.values ?? [:].values) })
+        let inputs = Dictionary(uniqueKeysWithValues: fields.intersection(bindings)
+            .subtracting(["address", "find", ""]).map { ($0, LayoutNode.newID()) })
         let sameProfile = self.profileID == profileID
         func duplicate(_ node: LayoutNode) -> LayoutNode? {
-            if node.type == LayoutDocument.webViewType && document.webView != nil { return nil }
             if node.type == LayoutDocument.trafficLightsType && document.trafficLights != nil { return nil }
             guard let id = ids[node.id] else { return nil }
             var copy = node
             copy.id = id
+            copy.slot = nil
+            if let link = node.props?["linked"]?.string, let target = ids[link] { copy.props?["linked"] = .string(target) }
+            if let key = node.props?["input"]?.string, let mapped = inputs[key] { copy.props?["input"] = .string(mapped) }
+            if var settings = copy.list {
+                settings.inputs = settings.inputs.mapValues { inputs[$0] ?? $0 }
+                copy.list = settings
+            }
             if let owner = node.triggerOwnerID {
                 if let newOwner = ids[owner] { copy.type = LayoutDocument.panelName(newOwner) }
                 else if !sameProfile || document.node(owner)?.isPanel != true { return nil }
@@ -1253,9 +1223,6 @@ struct LayoutClipboardItem: Codable {
         }
         guard var copy = duplicate(layer) else { return nil }
         copy.layout = placement
-        if copy.type == LayoutDocument.webViewType, copy.children.isEmpty {
-            copy.children = PageContentLayout.defaultPanels
-        }
         result.insert(copy, into: parent)
         for trigger in triggers {
             guard let buttonOrZone = duplicate(trigger.node) else { return nil }
@@ -1276,6 +1243,7 @@ struct LayoutClipboardItem: Codable {
 /// Frames of everything placed, in window coordinates.
 struct WindowFrames: Equatable {
     var frames: [String: CGRect] = [:]
+    private var arrangements: Arrangements = [:]
     /// The WebView's frame, before it grows into the gaps of closed components.
     var webView: CGRect?
     /// The part of each list its sections and items take, inside the list's frame, which is the most it grows to.
@@ -1286,15 +1254,18 @@ struct WindowFrames: Equatable {
     /// of its items, as the editor shows it, or with none when it's in `emptyLists`, or with only the item
     /// `soloItems` names for it.
     init(_ document: LayoutDocument, in bounds: CGRect, hidden: Set<String> = [], emptyLists: Set<String> = [],
-         soloItems: [String: String] = [:],
+         soloItems: [String: String] = [:], arrangements: Arrangements = [:],
          natural: (LayoutNode) -> CGSize) {
+        hiddenNodes = hidden
+        self.arrangements = arrangements
         defer {
             for node in document.root { placeChildren(of: node, emptyLists: emptyLists, soloItems: soloItems, natural: natural) }
         }
-        guard let web = document.webView else {
+        guard let surface = document.webView else {
             for node in document.root { frames[node.id] = node.layout.rect(in: bounds, natural: natural(node)) }
             return
         }
+        let web = document.ancestors(of: surface.id).first ?? surface
         let base = web.layout.rect(in: bounds, natural: bounds.size).intersection(bounds)
         webView = base
         var grown = base
@@ -1305,7 +1276,7 @@ struct WindowFrames: Equatable {
                 frames[node.id] = node.layout.rect(in: bounds, natural: natural(node))
             }
         }
-        if document.props(of: web.type)["fillWhenNeighbourHidden"]?.bool ?? true {
+        if document.props(of: surface.type)["fillWhenNeighbourHidden"]?.bool ?? true {
             for side in PanelEdge.allCases {
                 let attached = document.root.filter { $0.layout.attach == side && $0.id != web.id }
                 guard !attached.isEmpty, attached.allSatisfy({ hidden.contains($0.id) }) else { continue }
@@ -1319,6 +1290,8 @@ struct WindowFrames: Equatable {
         }
         frames[web.id] = grown
     }
+
+    private var hiddenNodes = Set<String>()
 
     /// Places a panel's contents inside its frame, pinned to its edges, and stacks a list's rows.
     private mutating func placeChildren(of node: LayoutNode, emptyLists: Set<String>, soloItems: [String: String],
@@ -1343,8 +1316,9 @@ struct WindowFrames: Equatable {
             }
             return
         }
+        let arranged = node.panel?.arrange(node.children.filter { !hiddenNodes.contains($0.id) }, in: area, custom: arrangements[node.id]) ?? [:]
         for child in node.children {
-            frames[child.id] = child.layout.rect(in: area, natural: natural(child))
+            frames[child.id] = arranged[child.id] ?? child.layout.rect(in: area, natural: natural(child))
             placeChildren(of: child, emptyLists: emptyLists, soloItems: soloItems, natural: natural)
         }
     }
@@ -1468,49 +1442,18 @@ extension LayoutNode {
     /// A list with an item for each of its source's kinds, laid out the usual way. A provided list takes
     /// its provider's name and what it declares.
     static func list(_ source: ListSource, provider: (name: String, spec: ProviderSpec)? = nil,
-                     id: String = LayoutNode.newID(), layout: Placement) -> LayoutNode {
+                     id: String = LayoutNode.newID(), layout: Placement,
+                     components: [ComponentDefinition] = []) -> LayoutNode {
         var settings = ListSettings(source: source, provider: provider?.name)
-        var sections: [LayoutNode] = []
+        let sections: [LayoutNode] = []
         switch source {
         case .notices:
             break
-        case .downloads:
-            settings.grow = .up
-            settings.limit = 30
-            settings.spacing = 2
-            settings.padding = 4
-            settings.background = "glass"
-            sections = [
-                section(SectionSettings(show: .always, position: .above, height: 34), id: "\(id)-header", children: [
-                    LayoutNode(id: "\(id)-header-title", type: "Text", layout: Placement(left: 6, top: 6, right: 64, height: 22),
-                               props: ["content": "text", "text": "Downloads", "size": 12, "weight": "semibold"]),
-                    LayoutNode(id: "\(id)-header-reveal", type: "Button", layout: Placement(top: 4, right: 32, width: 26, height: 26),
-                               props: ["action": "revealLatestDownload", "size": 11]),
-                    LayoutNode(id: "\(id)-header-folder", type: "Button", layout: Placement(top: 4, right: 2, width: 26, height: 26),
-                               props: ["action": "downloadsFolder", "size": 11]),
-                ]),
-                section(SectionSettings(show: .empty, position: .below, height: 44), id: "\(id)-empty", children: [
-                    LayoutNode(id: "\(id)-empty-text", type: "Text", layout: Placement(left: 6, top: 12, right: 6, height: 20),
-                               props: ["content": "text", "text": "No downloads yet", "size": 12, "color": "secondary"]),
-                ]),
-            ]
         case .component:
             settings.limit = 8
             settings.spacing = 2
             settings.padding = 4
             settings.background = "glass"
-        case .tabs:
-            settings.limit = 500
-            settings.spacing = 2
-        case .bookmarks:
-            settings.limit = 200
-            settings.spacing = 2
-        case .history:
-            settings.limit = 20
-            settings.spacing = 2
-        case .profiles:
-            settings.limit = 20
-            settings.spacing = 2
         case .autofill:
             settings.limit = 12
             settings.spacing = 1
@@ -1521,6 +1464,11 @@ extension LayoutNode {
             settings.animation = .none
         }
         settings.newestFirst = true
+        if let host = components.first(where: { $0.type == provider?.name }) {
+            var node = LayoutNode(id: id, type: LayoutDocument.listType, layout: layout, list: settings, children: sections)
+            node.installTemplates(for: host, components: components)
+            return node
+        }
         let kinds = source == .component ? (provider?.spec.kinds.map(\.id) ?? []) : source.kinds
         return LayoutNode(id: id, type: LayoutDocument.listType, layout: layout, list: settings,
                           children: sections + kinds.map { item(kind: $0, source: source, provider: provider?.spec, idPrefix: id) })
@@ -1538,12 +1486,6 @@ extension LayoutNode {
             let defaultField = ItemPartField.binding(of: type)?.field
             return LayoutNode(id: "\(idPrefix)-\(kind)-\(type.dropFirst(4).lowercased())", type: type, layout: layout,
                               props: field.flatMap { $0 == defaultField ? nil : ["field": .string($0)] })
-        }
-        /// A row with its icon on the left and its title beside it, as tabs, bookmarks and history show.
-        func row(_ height: Double, icon: String, right: Double, extra: [LayoutNode]) -> (ItemSettings, [LayoutNode]) {
-            (ItemSettings(kind: kind, height: height, background: "none", cornerRadius: 8, border: "none"),
-             [part(icon, Placement(left: 8, width: 16, height: 16)),
-              part("ItemTitle", Placement(left: 32, right: right, height: 16))] + extra)
         }
         var settings: ItemSettings
         var parts: [LayoutNode]
@@ -1582,15 +1524,6 @@ extension LayoutNode {
                 settings = ItemSettings(kind: kind, height: 96)
                 parts = [icon, source, title, part("ItemMessage", Placement(left: 42, top: 42, right: 14, height: 14)), actions, dismiss]
             }
-        case .downloads:
-            settings = ItemSettings(kind: kind, height: 50, background: "none", cornerRadius: 8, border: "none")
-            parts = [
-                part("ItemIcon", Placement(left: 6, top: 12, width: 22, height: 22)),
-                part("ItemTitle", Placement(left: 36, top: 8, right: 104, height: 16)),
-                part("ItemMessage", Placement(left: 36, top: 26, right: 104, height: 14)),
-                part("ItemProgress", Placement(left: 36, right: 8, bottom: 5, height: 4)),
-                part("ItemActions", Placement(top: 12, right: 6, width: 96, height: 22)),
-            ]
         case .component:
             // A site icon or symbol on the left, the first text field as the title, the second under it,
             // the third as a label on the right, and a symbol on the right when there's an image too.
@@ -1623,21 +1556,6 @@ extension LayoutNode {
             if image != nil, let symbol {
                 parts.append(part("ItemIcon", Placement(right: 8, width: lead, height: lead), field: symbol))
             }
-        case .tabs:
-            (settings, parts) = row(34, icon: "ItemFavicon", right: 52, extra: [
-                part("ItemIcon", Placement(right: 30, width: 16, height: 16)),
-                part("ItemDismiss", Placement(right: 8, width: 16, height: 16)),
-            ])
-        case .bookmarks:
-            (settings, parts) = row(32, icon: "ItemFavicon", right: 30, extra: [
-                part("ItemDismiss", Placement(right: 8, width: 16, height: 16)),
-            ])
-        case .history:
-            (settings, parts) = row(32, icon: "ItemFavicon", right: 72, extra: [
-                part("ItemBadge", Placement(right: 8, width: 60, height: 14)),
-            ])
-        case .profiles:
-            (settings, parts) = row(32, icon: "ItemIcon", right: 8, extra: [])
         case .autofill:
             settings = ItemSettings(kind: kind, height: kind == "manage" ? 30 : 40, background: "none", cornerRadius: 7, border: "none")
             if kind == "manage" {

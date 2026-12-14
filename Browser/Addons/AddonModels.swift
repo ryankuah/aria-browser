@@ -94,6 +94,8 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
     case secrets
     /// Drives tabs and pages through `kernel.browser`: opening, navigating, reading and running scripts in them.
     case browser
+    case read(String)
+    case detector(PageContentScripts.Detector)
     /// Serves HTTP on `127.0.0.1:<port>` through `kernel.http.serve`; `nil` allows any port from 1024 up.
     case serve(port: UInt16?)
     case net(pattern: String)
@@ -109,7 +111,11 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case "browser": self = .browser
         case "events": self = .events
         default:
-            if trimmed.hasPrefix("serve:") {
+            if let detector = PageContentScripts.Detector.allCases.first(where: { $0.permission == trimmed }) {
+                self = .detector(detector)
+            } else if trimmed.hasPrefix("read:browser."), ServiceContract.vmReadable.contains(String(trimmed.dropFirst("read:browser.".count))) {
+                self = .read(String(trimmed.dropFirst("read:browser.".count)))
+            } else if trimmed.hasPrefix("serve:") {
                 let rawPort = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if rawPort == "*" {
                     self = .serve(port: nil)
@@ -133,6 +139,8 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case .fs: "fs"
         case .secrets: "secrets"
         case .browser: "browser"
+        case .detector(let detector): detector.permission
+        case .read(let section): "read:browser." + section
         case .serve(let port): "serve:\(port.map(String.init) ?? "*")"
         case .net(let pattern): "net:\(pattern)"
         case .events: "events"
@@ -145,7 +153,9 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case .sqlite: "SQLite database"
         case .fs: "Add-on folder files"
         case .secrets: "Sealed secrets & Touch ID"
-        case .browser: "Control tabs and read pages"
+        case .browser: "Control pages and read websites"
+        case .detector(let detector): detector == .field ? "Sign-in field script" : "Media script"
+        case .read(let section): "Read " + section
         case .serve(let port): port.map { "Local server (port \($0), this Mac only)" } ?? "Local server (any port, this Mac only)"
         case .net(let pattern): pattern == "*" ? "Network (any host)" : "Network (\(pattern))"
         case .events: "Browser events"
@@ -201,9 +211,15 @@ struct AddonManifest: Equatable, Identifiable, Sendable {
     var permissions: [AddonPermission]
     /// Page overlay anchors declared by this add-on for the layout editor.
     var anchors: [AddonPageAnchor] = []
+    var contracts: [String: ServiceContract] = [:]
+    var extensions: [String: ServiceExtension] = [:]
     var fileName: String
     var sourceURL: URL?
-    var isBundled: Bool
+    /// Assigned by the loader. A matching JavaScript export name alone never
+    /// conveys a stored provider choice or access to another package's files.
+    var packageID: String = ""
+    var providerID: String { name == ServiceContract.native ? name : packageID + ":" + name }
+    var storageID: String { AddonCatalogStore.sha256(Data(providerID.utf8)) }
 
     var id: String { name }
 
@@ -211,6 +227,10 @@ struct AddonManifest: Equatable, Identifiable, Sendable {
     var hasFSPermission: Bool { permissions.contains(.fs) }
     var hasSecretsPermission: Bool { permissions.contains(.secrets) }
     var hasBrowserPermission: Bool { permissions.contains(.browser) }
+
+    func canRead(_ section: String) -> Bool {
+        ServiceContract.vmReadable.contains(section) && (permissions.contains(.read(section)) || hasBrowserPermission)
+    }
 
     func allowsServing(port: UInt16) -> Bool {
         guard port >= 1024 else { return false }
@@ -262,7 +282,6 @@ struct AddonRecord: Equatable, Identifiable, Sendable {
     var status: AddonStatus
     /// Contracts this add-on is currently serving as the active provider.
     var activeContracts: [String]
-    var isFromSafeModeBundle: Bool
 
     var id: String { manifest.name }
 }
@@ -270,55 +289,29 @@ struct AddonRecord: Equatable, Identifiable, Sendable {
 /// Persistent per-profile add-on preferences (`addons-state.json`).
 /// A profile's add-on choices and records, saved as `addons-state.json`.
 struct AddonStateFile: Codable, Equatable, Sendable {
-    var version: Int = 1
-    var seededDefaults: Set<String> = []
+    var version: Int = 3
     var disabledAddons: Set<String> = []
     /// Contract name -> preferred provider add-on name when multiple add-ons provide the same contract.
     var preferredProviders: [String: String] = [:]
     var safeMode: Bool = false
     /// Files installed from the add-on catalog, by file name, with the hash they had when installed.
     var catalogInstalls: [String: AddonCatalogInstall] = [:]
-    /// Features chosen in setup. Nil for a profile set up before features existed.
+    /// Features chosen in setup. Nil until setup.
     var selectedFeatures: [String]?
     /// The layout style chosen in setup.
     var layoutStyle: String?
     /// A new profile shows the setup screen until a choice is made there.
     var featureSetupPending = false
-    /// Catalog files setup asked for but couldn't download, retried when Aria next reaches the catalog.
-    var pendingCatalogFiles: [String] = []
-    /// Whether unedited files from versions that shipped them in the app were retired or adopted (see
-    /// `LayoutStore.adoptPreviouslyBundledFiles`).
-    var adoptedBundledFiles = false
+    var approvals: [String: String] = [:]
 
     static let fileName = "addons-state.json"
 
     init() {}
 
-    private enum CodingKeys: String, CodingKey {
-        case version, seededDefaults, disabledAddons, preferredProviders, safeMode
-        case catalogInstalls, selectedFeatures, layoutStyle, featureSetupPending, pendingCatalogFiles, adoptedBundledFiles
-    }
-
-    /// Every key is optional, so fields added in later versions never reset older files.
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        seededDefaults = try c.decodeIfPresent(Set<String>.self, forKey: .seededDefaults) ?? []
-        disabledAddons = try c.decodeIfPresent(Set<String>.self, forKey: .disabledAddons) ?? []
-        preferredProviders = try c.decodeIfPresent([String: String].self, forKey: .preferredProviders) ?? [:]
-        safeMode = try c.decodeIfPresent(Bool.self, forKey: .safeMode) ?? false
-        catalogInstalls = try c.decodeIfPresent([String: AddonCatalogInstall].self, forKey: .catalogInstalls) ?? [:]
-        selectedFeatures = try c.decodeIfPresent([String].self, forKey: .selectedFeatures)
-        layoutStyle = try c.decodeIfPresent(String.self, forKey: .layoutStyle)
-        featureSetupPending = try c.decodeIfPresent(Bool.self, forKey: .featureSetupPending) ?? false
-        pendingCatalogFiles = try c.decodeIfPresent([String].self, forKey: .pendingCatalogFiles) ?? []
-        adoptedBundledFiles = try c.decodeIfPresent(Bool.self, forKey: .adoptedBundledFiles) ?? false
-    }
-
     static func load(from directory: URL) -> AddonStateFile {
         let url = directory.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(AddonStateFile.self, from: data) else {
+              let decoded = try? JSONDecoder().decode(AddonStateFile.self, from: data), decoded.version == 3 else {
             return AddonStateFile()
         }
         return decoded
@@ -339,6 +332,25 @@ struct AddonCatalogInstall: Codable, Equatable, Sendable {
     var sha256: String
     var version: String
     var installedAt: Date
+    var permissions: [String]
+    var provides: [String: String]
+    var requires: [String: String]
+
+    init(_ file: AddonCatalog.File) {
+        sha256 = file.sha256
+        version = file.version
+        installedAt = Date()
+        permissions = file.permissions
+        provides = file.provides
+        requires = file.requires
+    }
+
+    func additions(for file: AddonCatalog.File) -> [String] {
+        var changes = Array(Set(file.permissions).subtracting(permissions))
+        for (key, version) in file.requires where requires[key] != version { changes.append("requires " + key + " " + version) }
+        for (key, version) in file.provides where provides[key] != version { changes.append("provides " + key + " " + version) }
+        return changes.sorted()
+    }
 }
 
 /// Structured diagnostic log emitted by an add-on or the add-on kernel.

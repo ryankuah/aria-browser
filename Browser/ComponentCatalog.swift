@@ -50,11 +50,12 @@ enum ActionOrigin: Equatable, Sendable {
 
 /// Browser events a component can answer in its file's `on`.
 enum ComponentEvent {
-    /// The active tab committed a navigation to another page. The event is `{ url, tabId }`.
+    /// The active tab committed a navigation to another page. The event is `{ url, pageId }`.
     static let pageChanged = "pageChanged"
-    /// Another tab became the active one. The event is `{ tabId }`.
-    static let tabChanged = "tabChanged"
-    static let allNames: Set<String> = [pageChanged, tabChanged]
+    /// Another tab became the active one. The event is `{ pageId }`.
+    static let pageFocused = "pageFocused"
+    static let allNames: Set<String> = [pageChanged, pageFocused, "pageCreated", "pageClosed", "pagesReordered", "workspaceChanged", "paneMoved",
+        "serviceChanged", "bookmarksChanged", "downloadsChanged", "historyChanged", "sessionChanged", "credentialsChanged", "profileChanged", "visibilityChanged", "metadataChanged"]
 }
 
 /// How a component appears and disappears.
@@ -71,7 +72,7 @@ struct KeyBinding: Equatable, Sendable {
 
 /// The parts of the browser state a component can ask for in `uses`. The rest is always given.
 enum StateSection {
-    static let all: Set<String> = ["tabs", "bookmarks", "downloads", "history", "page", "settings", "profiles", "db", "passwords",
+    static let all: Set<String> = ["pages", "bookmarks", "session", "platform", "downloads", "history", "page", "settings", "profiles", "db", "passwords",
                                    "console", "notices", "address", "inputs"]
 }
 
@@ -239,14 +240,18 @@ struct ComponentDefinition: Identifiable, Sendable {
     var height: CGFloat?
     /// The component's file. Nil for what Aria draws itself: the WebView, the traffic lights and panels.
     var source: URL?
+    var package: String?
+    var identity: PackageIdentity?
+    var application: ApplicationDocument?
     /// Set by the file's `alwaysOpen`. Without it, a component with no activators is always open.
     var alwaysOpenOverride: Bool?
     /// The parts of the browser state it reads, beyond the basics.
     var uses: Set<String> = []
+    var services: [String: String] = [:]
     /// Its own state when it opens, before anything sets it.
     var local: [String: AnyJSON] = [:]
     var keys: [KeyBinding] = []
-    /// Commands it takes over, like newTab or find, and what it does instead.
+    /// Commands it takes over, like newPage or find, and what it does instead.
     var handles: [String: PieceAction] = [:]
     /// Scripts injected into matching web pages across active engines.
     var pageScripts: [ComponentPageScript] = []
@@ -272,15 +277,29 @@ struct ComponentDefinition: Identifiable, Sendable {
     /// For one placement of an instanced component, the component it renders.
     var baseType: String?
     /// What it provides lists: set for a component with `provides` and `items`.
+    var accepts: String?
+    var contributes: String?
+    var isWorkspace = false
+    var isLayoutProvider = false
+    var blueprint: LayoutNode?
+    var shell: ShellDefinition?
+    var placements: [SlotPlacement] = []
+    var templates: [String: LayoutNode] = [:]
+    var hooks: [BehaviorRule] = []
+    var priority = 0
+    var publishes: String?
+    var linkRules: [String: LinkDestination] = [:]
     var provider: ProviderSpec?
     /// A provider's `select` and `key`: a row picked, and a key the list passes on.
     var onSelect: PieceAction?
+    var onListDrop: PieceAction?
+    var merge: ContributionPolicy?
     var onKey: PieceAction?
     /// Declarative roles this component fills (e.g. "address", "find", "input", "downloads").
     var roles: [ComponentRoleRule] = []
     /// Declarative editor preview state rules.
     var previews: [ComponentPreviewRule] = []
-    /// Handlers for browser events, like `pageChanged` or `tabChanged`, declared in the file's `on`.
+    /// Handlers for browser events, like `pageChanged` or `pageFocused`, declared in the file's `on`.
     var on: [String: PieceAction] = [:]
     /// A provider's `highlight`: the arrow keys moved to a row, or off every row.
     var onHighlight: PieceAction?
@@ -288,35 +307,14 @@ struct ComponentDefinition: Identifiable, Sendable {
     var isNative = false
     var id: String { type }
 
-    /// Whether a placement with `props` fulfills `role`, using declared `roles` (with legacy fallback for
-    /// older user-edited `Field.js` files that predate `roles`).
     func hasRole(_ role: String, props: [String: JSONValue]) -> Bool {
-        let resolved = resolved(props)
-        if !roles.isEmpty {
-            return roles.contains { $0.role == role && $0.matches(props: resolved) }
-        }
-        // Backwards compatibility for user-edited Field.js files that predate declarative `roles`.
-        if (baseType ?? type) == "Field" && (role == "address" || role == "find" || role == "input") {
-            return resolved["content"]?.string == role
-        }
-        return false
+        let values = resolved(props)
+        return roles.contains { $0.role == role && $0.matches(props: values) }
     }
 
-    /// Preview rules matching a placement's `props` (with legacy fallback for older `Field.js`/`Text.js`).
     func matchingPreviews(props: [String: JSONValue]) -> [ComponentPreviewRule] {
-        let resolved = resolved(props)
-        if !previews.isEmpty {
-            return previews.filter { $0.matches(props: resolved) }
-        }
-        let base = baseType ?? type
-        if base == "Text", resolved["content"]?.string == "zoom" {
-            return [ComponentPreviewRule(prop: "content", equals: "zoom", kind: "zoom", state: nil)]
-        }
-        if base == "Field", resolved["content"]?.string == "find" {
-            return [ComponentPreviewRule(prop: "content", equals: "find", kind: "find",
-                                         state: ["page": ["find": ["query": "", "matched": nil, "focus": 0]]])]
-        }
-        return []
+        let values = resolved(props)
+        return previews.filter { $0.matches(props: values) }
     }
 
     /// Drawn directly by the layout renderer rather than through a render, so it never waits for one.
@@ -343,7 +341,7 @@ struct ComponentDefinition: Identifiable, Sendable {
     /// The things the editor can place for this component.
     var placeableRoles: [LayoutNode.Role] {
         var roles: [LayoutNode.Role] = []
-        if opensAs == .placed { roles.append(.view) }
+        if opensAs == .placed || application != nil { roles.append(.view) }
         if activator(.hover) != nil { roles.append(.hover) }
         return roles
     }
@@ -367,7 +365,7 @@ struct ComponentDefinition: Identifiable, Sendable {
 /// What a button does. Commands are built in; functions run in the component's file.
 struct PieceAction: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
-        case command, open, close, toggle, openTab, navigate
+        case command, open, close, toggle, openAddress, navigate
         /// Sets a key of the component's own state to `arg`.
         case set
         /// A function in the component's file: by its position in the rendered tree (`index`),
@@ -626,23 +624,13 @@ enum ComponentCatalog {
     static func list(_ source: ListSource) -> ComponentDefinition {
         let size: CGSize = switch source {
         case .notices: CGSize(width: 320, height: 360)
-        case .downloads: CGSize(width: 280, height: 300)
         case .component: CGSize(width: 500, height: 320)
-        case .tabs: CGSize(width: 216, height: 400)
-        case .bookmarks: CGSize(width: 216, height: 200)
-        case .history: CGSize(width: 280, height: 240)
-        case .profiles: CGSize(width: 200, height: 120)
         case .autofill: CGSize(width: 280, height: 180)
         case .video: CGSize(width: 142, height: 30)
         }
         let group = switch source {
         case .notices: "Notifications"
-        case .downloads: "Downloads"
         case .component: "Other"
-        case .tabs: "Tabs"
-        case .bookmarks: "Bookmarks"
-        case .history: "History"
-        case .profiles: "Settings"
         case .autofill, .video: "Page content"
         }
         var definition = ComponentDefinition(type: source.name, title: source.title, icon: source.icon, summary: source.summary,
@@ -785,11 +773,25 @@ enum ComponentCatalog {
         var paddingY: Double?
         var activate: [Activate]
         var props: [Prop]
+        var application: ApplicationDocument?
         var hasRender: Bool
+        var accepts: String?
+        var contributes: String?
+        var hasWorkspace: Bool?
+        var hasArrangement: Bool?
+        var blueprint: LayoutNode?
+        var shell: ShellDefinition?
+        var placements: [SlotPlacement]?
+        var templates: [String: LayoutNode]?
+        var priority: Int?
+        var hooks: [BehaviorRule]?
+        var publishes: String?
+        var linkRules: [String: LinkDestination]?
         var corners: String?
         var border: String?
         var alwaysOpen: Bool?
         var uses: [String]?
+        var services: [String: String]?
         var local: [String: AnyJSON]?
         var keys: [String: PieceAction]?
         var handles: [String: PieceAction]?
@@ -810,6 +812,8 @@ enum ComponentCatalog {
         var preview: [PreviewSpec]?
         var hasItems: Bool?
         var select: PieceAction?
+        var drop: PieceAction?
+        var merge: ContributionPolicy?
         var key: PieceAction?
         var highlight: PieceAction?
         var on: [String: PieceAction]?
@@ -864,8 +868,9 @@ enum ComponentCatalog {
         }
         let hasBehaviorOnly = opensAs == .nowhere
             && (!(spec.pageScripts ?? []).isEmpty || !(spec.onPageEvent ?? [:]).isEmpty
-                || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty || spec.provides != nil)
-        guard spec.hasRender || hasBehaviorOnly else {
+                || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty || spec.provides != nil
+                || spec.hasWorkspace == true || spec.hasArrangement == true || spec.blueprint != nil || spec.shell != nil || spec.placements != nil || spec.linkRules != nil || spec.hooks != nil || spec.publishes != nil || !(spec.on ?? [:]).isEmpty)
+        guard spec.application != nil || spec.hasRender || hasBehaviorOnly else {
             throw fail("give render, a function that returns pieces.")
         }
         if spec.route != nil && opensAs != .page {
@@ -940,7 +945,7 @@ enum ComponentCatalog {
                 throw fail("keys \"\(keys)\" needs modifiers and one key, like \"cmd+shift+d\".")
             }
             return KeyBinding(keys: keys, shortcut: shortcut, action: action)
-        }.filter { $0.action.kind != .command || !KeybindCommandOption.isRetired($0.action.target) }
+        }.filter { $0.action.kind != .command || !AriaSDK.Policy.protectedHostCommands.contains($0.action.target) }
         let pageScripts: [ComponentPageScript] = try (spec.pageScripts ?? []).enumerated().map { index, item in
             let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !code.isEmpty else {
@@ -989,6 +994,87 @@ enum ComponentCatalog {
         definition.alwaysOpenOverride = spec.alwaysOpen
         definition.group = spec.group
         definition.uses = uses
+        for (contract, range) in spec.services ?? [:] {
+            guard ServiceContract.validName(contract), !range.isEmpty else { throw fail("Declare a service name and version range.") }
+            if let native = ServiceContract.browser[contract], let section = native.section {
+                guard AddonSemver(native.version)?.satisfies(range) == true else { throw fail("Incompatible host contract.") }
+                definition.uses.insert(section)
+            }
+            definition.services[contract] = range
+        }
+        if let app = spec.application {
+            guard !spec.hasRender, (opensAs == .page || opensAs == .placed),
+                  app.html.utf8.count <= 2_097_152, !app.html.isEmpty,
+                  !app.contract.hasPrefix("browser."), definition.services[app.contract] != nil
+            else { throw fail("Declare a self-contained document and its local service dependency.") }
+            definition.application = app
+        }
+        if spec.accepts != nil || spec.contributes != nil {
+            guard spec.provides != nil, spec.accepts == nil || spec.contributes == nil,
+                  !(spec.accepts ?? spec.contributes ?? "").isEmpty else {
+                throw fail("A list provider can host or contribute to one named area.")
+            }
+        }
+        if spec.hasArrangement == true {
+            guard opensAs == .nowhere else { throw fail("Layout providers need opensAs none.") }
+            definition.isLayoutProvider = true
+        }
+        if spec.hasWorkspace == true {
+            guard opensAs == .nowhere, uses.contains("pages") else {
+                throw fail("A workspace needs opensAs none and uses pages.")
+            }
+            definition.isWorkspace = true
+        }
+        if let node = spec.blueprint {
+            guard (node.isPanel || node.type == LayoutDocument.webViewType), opensAs == .nowhere else { throw fail("A blueprint needs a panel or page host root and opensAs none.") }
+            try LayoutDocument(root: [node]).validate()
+            definition.blueprint = node
+        }
+        if let shell = spec.shell {
+            guard opensAs == .nowhere, !shell.id.isEmpty, shell.id != LayoutStyle.recovery.id,
+                  !shell.root.isEmpty else { throw fail("A shell needs an id, opensAs none and at least one node.") }
+            try shell.document.validate()
+            let slots = shell.document.allNodes.compactMap(\.slot)
+            guard Set(slots).count == slots.count, !slots.contains("window") else { throw fail("Shell slots must be unique.") }
+            definition.shell = shell
+        }
+        definition.placements = spec.placements ?? []
+        for (kind, template) in spec.templates ?? [:] {
+            guard template.isItem, template.itemSettings.kind == kind,
+                  spec.provides?.kinds.contains(where: { $0.name == kind }) == true,
+                  Set(template.flattened.map(\.id)).count == template.flattened.count else {
+                throw fail("Each template must be an Item of its declared kind with unique IDs.")
+            }
+            let wrapper = LayoutNode(id: LayoutNode.newID(), type: LayoutDocument.listType,
+                                     list: ListSettings(source: .component, provider: spec.name), children: [template])
+            try LayoutDocument(root: [wrapper]).validate()
+            definition.templates[kind] = template
+        }
+        definition.accepts = spec.accepts
+        definition.contributes = spec.contributes
+        if spec.linkRules?["click"] != nil { throw fail("Only the active workspace can route plain clicks.") }
+        if spec.linkRules != nil && !uses.contains("pages") {
+            throw fail("Link rules require uses pages.")
+        }
+        if spec.accepts != nil, spec.provides?.kinds.contains(where: { $0.name.contains("__") }) == true {
+            throw fail("A list host reserves double underscores for its contributors.")
+        }
+        if let channel = spec.publishes {
+            guard uses.contains("pages"), channel.range(of: #"^[a-zA-Z][a-zA-Z0-9._-]*@[0-9]+$"#, options: .regularExpression) != nil else {
+                throw fail("Publishing page metadata requires pages and a versioned channel.")
+            }
+            definition.publishes = channel
+        }
+        for rule in spec.hooks ?? [] {
+            let domain = rule.hook.split(separator: ".").first.map(String.init)
+            let required = domain == "page" || domain == "link" ? "pages" : domain ?? ""
+            guard uses.contains(required), BehaviorRule.options[rule.hook]?.contains(rule.value) == true else {
+                throw fail("Unknown or undeclared hook \(rule.hook) = \(rule.value).")
+            }
+        }
+        definition.hooks = spec.hooks ?? []
+        definition.priority = min(100, max(-100, spec.priority ?? 0))
+        definition.linkRules = spec.linkRules ?? [:]
         definition.local = spec.local ?? [:]
         definition.keys = keys
         definition.handles = spec.handles ?? [:]
@@ -1046,6 +1132,8 @@ enum ComponentCatalog {
                 fields: fields,
                 samples: provides.samples ?? [:])
             definition.onSelect = spec.select
+            definition.onListDrop = spec.drop
+            definition.merge = spec.merge
             definition.onKey = spec.key
             definition.onHighlight = spec.highlight
         } else if spec.hasItems == true {
@@ -1074,8 +1162,7 @@ enum ComponentCatalog {
 
     /// One placement of an instanced component, as something with its own name: the component's
     /// definition, named "<type>#<id>" and titled after the placement.
-    static func instance(_ base: ComponentDefinition, node: LayoutNode) -> ComponentDefinition {
-        let props = node.props ?? [:]
+    static func instance(_ base: ComponentDefinition, node: LayoutNode, props: [String: JSONValue]) -> ComponentDefinition {
         let customIcon = props["icon"]?.string?.trimmingCharacters(in: .whitespaces)
         let matchingPreset = base.presets.first { preset in
             if let title = node.title, !title.isEmpty, preset.title == title { return true }
@@ -1089,7 +1176,14 @@ enum ComponentCatalog {
             group: matchingPreset?.group ?? base.group, props: base.props, activators: [], opensAs: .placed,
             width: matchingPreset?.width ?? base.width, height: matchingPreset?.height ?? base.height, source: base.source)
         definition.alwaysOpenOverride = base.alwaysOpenOverride
+        definition.application = base.application
+        definition.identity = base.identity
+        definition.package = base.package
         definition.uses = base.uses
+        definition.services = base.services
+        definition.on = base.on
+        definition.priority = base.priority
+        definition.linkRules = base.linkRules
         definition.local = base.local
         definition.onOpen = base.onOpen
         definition.onClose = base.onClose
