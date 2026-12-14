@@ -296,7 +296,7 @@ private struct SettingsGeneralSection: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
             }
 
-            if let notice = layoutStore.migrationNotice {
+            if let notice = layoutStore.layoutNotice {
                 HStack(alignment: .center, spacing: 12) {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(.blue)
@@ -306,7 +306,7 @@ private struct SettingsGeneralSection: View {
                     Spacer()
                     Button("Open Folder") { NSWorkspace.shared.open(layoutStore.directory) }
                         .controlSize(.small)
-                    Button("Dismiss") { layoutStore.migrationNotice = nil }
+                    Button("Dismiss") { layoutStore.layoutNotice = nil }
                         .controlSize(.small)
                 }
                 .padding(12)

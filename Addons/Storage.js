@@ -69,7 +69,7 @@ export default defineAddon({
   permissions: ["sqlite"],
 
   async setup({ kernel }) {
-    const db = await kernel.sqlite.open("browser");
+    const db = await kernel.sqlite.open("documents");
 
     await db.exec(`
       CREATE TABLE IF NOT EXISTS addon_documents (

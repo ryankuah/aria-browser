@@ -152,6 +152,10 @@ extension LayoutStore {
                 "hooks": strings(c.hooks.map(\.hook)), "priority": AnyJSON(c.priority),
                 "placements": strings(c.placements.map(\.slot))
             ]
+            entry["packageId"] = AnyJSON(c.identity?.id)
+            entry["packageVersion"] = AnyJSON(c.identity?.version)
+            entry["application"] = AnyJSON(c.application?.contract)
+            entry["route"] = AnyJSON(c.pageRoute)
             entry["file"] = AnyJSON(c.source?.lastPathComponent)
             entry["slots"] = strings((c.blueprint?.flattened ?? c.shell?.document.allNodes ?? []).compactMap(\.slot))
             entry["props"] = strings(c.props.map(\.name))
@@ -162,10 +166,15 @@ extension LayoutStore {
         let services: [AnyJSON] = AddonRuntime.shared.records.map { record in
             let m = record.manifest
             return ["id": AnyJSON(m.name), "title": AnyJSON(m.title), "version": AnyJSON(m.version),
+                    "packageId": AnyJSON(packageOwners[m.fileName]?.id), "permissions": strings(m.permissions.map(\.rawValue)),
                     "provides": .object(m.provides.mapValues(AnyJSON.string)), "requires": .object(m.requires.mapValues(AnyJSON.string)),
                     "optionalRequires": .object(m.optionalRequires.mapValues(AnyJSON.string)), "active": strings(record.activeContracts)]
         }
-        return ["version": 3, "contracts": .object(AddonRuntime.shared.publicCapabilities), "services": .array(services), "components": .array(entries), "sections": strings(StateSection.all),
+        let packages: [AnyJSON] = Dictionary(grouping: packageOwners.keys, by: { packageOwners[$0]! }).map { owner, files in
+            ["id": AnyJSON(owner.id), "title": AnyJSON(owner.title), "version": AnyJSON(owner.version),
+             "files": strings(files), "awaitingApproval": AnyJSON(pendingApprovals.contains { $0.id == owner.id })]
+        }.sorted { ($0["id"]?.string ?? "") < ($1["id"]?.string ?? "") }
+        return ["version": 4, "packages": .array(packages), "contracts": .object(AddonRuntime.shared.publicCapabilities), "services": .array(services), "components": .array(entries), "sections": strings(StateSection.all),
                 "events": strings(ComponentEvent.allNames), "hooks": .object(BehaviorRule.options.mapValues(strings)),
                 "routing": .object(document.routing.mapValues(AnyJSON.string)),
                 "providers": .object(AddonRuntime.shared.activeProviders.mapValues(AnyJSON.string))]

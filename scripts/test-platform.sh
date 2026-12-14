@@ -27,7 +27,7 @@ cp "$products/Aria.app/Contents/Info.plist" "$contents/"
 plutil -replace CFBundleIdentifier -string "$bundle" "$contents/Info.plist"
 plutil -replace CFBundleExecutable -string Probe "$contents/Info.plist"
 swiftc -parse-as-library -swift-version 6 -target "$(uname -m)-apple-macos15.0" \
-  -I "$products" -F "$products" tests/PlatformProbe.swift tests/ServiceProbe.swift \
+  -I "$products" -F "$products" tests/PlatformProbe.swift tests/ServiceProbe.swift tests/PackageProbe.swift \
   -Xlinker "$products/Aria.app/Contents/MacOS/Aria.debug.dylib" \
   -Xlinker -rpath -Xlinker "$products/Aria.app/Contents/MacOS" -Xlinker -rpath -Xlinker "$products" \
   -o "$contents/MacOS/Probe"

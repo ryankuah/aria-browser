@@ -208,7 +208,7 @@ struct LayoutEditor: View {
     private var editorContent: some View {
         VStack(spacing: 0) {
             topBar
-            if let notice = store.migrationNotice {
+            if let notice = store.layoutNotice {
                 Divider()
                 HStack(spacing: 10) {
                     Image(systemName: "info.circle.fill")
@@ -220,7 +220,7 @@ struct LayoutEditor: View {
                     Spacer()
                     Button("Open Folder") { NSWorkspace.shared.open(store.directory) }
                         .controlSize(.small)
-                    Button("Dismiss") { store.migrationNotice = nil }
+                    Button("Dismiss") { store.layoutNotice = nil }
                         .controlSize(.small)
                 }
                 .padding(.horizontal, 18)
@@ -412,7 +412,7 @@ struct LayoutEditor: View {
         return node.flattened.flatMap { sub -> [ComponentPreviewRule] in
             guard sub.role == .view, !LayoutDocument.builtInTypes.contains(sub.type),
                   let def = store.userComponents.first(where: { $0.type == sub.type }) else { return [] }
-            return def.matchingPreviews(props: sub.props ?? draft.props(of: sub.type))
+            return def.matchingPreviews(props: draft.values(for: sub))
         }
     }
 
@@ -486,7 +486,7 @@ struct LayoutEditor: View {
                 if !store.componentErrors.isEmpty {
                     Menu("\(store.componentErrors.count) not loaded") {
                         ForEach(store.componentErrors.sorted(by: { $0.key < $1.key }), id: \.key) { file, error in
-                            Button("\(file): \(error)") { NSWorkspace.shared.open(store.componentsURL.appendingPathComponent(file)) }
+                            Button("\(file): \(error)") { NSWorkspace.shared.open(store.addonsURL.appendingPathComponent(file)) }
                         }
                     }
                 }
@@ -557,6 +557,8 @@ struct LayoutEditor: View {
     private func componentItems(hoverAreas: Bool) -> [PlaceItem] {
         var items: [PlaceItem] = []
         for definition in store.userComponents {
+            if let parent = focus.flatMap(draft.node), parent.isItem || parent.isSection,
+               definition.blueprint != nil || definition.application != nil { continue }
             if definition.blueprint != nil { items.append(.init(type: definition.type, role: .view)) }
             for role in definition.placeableRoles where role != .hover || hoverAreas {
                 items.append(.init(type: definition.type, role: role))
@@ -576,7 +578,7 @@ struct LayoutEditor: View {
     private var componentStrip: some View {
         let filtered = placeableItems.filter { entry in
             let type = entry.preset?.props["provider"]?.string ?? entry.type
-            let text = [type, entry.preset?.title ?? "", definition(for: type)?.title ?? "", group(of: entry)].joined(separator: " ")
+            let text = [type, entry.preset?.title ?? "", definition(for: type)?.title ?? "", definition(for: type)?.package ?? "", group(of: entry)].joined(separator: " ")
             return libraryQuery.isEmpty || text.localizedCaseInsensitiveContains(libraryQuery)
         }
         let items = Dictionary(grouping: filtered) { item in
@@ -804,6 +806,7 @@ struct LayoutEditor: View {
 
     private func opensOnDemand(_ node: LayoutNode) -> Bool {
         guard node.role == .view else { return false }
+        if definition(for: node.name)?.application != nil { return false }
         return node.isPanel ? !node.settings.alwaysShowing : definition(for: node.name)?.alwaysOpen == false
     }
 
@@ -1213,6 +1216,18 @@ struct LayoutEditor: View {
                         Label(inspectorTitle(node), systemImage: icon(of: node))
                             .font(.headline)
                     }
+                    if let source = node.componentRef, let component = definition(for: source) {
+                        Text("From " + (component.package ?? component.title)).font(.caption).foregroundStyle(.secondary)
+                        if let url = component.source { ComponentFileMenu(store: store, source: url) }
+                    }
+                    if let parent = draft.parent(of: node.id), parent.isPanel, parent.settings.layoutProvider == nil,
+                       parent.settings.flow == .horizontal || parent.settings.flow == .vertical {
+                        Button("Use Flexible Size") {
+                            draft.update(node.id) { child in
+                                if parent.settings.flow == .horizontal { child.layout.width = nil } else { child.layout.height = nil }
+                            }
+                        }
+                    }
                     if isPagePanel(node) { pagePanelInspector(node) }
                     else if node.isPanel { panelControls(node) }
                     if isPreviewingZoom { zoomPreviewPicker }
@@ -1387,9 +1402,12 @@ struct LayoutEditor: View {
             }
             let props = providerDef.props.filter(\.isComponentSetting)
             if !props.isEmpty {
+                DisclosureGroup("Shared defaults for " + providerDef.title) {
+                    componentSettings(providerDef.type)
+                }
                 section("Shows") {
                     ForEach(props) { prop in
-                        PropControl(spec: prop, value: propBinding(prop, of: node, keepsInstance: false))
+                        PropControl(spec: prop, value: propBinding(prop, of: node, keepsInstance: false, sharedType: providerDef.type))
                     }
                 }
             }
@@ -1528,7 +1546,7 @@ struct LayoutEditor: View {
     private func fieldInputRole(_ node: LayoutNode) -> String? {
         guard node.role == .view, !LayoutDocument.builtInTypes.contains(node.type),
               let def = store.userComponents.first(where: { $0.type == node.type }) else { return nil }
-        let props = node.props ?? draft.props(of: node.type)
+        let props = draft.values(for: node)
         if def.hasRole("address", props: props) { return "address" }
         if def.hasRole("find", props: props) { return "find" }
         if def.hasRole("input", props: props) { return "input" }
@@ -1538,7 +1556,7 @@ struct LayoutEditor: View {
     private func fieldInputKey(_ node: LayoutNode) -> String? {
         guard let role = fieldInputRole(node) else { return nil }
         if role == "address" || role == "find" { return role }
-        return node.props?["input"]?.string?.nonEmpty
+        return draft.values(for: node)["input"]?.string?.nonEmpty
     }
 
     private func fieldLabel(_ node: LayoutNode) -> String {
@@ -1967,7 +1985,7 @@ struct LayoutEditor: View {
                 Button("Saved Passwords…", action: onOpenPasswords).controlSize(.small)
             }
         }
-        if let standard = PageContentLayout.defaultDocument.node(node.id) {
+        if let standard = standardPanel(node.id) {
             Button("Reset to Standard Layout") { resetPagePanel(node.id) }
                 .disabled(normalizedPagePanel(standard) == node)
                 .help("Go back to the standard " + pagePanelTitle(node).lowercased() + " layout")
@@ -2055,8 +2073,18 @@ struct LayoutEditor: View {
         return panel
     }
 
+    private func standardPanel(_ id: String) -> LayoutNode? {
+        guard let key = draft.placements.first(where: { $0.value == id })?.key else { return nil }
+        for source in store.userComponents {
+            if let placement = source.placements.first(where: { source.type + ":" + $0.node.id == key }) {
+                return placement.node.instantiated(as: id, keepingSlots: true)
+            }
+        }
+        return nil
+    }
+
     private func resetPagePanel(_ id: String) {
-        guard let standard = PageContentLayout.defaultDocument.node(id) else { return }
+        guard let standard = standardPanel(id) else { return }
         draft.update(id) { $0 = normalizedPagePanel(standard) }
         if let selection, draft.node(selection) == nil { select(id) }
     }
@@ -2171,7 +2199,11 @@ struct LayoutEditor: View {
     @ViewBuilder
     private func instanceSettings(_ node: LayoutNode) -> some View {
         if let definition = definition(for: node.type) {
-            let resolved = definition.resolved(node.props ?? [:])
+            let resolved = definition.resolved(draft.values(for: node))
+            DisclosureGroup("Shared defaults for " + definition.title) {
+                componentSettings(node.type)
+            }
+            Text("This instance").font(.subheadline.weight(.semibold))
             let isInputField = fieldInputRole(node) != nil
             ForEach(definition.props.filter(\.isComponentSetting)) { prop in
                 if isInputField && prop.name == "input" && resolved["content"]?.string != "input" {
@@ -2190,7 +2222,7 @@ struct LayoutEditor: View {
     /// Picker for a Field's `linked` prop: lets the user pick a placed provided list instead of typing `list:...`.
     @ViewBuilder
     private func linkedListPicker(for field: LayoutNode, prop: PropSpec) -> some View {
-        let current = field.props?[prop.name]?.string ?? prop.defaultValue.string ?? ""
+        let current = draft.values(for: field)[prop.name]?.string ?? prop.defaultValue.string ?? ""
         let providedLists = draft.allNodes.filter { $0.isList && $0.listSettings.source == .component }
         let uniqueByName: [(name: String, label: String, list: LayoutNode)] = {
             var seen = Set<String>()
@@ -2256,13 +2288,14 @@ struct LayoutEditor: View {
 
     /// A node's own value for `prop`, which goes back to the default by removing it. With
     /// `keepsInstance`, its props stay non-nil when emptied, so the node stays an instance.
-    private func propBinding(_ prop: PropSpec, of node: LayoutNode, keepsInstance: Bool) -> Binding<JSONValue> {
+    private func propBinding(_ prop: PropSpec, of node: LayoutNode, keepsInstance: Bool, sharedType: String? = nil) -> Binding<JSONValue> {
         Binding(
-            get: { node.props?[prop.name] ?? prop.defaultValue },
+            get: { node.props?[prop.name] ?? draft.props(of: sharedType ?? node.type)[prop.name] ?? prop.defaultValue },
             set: { value in
+                let inherited = draft.props(of: sharedType ?? node.type)[prop.name] ?? prop.defaultValue
                 draft.update(node.id) { target in
                     var props = target.props ?? [:]
-                    props[prop.name] = value == prop.defaultValue ? nil : value
+                    props[prop.name] = value == inherited ? nil : value
                     target.props = props.isEmpty && !keepsInstance ? nil : props
                 }
             })
@@ -2545,7 +2578,13 @@ struct LayoutEditor: View {
                         loadFromStore()
                     } catch { saveError = error.localizedDescription }
                 } else {
+                    let original = draft
                     finish()
+                    if (try? draft.validate()) == nil {
+                        draft = original
+                        select(nil)
+                        saveError = "This container cannot accept that item."
+                    }
                 }
                 dragRevision = nil
                 interaction = nil
@@ -2575,7 +2614,7 @@ struct LayoutEditor: View {
         let tolerance = min(7 / transform.scale, min(rect.width, rect.height) / 4)
         for handle in handles(for: selection) where hypot(point.x - handle.point.x, point.y - handle.point.y) <= tolerance {
             if let side = node.layout.attach, let web = draft.webView, let webRect = windowFrames.webView {
-                return .resizeGap(webID: web.id, side: side, start: webRect)
+                return .resizeGap(webID: draft.ancestors(of: web.id).first?.id ?? web.id, side: side, start: webRect)
             }
             return .resize(id: selection, edges: handle.edges, start: rect)
         }
@@ -2594,6 +2633,22 @@ struct LayoutEditor: View {
             if next != target { target = next }
         case .move(let id, let item, let grab, let start):
             let next = inCanvas ? dropTarget(for: item, at: point, moving: id) : nil
+            if let parent = draft.parent(of: id), parent.isPanel,
+               parent.settings.flow != .free || parent.settings.layoutProvider != nil {
+                target = nil
+                guard inCanvas, let sibling = parent.children.first(where: {
+                    $0.id != id && frame(of: $0.id)?.contains(point) == true
+                }) else { return }
+                let bounds = frame(of: sibling.id) ?? .zero
+                let after = parent.settings.flow == .vertical ? point.y > bounds.midY : point.x > bounds.midX
+                draft.update(parent.id) { panel in
+                    guard let index = panel.children.firstIndex(where: { $0.id == id }) else { return }
+                    let child = panel.children.remove(at: index)
+                    let target = panel.children.firstIndex(where: { $0.id == sibling.id }) ?? panel.children.count
+                    panel.children.insert(child, at: min(panel.children.count, target + (after ? 1 : 0)))
+                }
+                return
+            }
             // It follows the pointer, unless it is about to fill a gap beside the WebView.
             if case .free = next, draft.node(id)?.layout.attach == nil {
                 var rect = CGRect(origin: CGPoint(x: point.x - grab.width, y: point.y - grab.height), size: start.size)
@@ -2641,9 +2696,19 @@ struct LayoutEditor: View {
         case .place(let item):
             var node = LayoutNode(type: item.type, role: item.role)
             if let template = definition(for: item.type)?.blueprint {
-                var package = LayoutDocument(root: [template.instantiated(as: node.id)])
+                let taken = Set(draft.allNodes.compactMap(\.slot))
+                var placed = template.instantiated(as: node.id, keepingSlots: true)
+                // Preserve each unique public slot on first placement. Repeated
+                // instances remain editable without stealing a global connection.
+                func prune(_ node: inout LayoutNode) {
+                    if let slot = node.slot, taken.contains(slot) { node.slot = nil }
+                    for index in node.children.indices { prune(&node.children[index]) }
+                }
+                prune(&placed)
+                var package = LayoutDocument(root: [placed])
                 package.installTemplates(store.userComponents)
                 node = package.root[0]
+                node.componentRef = item.type
                 node.layout = Placement()
                 drop(&node, at: target, into: focus)
                 select(node.id)
@@ -2694,7 +2759,13 @@ struct LayoutEditor: View {
     private func drop(_ node: inout LayoutNode, at target: DropTarget, into parent: String?) {
         switch target {
         case .free(let rect):
-            node.layout.place(rect, in: area(of: parent), pins: node.layout.attach == nil ? nil : [])
+            if let owner = parent.flatMap(draft.node), owner.isPanel,
+               owner.settings.flow != .free || owner.settings.layoutProvider != nil {
+                node.layout = Placement(width: owner.settings.flow == .horizontal ? node.layout.width : nil,
+                                        height: owner.settings.flow == .vertical ? node.layout.height : nil)
+            } else {
+                node.layout.place(rect, in: area(of: parent), pins: node.layout.attach == nil ? nil : [])
+            }
             draft.insert(node, into: parent)
         case .attach(let side):
             node.layout = Placement(attach: side)
@@ -2804,7 +2875,16 @@ struct LayoutEditor: View {
 
     /// Places a node at a window rectangle, keeping which edges of its panel or the window it's pinned to.
     private func setFrame(_ id: String, _ rect: CGRect) {
-        let area = area(of: draft.parent(of: id)?.id)
+        let parent = draft.parent(of: id)
+        if let parent, parent.isPanel, parent.settings.flow != .free || parent.settings.layoutProvider != nil {
+            guard parent.settings.layoutProvider == nil else { return }
+            draft.update(id) { child in
+                if parent.settings.flow == .horizontal { child.layout.width = rect.width.rounded() }
+                if parent.settings.flow == .vertical { child.layout.height = rect.height.rounded() }
+            }
+            return
+        }
+        let area = area(of: parent?.id)
         draft.update(id) { node in
             var layout = node.layout
             layout.place(rect, in: area)
@@ -2969,7 +3049,8 @@ struct LayoutEditor: View {
 
     /// Moves a node into a panel, or out to the window, keeping it where it is on screen when it fits.
     private func move(_ id: String, into parent: String?) {
-        guard let rect = frame(of: id), var node = draft.remove(id) else { return }
+        var next = draft
+        guard let rect = frame(of: id), var node = next.remove(id) else { return }
         let area = area(of: parent)
         let size = CGSize(width: min(rect.width, area.width), height: min(rect.height, area.height))
         let placed = CGRect(x: min(max(area.minX, rect.minX), area.maxX - size.width),
@@ -2977,7 +3058,12 @@ struct LayoutEditor: View {
                             width: size.width, height: size.height)
         node.layout = Placement()
         node.layout.place(placed, in: area)
-        draft.insert(node, into: parent)
+        next.insert(node, into: parent)
+        guard (try? next.validate()) != nil else {
+            saveError = "This container cannot accept that item."
+            return
+        }
+        draft = next
         reveal(id)
     }
 
@@ -3000,13 +3086,11 @@ struct LayoutEditor: View {
 
     /// Re-runs setup over the current layout, keeping its page overlays, as one undoable change.
     private func applySetup(_ choice: FeatureSetupChoice) async throws {
-        let (layout, _) = try await store.prepareFeatureSetup(
+        try await store.applyFeatureSetup(
             features: choice.features, styleID: choice.styleID, keepingPagePanelsFrom: draft
         )
-        if layout != store.document { store.backupConfigIfPresent() }
-        store.reloadComponents()
         saveError = nil
-        draft = layout
+        draft = store.document
         recordDraftChange(coalesce: false)
         resetLayerState()
         focus = nil

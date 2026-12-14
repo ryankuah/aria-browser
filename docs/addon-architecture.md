@@ -1,4 +1,6 @@
-# Aria 2.0 architecture
+# Aria 3 package guide
+
+The [architecture plan](architecture.md) sets the boundaries. The [delivery ledger](delivery.md) lists implementation evidence and remaining work.
 
 Open pages and browser data belong to the profile and its windows. Packages choose what users see and how actions are interpreted. Replacing a sidebar, a shortcut or the entire window layout must leave the underlying pages available.
 
@@ -26,7 +28,7 @@ A typical user action travels through all four layers.
 3. Swift validates page IDs, destination URLs, prompt context and protected operations. An operation updates the authoritative browser state.
 4. Relevant components receive updated snapshots. List contributions run with the input bindings and local state of that particular list. Consumers can also handle declared events, such as `pageCreated`, `pageFocused`, `bookmarksChanged` or `serviceChanged`.
 
-The [Tabs](../Addons/Tabs.js) component sets page ordering and successor rules. [Bookmarks](../Addons/Bookmarks.js) binds pages to saved-site IDs through `pins@1`. [PageTabs](../Addons/PageTabs.js) and [SavedSites](../Addons/SavedSites.js) read that channel. [Session](../Addons/Session.js) chooses restore behavior and implements reopen. Sessions, bookmarks and history each have a single native store. Database table names retained for profile upgrades do not define UI semantics.
+The [Tabs](../Addons/Tabs.js) component sets page ordering and successor rules. [Bookmarks](../Addons/Bookmarks.js) binds pages to saved-site IDs through `pins@1`. [PageTabs](../Addons/PageTabs.js) and [SavedSites](../Addons/SavedSites.js) read that channel. [Session](../Addons/Session.js) chooses restore behavior and implements reopen. Sessions, bookmarks and history each have a single native store. Package choices govern presentation, retention and navigation behavior.
 
 ## Synchronous behavior
 
@@ -50,7 +52,9 @@ A top-level `.js` file can declare a component with `defineComponent` or a servi
 
 ```json
 {
-  "schema": 1,
+  "schema": 3,
+  "id": "research",
+  "version": "1.0.0",
   "title": "Research",
   "files": ["ui/ReadingList.js", "ui/ReadingMatches.js", "services/Library.js"]
 }
@@ -69,22 +73,17 @@ The manifest enumerates the files to load. Each component has a globally unique 
 
 UI jobs run in disposable Web Workers. Services run in JavaScriptCore with declared kernel permissions. [Public services](services.md) use one versioned contract registry for the browser and independent add-ons. The [runtime](../Browser/PublicServices.swift) resolves declarations, checks access and commits managed data. A bare `provides` declaration exposes a VM dependency. A `contracts` declaration adds the public state, actions, events, hooks, metadata and contribution points.
 
-[ShelfStore](../Addons/ShelfStore.js) imports earlier reading-list data once. [ReadingShelf](../Addons/ReadingShelf.js) and [ShelfMatches](../Addons/ShelfMatches.js) use the same `shelf@1` contract. Late responses from a replaced request, profile or provider are discarded. Aria owns the records independently of the active service implementation.
+[ShelfStore](../Addons/ShelfStore.js) supplies one reading-list record to [ReadingShelf](../Addons/ReadingShelf.js) and [ShelfMatches](../Addons/ShelfMatches.js). [Public services](services.md) walks through creating a contract, extending it and replacing a provider.
 
-Service access includes scoped filesystem storage, SQLite, secret wrapping, events, host-scoped network requests, loopback HTTP and browser automation. Check the declarations in [aria.d.ts](../Browser/Resources/PanelDefaults/aria.d.ts) before granting access.
+## Permissions and lifecycle
 
-- `kernel.browser.pages()` enumerates external pages. The automation API retains `tabId` as its target parameter for existing clients. Internal pages such as the vault are excluded. Services with both `browser` and `events` can receive `browser.*` notifications with a window ID.
-- `kernel.sqlite.open("browser")` is powerful. The host protects browser tables against writes and blocks sessions and vault tables. Add-on documents and add-on key/value storage are shared by services with sufficient access. Keep sensitive material out of shared collections. Use a named private database for an independent service.
-- Passwords, passkeys, owner authentication, permission prompts and operations involving secrets remain native. Page scripts use a separate WebKit content world for each component. Any injected script that can observe a form must be trusted.
-- UI lifecycle events, input changes and website events have restricted authority. Opening, closing, moving and focusing pages through UI commands require an interactive origin. Service-level browser automation requires separate permission.
-- The optional [Claude Code integration](../Addons/ClaudeCode.js) uses the local HTTP and browser APIs. Its token authenticates a local client. Treat access as control of your web pages.
+* A signed declaration includes its version, file hashes, UI sections, service dependencies and host permissions. Confirm new access before replacing installed code. A top-level script or multi-entry local package waits for review of its exact digest. The package runs with the trust you grant it. Inspect the source of all entries. Editing an entry requires approval again. Safe Mode suspends package execution.
+* A service can request `read:browser.history` and `net:sync.example.invalid:443` for a specific export. The broader `browser` permission exposes page control and scripts. The external-page automation API addresses a `pageId`. Its loopback server is separately permissioned. Keep its token private.
+* File and SQLite storage are private to service identities. `kernel.sqlite.open("browser")` is rejected. Keep private caches outside replacement state. Secrets use a per-service derived key. A detector runs in a separate WebKit world and must request its site-script capability. Passkey and credential decisions belong to the host.
+* A local application is one self-contained HTML document under `application: { contract, html }`. It opens as a browser page, as an editor placement, or both. Listen for `ariachange` and call `await aria.service().state()` to refresh. The bridge exposes only the declared actions of its own managed provider. A provider disappearing unmounts the app. See [Notebook](../Addons/Notebook.js).
 
-## Installation, migration and recovery
+## Installation and recovery
 
-Aria bundles a minimal recovery window, the runtime, SDK declarations and signed discovery metadata. The [catalog](../Addons/catalog.json) supplies the window shells and selected feature files. The installer resolves required service providers, verifies the catalog signature, checks file hashes and enforces minimum app versions. Local edits are preserved. Use Safe Mode to disable add-on execution.
+Use **Settings → Add-ons → Setups** to share a reproducible configuration based on the signed inventory. Validate a setup in a separate profile. A different hash or unavailable version requires the corresponding catalog. A copied local configuration must reauthorize local scripts. Missing providers keep their data for later recovery.
 
-The current layout schema is v18. A supported old document is converted on disk. Aria moves unedited catalog copies to an `Addons.v1-…` backup on upgrade and asks for compatible packages. An edited v1 script may require a manual port. Use `pages.all`, `pages.focused`, `aria.pages` and `pageFocused` in place of the former tab interface. Old service providers for native tables must be ported to consume the public state or to implement independent services.
-
-Database schema v15 stores session presentation along with the open-page snapshot. Earlier credential documents are staged separately from schema migration. They cannot automatically replace or delete existing native records. Review entries in **browser://passwords** and authenticate before importing or discarding them. Invalid records may remain pending. The new service secret keys are derived per profile and service. Earlier third-party ciphertext made with the old shared key may require a separate migration.
-
-See [development and verification](development.md) for local builds, tests and catalog generation.
+A fresh root under `Aria3` keeps previous profiles separate. Layout and database versions must match the current schema. Aria refuses incompatible files. The recovery layout provides native navigation and Settings without downloaded code. The application does not include feature scripts. Its signed snapshot lists the choices available for download.

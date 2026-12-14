@@ -1277,7 +1277,14 @@ struct ComponentView: View {
         let border = props["border"]?.string ?? "none"
         let shape = ComponentShape(radius: style == "none" && border != "outline" ? 0 : radius, corners: corners)
         Group {
-            if let tree = environment.trees[node.name] {
+            if let definition = environment.definition(node.name), let app = definition.application, let owner = definition.identity {
+                if environment.isPreview {
+                    Label(definition.title, systemImage: definition.icon).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    InstalledApplication(surface: ApplicationSurface(document: app, owner: owner,
+                        export: definition.baseType ?? definition.type, range: definition.services[app.contract] ?? ""))
+                }
+            } else if let tree = environment.trees[node.name] {
                 PieceView(piece: tree, path: "0", node: node, host: host, axis: axis, environment: environment)
             } else if environment.isPreview {
                 let error = environment.errors[node.name]

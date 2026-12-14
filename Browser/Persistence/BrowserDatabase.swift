@@ -30,8 +30,16 @@ final class BrowserDatabase {
         self.url = url
         db = try Self.open(url, flags: SQLite.openReadWrite | SQLite.openCreate | SQLite.openFullMutex,
                            failure: "Unable to open SQLite database.")
-        try configure()
-        try migrateIfNeeded()
+        do {
+            guard [0, 19].contains(try userVersion()) else {
+                throw BrowserDatabaseError.sqliteFailure("Unsupported profile database format.")
+            }
+            try configure()
+            try initializeSchema()
+        } catch {
+            close()
+            throw error
+        }
     }
 
     /// Opens a connection to the database at `url`, throwing `failure` when SQLite gives no reason.
@@ -67,16 +75,16 @@ final class BrowserDatabase {
 
     func loadSession(sessionID: String = BrowserDatabase.defaultSessionID) throws -> StoredBrowserSession? {
         let focusedPageID = try loadSelectedPageID(sessionID: sessionID)
-        let tabs = try loadPages(sessionID: sessionID)
+        let pages = try loadPages(sessionID: sessionID)
 
-        guard focusedPageID != nil || !tabs.isEmpty else {
+        guard focusedPageID != nil || !pages.isEmpty else {
             return nil
         }
 
-        return StoredBrowserSession(focusedPageID: focusedPageID, pages: tabs)
+        return StoredBrowserSession(focusedPageID: focusedPageID, pages: pages)
     }
 
-    func saveSession(sessionID: String = BrowserDatabase.defaultSessionID, tabs: [BrowserPageSnapshot], focusedPageID: UUID?,
+    func saveSession(sessionID: String = BrowserDatabase.defaultSessionID, pages: [BrowserPageSnapshot], focusedPageID: UUID?,
                      presentation: AnyJSON, replacing previous: String? = nil) throws {
         try transaction {
             if let previous, previous != sessionID { try removeSessionRows(previous) }
@@ -84,10 +92,10 @@ final class BrowserDatabase {
 
             try withStatement(
                 """
-                INSERT INTO sessions (id, selected_tab_id, updated_at, presentation)
+                INSERT INTO sessions (id, focused_page_id, updated_at, presentation)
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
-                    selected_tab_id = excluded.selected_tab_id,
+                    focused_page_id = excluded.focused_page_id,
                     presentation = excluded.presentation,
                     updated_at = excluded.updated_at
                 """
@@ -99,19 +107,19 @@ final class BrowserDatabase {
                 try statement.stepDone()
             }
 
-            try withStatement("DELETE FROM tabs WHERE session_id = ?") { statement in
+            try withStatement("DELETE FROM pages WHERE session_id = ?") { statement in
                 try statement.bind(sessionID, at: 1)
                 try statement.stepDone()
             }
 
-            if !tabs.isEmpty {
+            if !pages.isEmpty {
                 try withStatement(
                     """
-                    INSERT INTO tabs (id, session_id, position, title, url, created_at, updated_at)
+                    INSERT INTO pages (id, session_id, position, title, url, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """
                 ) { statement in
-                    for tab in tabs {
+                    for tab in pages {
                         try statement.reset()
                         try statement.bind(tab.id.uuidString, at: 1)
                         try statement.bind(sessionID, at: 2)
@@ -140,7 +148,7 @@ final class BrowserDatabase {
             )
             try withStatement(
                 """
-                INSERT INTO history_visits (url, title, tab_id, visited_at, origin, history_journey_id, history_parent_visit_id)
+                INSERT INTO history_visits (url, title, page_id, visited_at, origin, history_journey_id, history_parent_visit_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """
             ) { statement in
@@ -198,7 +206,7 @@ final class BrowserDatabase {
             """
             SELECT id
             FROM history_visits
-            WHERE tab_id = ?
+            WHERE page_id = ?
               AND history_journey_id = ?
             ORDER BY visited_at DESC, id DESC
             LIMIT 1
@@ -480,7 +488,7 @@ final class BrowserDatabase {
             FROM sqlite_master
             WHERE type = 'table'
               AND name NOT LIKE 'sqlite_%'
-              AND name NOT IN ('login_credentials', 'passkeys', 'password_never_save', 'credential_import')
+              AND name NOT IN ('login_credentials', 'passkeys', 'password_never_save')
             ORDER BY name ASC
             """
         ) { statement in
@@ -515,9 +523,9 @@ final class BrowserDatabase {
     }
 
     static let sdkProtectedCoreTables: Set<String> = [
-        "credential_import", "bookmarks",
+        "bookmarks",
         "sessions",
-        "tabs",
+        "pages",
         "history_visits",
         "site_visit_frequencies",
         "site_visit_tokens",
@@ -533,7 +541,7 @@ final class BrowserDatabase {
     ]
 
     /// Tables holding secrets or isolated per-addon storage, hidden from raw SDK SQL queries.
-    static let sdkHiddenTables: Set<String> = ["login_credentials", "passkeys", "password_never_save", "credential_import", "addon_kv", "sessions"]
+    static let sdkHiddenTables: Set<String> = ["login_credentials", "passkeys", "password_never_save", "addon_kv", "sessions"]
 
     private func sdkReadConnection() throws -> OpaquePointer {
         if let sdkReadDB {
@@ -827,13 +835,6 @@ final class BrowserDatabase {
         }
     }
 
-    func migrateLegacyLogin(_ credential: StoredLoginCredential, sealed: Data, sourceKey: String) throws {
-        try transaction {
-            try upsertLogin(credential, sealed: sealed)
-            try deleteAddonKV(namespace: "passwords", key: sourceKey)
-        }
-    }
-
     func markLoginCredentialUsed(id: UUID, at date: Date = Date()) throws {
         try withStatement(
             """
@@ -866,16 +867,6 @@ final class BrowserDatabase {
     }
 
     /// Logins saved before passwords moved into the database, whose password is still in the Keychain.
-    func credentialIDsWithoutSecret() throws -> Set<UUID> {
-        try withStatement("SELECT id FROM login_credentials WHERE password_secret IS NULL") { statement in
-            var ids: Set<UUID> = []
-            while try statement.step() == SQLite.row {
-                if let id = statement.text(at: 0).flatMap(UUID.init(uuidString:)) { ids.insert(id) }
-            }
-            return ids
-        }
-    }
-
     func loadNeverSaveOrigins() throws -> [String] {
         try withStatement("SELECT origin FROM password_never_save ORDER BY origin ASC") { statement in
             var origins: [String] = []
@@ -1194,334 +1185,195 @@ final class BrowserDatabase {
         try execute("PRAGMA synchronous = NORMAL")
     }
 
-    private func migrateIfNeeded() throws {
-        let version = try userVersion()
-
-        if version < 1 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS sessions (
-                        id TEXT PRIMARY KEY,
-                        selected_tab_id TEXT,
-                        updated_at REAL NOT NULL
-                    )
-                    """
+    private func initializeSchema() throws {
+        try transaction {
+            if try userVersion() == 19 { return }
+            guard try userVersion() == 0 else {
+                throw BrowserDatabaseError.sqliteFailure("Unsupported profile database format.")
+            }
+            try execute(
+                """
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    focused_page_id TEXT,
+                    presentation TEXT,
+                    updated_at REAL NOT NULL
                 )
-
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS tabs (
-                        id TEXT PRIMARY KEY,
-                        session_id TEXT NOT NULL,
-                        position INTEGER NOT NULL,
-                        title TEXT NOT NULL,
-                        url TEXT,
-                        created_at REAL NOT NULL,
-                        updated_at REAL NOT NULL,
-                        FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-                    )
-                    """
+                """
+            )
+            try execute(
+                """
+                CREATE TABLE pages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS tabs_session_position_idx ON tabs(session_id, position)")
-
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS history_visits (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        url TEXT NOT NULL,
-                        title TEXT NOT NULL,
-                        tab_id TEXT,
-                        visited_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX pages_session_position_idx ON pages(session_id, position)")
+            try execute(
+                """
+                CREATE TABLE history_visits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    page_id TEXT,
+                    history_journey_id TEXT,
+                    history_parent_visit_id INTEGER,
+                    origin TEXT,
+                    visited_at REAL NOT NULL
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_visited_at_idx ON history_visits(visited_at DESC)")
-                try execute("PRAGMA user_version = 1")
-            }
-        }
-
-        if version < 2 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS downloads (
-                        id TEXT PRIMARY KEY,
-                        source_url TEXT,
-                        destination_url TEXT,
-                        suggested_filename TEXT NOT NULL,
-                        received_bytes INTEGER NOT NULL DEFAULT 0,
-                        expected_bytes INTEGER,
-                        started_at REAL NOT NULL,
-                        finished_at REAL,
-                        status TEXT NOT NULL,
-                        error_message TEXT
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX history_visits_visited_at_idx ON history_visits(visited_at DESC)")
+            try execute(
+                """
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    source_url TEXT,
+                    destination_url TEXT,
+                    suggested_filename TEXT NOT NULL,
+                    received_bytes INTEGER NOT NULL DEFAULT 0,
+                    expected_bytes INTEGER,
+                    started_at REAL NOT NULL,
+                    finished_at REAL,
+                    status TEXT NOT NULL,
+                    error_message TEXT
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS downloads_started_at_idx ON downloads(started_at DESC)")
-                try execute("PRAGMA user_version = 2")
-            }
-        }
-
-        if version < 3 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS bookmarks (
-                        id TEXT PRIMARY KEY,
-                        position INTEGER NOT NULL,
-                        title TEXT NOT NULL,
-                        url TEXT NOT NULL UNIQUE,
-                        created_at REAL NOT NULL,
-                        updated_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX downloads_started_at_idx ON downloads(started_at DESC)")
+            try execute(
+                """
+                CREATE TABLE bookmarks (
+                    id TEXT PRIMARY KEY,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS bookmarks_position_idx ON bookmarks(position)")
-                try execute("PRAGMA user_version = 3")
-            }
-        }
-
-        if version < 4 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS settings (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL,
-                        updated_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX bookmarks_position_idx ON bookmarks(position)")
+            try execute(
+                """
+                CREATE TABLE settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
                 )
-
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS media_permissions (
-                        origin TEXT NOT NULL,
-                        device_kind TEXT NOT NULL,
-                        is_allowed INTEGER NOT NULL,
-                        updated_at REAL NOT NULL,
-                        PRIMARY KEY(origin, device_kind)
-                    )
-                    """
+                """
+            )
+            try execute(
+                """
+                CREATE TABLE media_permissions (
+                    origin TEXT NOT NULL,
+                    device_kind TEXT NOT NULL,
+                    is_allowed INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY(origin, device_kind)
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS media_permissions_origin_idx ON media_permissions(origin)")
-                try execute("PRAGMA user_version = 4")
-            }
-        }
-
-        if version < 5 {
-            try transaction {
-                let historyColumns = try columns(in: "history_visits")
-                if !historyColumns.contains("origin") {
-                    try execute("ALTER TABLE history_visits ADD COLUMN origin TEXT")
-                }
-
-                try backfillHistoryVisitOrigins()
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_origin_idx ON history_visits(origin)")
-
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS favicons (
-                        origin TEXT PRIMARY KEY,
-                        page_url TEXT NOT NULL,
-                        image_data BLOB NOT NULL,
-                        updated_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX media_permissions_origin_idx ON media_permissions(origin)")
+            try execute("CREATE INDEX history_visits_origin_idx ON history_visits(origin)")
+            try execute(
+                """
+                CREATE TABLE favicons (
+                    origin TEXT PRIMARY KEY,
+                    page_url TEXT NOT NULL,
+                    image_data BLOB NOT NULL,
+                    updated_at REAL NOT NULL
                 )
-
-                try execute("PRAGMA user_version = 5")
-            }
-        }
-
-        if version < 7 {
-            try transaction {
-                try createAutocompleteFrequencyTables()
-                try backfillAutocompleteFrequencies()
-                try execute("PRAGMA user_version = 7")
-            }
-        }
-
-        if version < 8 {
-            try transaction {
-                let historyColumns = try columns(in: "history_visits")
-                if !historyColumns.contains("history_journey_id") {
-                    try execute("ALTER TABLE history_visits ADD COLUMN history_journey_id TEXT")
-                }
-                if !historyColumns.contains("history_parent_visit_id") {
-                    try execute("ALTER TABLE history_visits ADD COLUMN history_parent_visit_id INTEGER")
-                }
-
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_journey_idx ON history_visits(history_journey_id, visited_at DESC)")
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_parent_idx ON history_visits(history_parent_visit_id)")
-                try execute("PRAGMA user_version = 8")
-            }
-        }
-
-        if version < 9 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS user_scripts (
-                        id TEXT PRIMARY KEY,
-                        position INTEGER NOT NULL,
-                        name TEXT NOT NULL,
-                        match_patterns TEXT NOT NULL,
-                        source TEXT NOT NULL,
-                        is_enabled INTEGER NOT NULL,
-                        injection_time TEXT NOT NULL,
-                        for_main_frame_only INTEGER NOT NULL,
-                        created_at REAL NOT NULL,
-                        updated_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX history_visits_journey_idx ON history_visits(history_journey_id, visited_at DESC)")
+            try execute("CREATE INDEX history_visits_parent_idx ON history_visits(history_parent_visit_id)")
+            try execute(
+                """
+                CREATE TABLE user_scripts (
+                    id TEXT PRIMARY KEY,
+                    position INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    match_patterns TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    is_enabled INTEGER NOT NULL,
+                    injection_time TEXT NOT NULL,
+                    for_main_frame_only INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS user_scripts_position_idx ON user_scripts(position)")
-                try execute("PRAGMA user_version = 9")
-            }
-        }
-
-        if version < 10 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS login_credentials (
-                        id TEXT PRIMARY KEY,
-                        origin TEXT NOT NULL,
-                        scheme TEXT NOT NULL,
-                        host TEXT NOT NULL,
-                        port INTEGER,
-                        username TEXT NOT NULL,
-                        username_field_name TEXT,
-                        password_field_name TEXT,
-                        created_at REAL NOT NULL,
-                        updated_at REAL NOT NULL,
-                        last_used_at REAL,
-                        UNIQUE(origin, username)
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX user_scripts_position_idx ON user_scripts(position)")
+            try execute(
+                """
+                CREATE TABLE login_credentials (
+                    id TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    scheme TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER,
+                    username TEXT NOT NULL,
+                    username_field_name TEXT,
+                    password_field_name TEXT,
+                    password_secret BLOB NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_used_at REAL,
+                    UNIQUE(origin, username)
                 )
-
-                try execute("CREATE INDEX IF NOT EXISTS login_credentials_origin_idx ON login_credentials(origin)")
-                try execute("CREATE INDEX IF NOT EXISTS login_credentials_updated_idx ON login_credentials(updated_at DESC)")
-                try execute("PRAGMA user_version = 10")
-            }
-        }
-
-        if version < 11 {
-            try transaction {
-                let bookmarkColumns = try columns(in: "bookmarks")
-                if bookmarkColumns.contains("profile_id") {
-                    try execute(
-                        """
-                        CREATE TABLE bookmarks_v11 (
-                            id TEXT PRIMARY KEY,
-                            position INTEGER NOT NULL,
-                            title TEXT NOT NULL,
-                            url TEXT NOT NULL UNIQUE,
-                            created_at REAL NOT NULL,
-                            updated_at REAL NOT NULL
-                        )
-                        """
-                    )
-
-                    try execute(
-                        """
-                        INSERT OR IGNORE INTO bookmarks_v11 (id, position, title, url, created_at, updated_at)
-                        SELECT id, position, title, url, created_at, updated_at
-                        FROM bookmarks
-                        ORDER BY updated_at DESC
-                        """
-                    )
-
-                    try execute("DROP TABLE bookmarks")
-                    try execute("ALTER TABLE bookmarks_v11 RENAME TO bookmarks")
-                }
-
-                try execute("CREATE INDEX IF NOT EXISTS bookmarks_position_idx ON bookmarks(position)")
-                try execute("PRAGMA user_version = 11")
-            }
-        }
-
-        if version < 12 {
-            try transaction {
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS addon_kv (
-                        namespace TEXT NOT NULL,
-                        key TEXT NOT NULL,
-                        value TEXT NOT NULL,
-                        updated_at REAL NOT NULL,
-                        PRIMARY KEY (namespace, key)
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX login_credentials_origin_idx ON login_credentials(origin)")
+            try execute("CREATE INDEX login_credentials_updated_idx ON login_credentials(updated_at DESC)")
+            try execute(
+                """
+                CREATE TABLE addon_kv (
+                    namespace TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (namespace, key)
                 )
-                try execute("CREATE INDEX IF NOT EXISTS addon_kv_namespace_idx ON addon_kv(namespace)")
-                try execute("PRAGMA user_version = 12")
-            }
-        }
-
-        if version < 13 {
-            try transaction {
-                // Passwords move out of the macOS Keychain into this database, sealed with the profile's key.
-                if !(try columns(in: "login_credentials")).contains("password_secret") {
-                    try execute("ALTER TABLE login_credentials ADD COLUMN password_secret BLOB")
-                }
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS passkeys (
-                        id TEXT PRIMARY KEY,
-                        rp_id TEXT NOT NULL,
-                        user_handle BLOB NOT NULL,
-                        user_name TEXT NOT NULL,
-                        display_name TEXT NOT NULL,
-                        private_key BLOB NOT NULL,
-                        sign_count INTEGER NOT NULL DEFAULT 0,
-                        created_at REAL NOT NULL,
-                        last_used_at REAL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX addon_kv_namespace_idx ON addon_kv(namespace)")
+            try execute(
+                """
+                CREATE TABLE passkeys (
+                    id TEXT PRIMARY KEY,
+                    rp_id TEXT NOT NULL,
+                    user_handle BLOB NOT NULL,
+                    user_name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    private_key BLOB NOT NULL,
+                    sign_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL
                 )
-                try execute("CREATE INDEX IF NOT EXISTS passkeys_rp_idx ON passkeys(rp_id)")
-                try execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS password_never_save (
-                        origin TEXT PRIMARY KEY,
-                        created_at REAL NOT NULL
-                    )
-                    """
+                """
+            )
+            try execute("CREATE INDEX passkeys_rp_idx ON passkeys(rp_id)")
+            try execute(
+                """
+                CREATE TABLE password_never_save (
+                    origin TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL
                 )
-                try execute("PRAGMA user_version = 13")
-            }
+                """
+            )
+            try execute("CREATE INDEX history_visits_visited_at_id_idx ON history_visits(visited_at DESC, id DESC)")
+            try execute("CREATE INDEX history_visits_journey_page_visited_idx ON history_visits(history_journey_id, page_id, visited_at DESC, id DESC)")
+            try createAutocompleteFrequencyTables()
+            try execute("PRAGMA user_version = 19")
         }
-
-        if version < 14 {
-            try transaction {
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_visited_at_id_idx ON history_visits(visited_at DESC, id DESC)")
-                try execute("CREATE INDEX IF NOT EXISTS history_visits_journey_tab_visited_idx ON history_visits(history_journey_id, tab_id, visited_at DESC, id DESC)")
-                try execute("PRAGMA user_version = 14")
-            }
-        }
-        if version < 15 {
-            try transaction {
-                guard try userVersion() < 15 else { return }
-                try execute("ALTER TABLE sessions ADD COLUMN presentation TEXT")
-                try execute("UPDATE sessions SET presentation = (SELECT value FROM addon_kv WHERE namespace = '$aria.pages' AND key = sessions.id)")
-                try execute("DELETE FROM addon_kv WHERE namespace = '$aria.pages'")
-                try execute("CREATE TABLE credential_import (id INTEGER PRIMARY KEY, collection TEXT, payload TEXT)")
-                try execute("PRAGMA user_version = 15")
-            }
-        }
-        // An add-on's data cannot be a prerequisite for opening the native profile.
-        if version < 15 { stagePreviousVault() }
     }
 
     func loadPresentation(sessionID: String) throws -> AnyJSON? {
@@ -1529,74 +1381,6 @@ final class BrowserDatabase {
             try stmt.bind(sessionID, at: 1)
             guard try stmt.step() == SQLite.row, let json = stmt.text(at: 0) else { return nil }
             return try? JSONDecoder().decode(AnyJSON.self, from: Data(json.utf8))
-        }
-    }
-
-    /// Only quarantine old local documents. Their contents and migration flags are untrusted.
-    /// No legacy row can automatically delete, replace or enter the native vault.
-    private func stagePreviousVault() {
-        do {
-            try transaction {
-                guard try withStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='addon_documents'",
-                                        { try $0.step() == SQLite.row }) else { return }
-                let filter = "collection IN ('sealed_logins','sealed_passkeys','password_never_save')"
-                try execute("INSERT INTO credential_import (collection, payload) SELECT collection, data FROM addon_documents WHERE " + filter)
-                try execute("DELETE FROM addon_documents WHERE " + filter)
-            }
-        } catch {
-            NSLog("Previous password data could not be staged. Original records retained.")
-        }
-    }
-
-    func pendingImports() throws -> [CredentialImport] {
-        try withStatement("SELECT id, collection, payload FROM credential_import") { statement in
-            var result: [CredentialImport] = []
-            while try statement.step() == SQLite.row {
-                let json = Data((statement.text(at: 2) ?? "").utf8)
-                let row = try? JSONDecoder().decode(AnyJSON.self, from: json)
-                result.append(CredentialImport(id: statement.int64(at: 0), collection: statement.text(at: 1) ?? "", row: row))
-            }
-            return result
-        }
-    }
-
-    /// Only the authenticated native review UI calls this. Read the row again and
-    /// reject identity changes and conflicts rather than replacing live credentials.
-    func reviewImport(_ item: CredentialImport, include: Bool) throws {
-        let invalid = BrowserDatabaseError.sqliteFailure("This record is invalid or conflicts with a saved credential.")
-        try transaction {
-            guard let entry = try pendingImports().first(where: { $0.id == item.id }), item == entry else { throw invalid }
-            if include {
-                guard let row = item.row, let site = item.site else { throw invalid }
-                let created = Date(timeIntervalSince1970: row["createdAt"]?.number ?? 0)
-                let used = row["lastUsedAt"]?.number.map(Date.init(timeIntervalSince1970:))
-                switch item.collection {
-                case "sealed_logins":
-                    guard let origin = URL(string: site), let host = origin.host, let scheme = origin.scheme,
-                          let sealed = row["sealedPassword"]?.string.flatMap({ Data(base64Encoded: $0) }), !sealed.isEmpty,
-                          try !loadLoginCredentials(forOrigin: site).contains(where: { $0.username == item.account }) else { throw invalid }
-                    let login = StoredLoginCredential(id: UUID(), origin: site, scheme: scheme, host: host, port: origin.port,
-                        username: item.account, usernameFieldName: row["usernameFieldName"]?.string,
-                        passwordFieldName: row["passwordFieldName"]?.string,
-                        createdAt: created, updatedAt: Date(timeIntervalSince1970: row["updatedAt"]?.number ?? 0), lastUsedAt: used)
-                    try upsertLogin(login, sealed: sealed)
-                case "sealed_passkeys":
-                    guard let id = row["id"]?.string, !id.isEmpty,
-                          let handle = row["userHandleBase64"]?.string.flatMap({ Data(base64Encoded: $0) }),
-                          let sealed = row["sealedPrivateKey"]?.string.flatMap({ Data(base64Encoded: $0) }), !sealed.isEmpty,
-                          try !loadPasskeys().contains(where: { $0.id == id || ($0.rpID == site && $0.userHandle == handle) }) else { throw invalid }
-                    let key = StoredPasskey(id: id, rpID: site, userHandle: handle, userName: item.account,
-                        displayName: row["displayName"]?.string ?? "", signCount: row["signCount"]?.number.flatMap(UInt32.init(exactly:)) ?? 0,
-                        createdAt: created, lastUsedAt: used)
-                    try upsertPasskey(key, sealedPrivateKey: sealed)
-                case "password_never_save": try setNeverSave(origin: site, true)
-                default: throw invalid
-                }
-            }
-            try withStatement("DELETE FROM credential_import WHERE id = ?") {
-                try $0.bind(item.id, at: 1)
-                try $0.stepDone()
-            }
         }
     }
 
@@ -1702,68 +1486,8 @@ final class BrowserDatabase {
         }
     }
 
-    private func backfillAutocompleteFrequencies() throws {
-        try withStatement(
-            """
-            SELECT url, title, visited_at
-            FROM history_visits
-            ORDER BY visited_at ASC
-            """
-        ) { statement in
-            while try statement.step() == SQLite.row {
-                guard let rawURL = statement.text(at: 0),
-                      let url = URL(string: rawURL) else {
-                    continue
-                }
-
-                try recordAutocompleteVisit(
-                    url: url,
-                    title: statement.text(at: 1) ?? url.host() ?? rawURL,
-                    visitedAt: statement.double(at: 2)
-                )
-            }
-        }
-    }
-
-    private func backfillHistoryVisitOrigins() throws {
-        let visits = try withStatement("SELECT id, url FROM history_visits WHERE origin IS NULL") { statement in
-            var visits: [(id: Int64, origin: String)] = []
-            while try statement.step() == SQLite.row {
-                guard let rawURL = statement.text(at: 1),
-                      let url = URL(string: rawURL),
-                      let origin = BrowserNavigation.originKey(for: url) else {
-                    continue
-                }
-
-                visits.append((id: statement.int64(at: 0), origin: origin))
-            }
-            return visits
-        }
-
-        for visit in visits {
-            try withStatement("UPDATE history_visits SET origin = ? WHERE id = ?") { statement in
-                try statement.bind(visit.origin, at: 1)
-                try statement.bind(visit.id, at: 2)
-                try statement.stepDone()
-            }
-        }
-    }
-
-    private func columns(in tableName: String) throws -> Set<String> {
-        try withStatement("PRAGMA table_info(\(tableName))") { statement in
-            var columns = Set<String>()
-            while try statement.step() == SQLite.row {
-                if let name = statement.text(at: 1) {
-                    columns.insert(name)
-                }
-            }
-            return columns
-        }
-    }
-
-    /// Removes a window session and its tabs.
     private func removeSessionRows(_ id: String) throws {
-        for query in ["DELETE FROM tabs WHERE session_id = ?", "DELETE FROM sessions WHERE id = ?"] {
+        for query in ["DELETE FROM pages WHERE session_id = ?", "DELETE FROM sessions WHERE id = ?"] {
             try withStatement(query) { statement in
                 try statement.bind(id, at: 1)
                 try statement.stepDone()
@@ -1796,7 +1520,7 @@ final class BrowserDatabase {
     }
 
     private func loadSelectedPageID(sessionID: String) throws -> UUID? {
-        try withStatement("SELECT selected_tab_id FROM sessions WHERE id = ?") { statement in
+        try withStatement("SELECT focused_page_id FROM sessions WHERE id = ?") { statement in
             try statement.bind(sessionID, at: 1)
 
             guard try statement.step() == SQLite.row else {
@@ -1815,14 +1539,14 @@ final class BrowserDatabase {
         let tabRows = try withStatement(
             """
             SELECT id, position, title, url
-            FROM tabs
+            FROM pages
             WHERE session_id = ?
             ORDER BY position ASC
             """
         ) { statement in
             try statement.bind(sessionID, at: 1)
 
-            var tabs: [(id: UUID, position: Int, title: String, url: URL?)] = []
+            var pages: [(id: UUID, position: Int, title: String, url: URL?)] = []
             while try statement.step() == SQLite.row {
                 guard let rawID = statement.text(at: 0),
                       let id = UUID(uuidString: rawID) else {
@@ -1830,7 +1554,7 @@ final class BrowserDatabase {
                 }
 
                 let rawURL = statement.text(at: 3)
-                tabs.append((
+                pages.append((
                     id: id,
                     position: Int(statement.int64(at: 1)),
                     title: statement.text(at: 2) ?? "New Tab",
@@ -1838,7 +1562,7 @@ final class BrowserDatabase {
                 ))
             }
 
-            return tabs
+            return pages
         }
 
         let origins = Set(tabRows.compactMap { $0.url.flatMap(BrowserNavigation.originKey(for:)) })

@@ -32,13 +32,14 @@ ARIA_SERVICES_ONLY=1 scripts/test-platform.sh
 scripts/test-platform.sh
 ```
 
+To check a built bundle, run `node scripts/check-core.mjs --app=build/local/Build/Products/Debug/Aria.app` after `scripts/run-local.sh --build-only`. Replace the path with the Release app to check its resources.
+
 To reuse an existing Debug build, set `ARIA_TEST_PRODUCTS` to its absolute `Build/Products/Debug` directory. The probe needs `ENABLE_TESTABILITY=YES` and Xcode's debug dylib.
 
-[Composition and verification](composition.md) explains the frozen code check. The catalog snapshot contains discovery metadata. The check hashes the native app, the SDK and the catalog builder. It reconstructs the baseline using both the package correction hashes and the later service changes in `tests/service-upgrade.json`. The service check runs the core and [provider handoff probe](../tests/ServiceProbe.swift). The full check also installs all three layouts and exercises the browser.
+[Delivery evidence](delivery.md) describes the checks. The [core guard](../scripts/check-core.mjs) compares all application sources, SDK files, the Xcode project and catalog builder to one reviewed [SHA-256 baseline](../tests/core.sha256). It rejects embedded feature files, package-specific code paths and removed APIs. The signed snapshot is generated discovery metadata and is checked by the catalog verifier. Record a new baseline with `node scripts/check-core.mjs --record` only after review of intentional platform changes. Never record it for a package-only change.
 
-Use `node scripts/check-core.mjs --record` only to start a new reviewed platform baseline. That command also clears both change ledgers. During a package migration record each correction and its original and current SHA-256 values in `tests/core-corrections.json`.
+Aria 3.0 uses catalog and package schema 3, layout and database format 19, and discovery format 4. The root is `~/Library/Application Support/<bundle identifier>/Aria3/`. There is no conversion or old-profile import. Keep the catalog and application releases coordinated.
 
-The catalog format in this checkout is schema 2 and the current packages require Aria 2.0.0. Coordinate publishing the application and catalog. Keep a backup of any existing development profile before testing an upgrade. The v15 database schema and v18 layout format change how previous data is read.
 For an unpublished catalog, set `ARIA_ADDON_CATALOG_URL` in the Run scheme to the file URL of this checkout's `Addons/` directory. The app otherwise reads the catalog on GitHub, which can differ from the working tree.
 
 ### What the checks exercise
@@ -48,9 +49,9 @@ The [native probe](../tests/PlatformProbe.swift) runs against the built app modu
 | Area | Automated coverage | Remaining release checks |
 | --- | --- | --- |
 | Core and editor | Empty profile, synthetic packages, scoped fields, nested slots, host ownership, routing, service restart, Safe Mode, external conflicts and recovery | Drag, resize, undo and redo a customized layout while another editor saves changes |
-| Classic browser | Signed local install, Sidebar and Top Bar layout fixtures, address input, rapid suggestion keys, bookmarks, Find, zoom, reopen and history | Compare a customized v1 profile copy with the original, including keyboard input methods and menus |
+| Classic browser | Signed local install, Sidebar and Top Bar layout fixtures, address input, rapid suggestion keys, bookmarks, Find, zoom, reopen and history | Check customized layouts with input methods, multiple windows and native menus |
 | WebKit and workspaces | ⌘ and ⇧⌘ clicks, target blank, iframe, Option-click routing, pane focus, follower reuse, reference pinning, canvas drag and zoom, six workspace plans with zero through nine pages | Check physical trackpad gestures, fullscreen and multiple displays |
-| Data and services | Profile switch and restore, temporary pages, storage isolation, reading-list updates, HTTP download failure and retry, synthetic credential import, sign-up field and video overlays | Exercise OS authentication, a passkey round trip, credential review, Finder actions and production sites with a test account |
+| Data and services | Profile switch and restore, temporary pages, storage isolation, reading-list updates, HTTP download failure and retry, credential access guards, sign-up field and video overlays | Exercise OS authentication, a passkey round trip, credential review, Finder actions and production sites with a test account |
 | Public services | Independent Spaces provider, extension hooks and contributions, consumer events, private annotations, failed adoption, native ordering, handback, restart and external conflicts | Test a live third-party service with its real storage and external side effects |
 | Package controls | Error recovery, console, login controls, activity cards, history paths, tab and download menus, unit conversions and agent tool listing with an in-memory transport | Verify a live authorized agent client, the remote signed catalog, updates and the signed distribution |
 
@@ -77,3 +78,17 @@ NOTARY_KEYCHAIN_PROFILE=aria-notary ./build-dmg.sh
 The script prints the DMG path under `build/dmg/run.*/dist/`. Create a draft GitHub Release with a `vX.Y.Z` tag at the matching source commit. Attach the DMG, `appcast.xml`, and `SHA256SUMS.txt` from the same directory, then publish it as the latest stable release. Installed copies read `releases/latest/download/appcast.xml`. The feed points to the signed DMG on its version-specific release.
 
 Optional environment variables: `ARIA_VERSION`, `ARIA_BUILD_NUMBER`, `DEVELOPER_ID_APPLICATION` (certificate name or hash), and `NOTARY_KEYCHAIN_PATH` (for a nondefault keychain).
+
+## Share an edited package
+
+To share only a layout, use **Settings → Add-ons → Setups**. For source changes, start with a verified checkout and a separate directory containing your edits to one signed feature. The following command builds a local package named `research-notes` from the Notes feature. It copies unchanged entries from the signed base and refuses to overwrite an existing destination.
+
+```sh
+node scripts/addon-catalog.mjs fork notes ./my-edits research-notes ./research-notes
+```
+
+The command evaluates declarations in the supplied source, just like the catalog authoring command. Use it only on source you have reviewed and trust. A recipient does not need to run it. The output directory contains the JavaScript entries, a schema 3 manifest and a unified `changes.patch`. The unsigned manifest lists the base package and version, original and edited hashes, declared permissions and required services. The diff and declarations are review aids supplied by the author. Compare the actual files with the signed originals before granting access.
+
+Copy the reviewed directory under the receiving profile's `Addons/`. Aria reads the inventory and computes a fresh approval digest. It never treats an unsigned manifest as evidence of catalog trust. Disable the parent feature if the exports still have the same names. To enable both, use distinct export names and internal page routes. Choose a provider under **Service Contracts** for any shared managed contract. Private files and keys stay with the original package.
+
+The command supports edits to a single feature's existing file inventory. For additional files or a new package, write a [local manifest](architecture.md#package-export-and-instance-identity). A fork has no automatic catalog update channel.

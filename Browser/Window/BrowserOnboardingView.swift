@@ -173,7 +173,7 @@ struct BrowserOnboardingView: View {
                     .frame(maxWidth: 560)
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                    ForEach(features) { feature in
+                    ForEach(features.filter { $0.requiredForSetup != true }) { feature in
                         featureCard(feature)
                     }
                 }
@@ -187,7 +187,12 @@ struct BrowserOnboardingView: View {
     }
 
     private func featureCard(_ feature: AddonCatalog.Feature) -> some View {
-        let isOn = selectedFeatures.contains(feature.id)
+        let catalog = AddonCatalogStore.shared
+        let needed = catalog.packageIDs(for: Array(selectedFeatures.subtracting([feature.id]))).contains(feature.id)
+        let isOn = selectedFeatures.contains(feature.id) || needed
+        let dependencies = feature.dependencies.compactMap { id in
+            features.first { $0.id == id && $0.requiredForSetup != true }?.title
+        }
         return Button {
             withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
                 if isOn { selectedFeatures.remove(feature.id) } else { selectedFeatures.insert(feature.id) }
@@ -204,6 +209,8 @@ struct BrowserOnboardingView: View {
                     Text(feature.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
+                    if needed { Text("Included with your selection").font(.caption).foregroundStyle(accentColor) }
+                    if !dependencies.isEmpty { Text("Includes " + dependencies.joined(separator: ", ")).font(.caption) }
                     Text(feature.summary)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -228,6 +235,7 @@ struct BrowserOnboardingView: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(needed)
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 

@@ -6,13 +6,13 @@ struct AddonSourceFile: Equatable, Sendable {
     let fileName: String
     let source: String
     let sourceURL: URL?
-    let isBundled: Bool
+    var packageID: String? = nil
 }
 
 /// Classification result when scanning the unified `Addons/` directory.
 enum AddonFileClassification: Sendable {
     case addon(AddonManifest)
-    case addonError(fileName: String, sourceURL: URL?, isBundled: Bool, message: String)
+    case addonError(fileName: String, sourceURL: URL?, message: String)
     case component
 }
 
@@ -223,7 +223,7 @@ final class AddonVM: @unchecked Sendable {
                 return Self.errorEnvelope(AddonRuntimeError.permissionDenied(addon: self.manifest.name, permission: "sqlite").localizedDescription)
             }
             do {
-                let handle = try self.sqlite.open(name: name, addonName: self.manifest.name, owner: self.sqliteOwner)
+                let handle = try self.sqlite.open(name: name, addonName: self.manifest.storageID, owner: self.sqliteOwner)
                 return Self.okEnvelope(.string(handle))
             } catch {
                 return Self.errorEnvelope(error.localizedDescription)
@@ -304,19 +304,19 @@ final class AddonVM: @unchecked Sendable {
             do {
                 switch op {
                 case "readText":
-                    let text = try self.fileStore.readText(path: path, addonName: self.manifest.name)
+                    let text = try self.fileStore.readText(path: path, addonName: self.manifest.storageID)
                     return Self.okEnvelope(text.map(AnyJSON.string) ?? .null)
                 case "writeText":
-                    try self.fileStore.writeText(path: path, text: payload, addonName: self.manifest.name)
+                    try self.fileStore.writeText(path: path, text: payload, addonName: self.manifest.storageID)
                     return Self.okEnvelope(.bool(true))
                 case "exists":
-                    let found = try self.fileStore.exists(path: path, addonName: self.manifest.name)
+                    let found = try self.fileStore.exists(path: path, addonName: self.manifest.storageID)
                     return Self.okEnvelope(.bool(found))
                 case "remove":
-                    let removed = try self.fileStore.remove(path: path, addonName: self.manifest.name)
+                    let removed = try self.fileStore.remove(path: path, addonName: self.manifest.storageID)
                     return Self.okEnvelope(.bool(removed))
                 case "list":
-                    let entries = try self.fileStore.list(path: path.isEmpty ? nil : path, addonName: self.manifest.name)
+                    let entries = try self.fileStore.list(path: path.isEmpty ? nil : path, addonName: self.manifest.storageID)
                     return Self.okEnvelope(.array(entries.map(AnyJSON.string)))
                 default:
                     return Self.errorEnvelope("Unknown fs operation \"\(op)\".")
@@ -353,9 +353,9 @@ final class AddonVM: @unchecked Sendable {
             do {
                 switch op {
                 case "seal":
-                    return Self.okEnvelope(.string(try self.secrets.sealString(payload, owner: self.manifest.name)))
+                    return Self.okEnvelope(.string(try self.secrets.sealString(payload, owner: self.manifest.storageID)))
                 case "open":
-                    return Self.okEnvelope(.string(try self.secrets.openString(payload, owner: self.manifest.name)))
+                    return Self.okEnvelope(.string(try self.secrets.openString(payload, owner: self.manifest.storageID)))
                 case "randomBytes":
                     let count = Int(payload) ?? 16
                     return Self.okEnvelope(.string(try self.secrets.randomBytesBase64URL(count: count)))
@@ -859,16 +859,14 @@ final class AddonVM: @unchecked Sendable {
               throw new Error("Missing service export.");
             }
             if (payload.method === "$prepare") {
-              const [members, state, handoff, firstInstall] = payload.args;
+              const [members, state, handoff] = payload.args;
               for (const key of members) {
                 if (!Object.prototype.hasOwnProperty.call(service, key) || typeof service[key] !== "function")
                   throw new Error("Missing method " + payload.contract + "." + key);
               }
               if (handoff && typeof service.adopt === "function" && await service.adopt(state) !== true)
                 throw new Error("Provider rejected the current service state.");
-              const initial = firstInstall && typeof service.importState === "function"
-                ? await service.importState() : state;
-              __ariaCompleteCall(callId, true, JSON.stringify(initial ?? null));
+              __ariaCompleteCall(callId, true, JSON.stringify(state ?? null));
               return;
             }
             const fn = Object.prototype.hasOwnProperty.call(service, payload.method) && service[payload.method];
@@ -915,10 +913,9 @@ final class AddonRuntime: ObservableObject {
     @Published private(set) var revision: UInt64 = 0
 
     @Published private(set) var providerError: String?
-    private var requestedSelection: (contract: String, provider: String)?
+    private var requestedSelection: (contract: String, provider: String, id: String)?
     private(set) var profileID: String
     private var profileDirectory: URL
-    private var browserDatabaseURL: URL
     private var sqliteStore: KernelSQLiteStore
     private var fileStore: KernelFileStore
     private var secretsVault: KernelSecretsVault
@@ -940,18 +937,15 @@ final class AddonRuntime: ObservableObject {
 
     init(
         profileID: String? = nil,
-        profileDirectory: URL? = nil,
-        browserDatabaseURL: URL? = nil
+        profileDirectory: URL? = nil
     ) {
         let profile = ProfileStore.shared.activeProfile
         let resolvedProfileID = profileID ?? profile.id
         let dir = profileDirectory ?? ProfileStore.shared.directory(for: profile)
-        let dbURL = browserDatabaseURL ?? ProfileStore.shared.databaseURL(for: profile)
         self.profileID = resolvedProfileID
         self.profileDirectory = dir
         self.serviceStorage = ServiceStorage(directory: dir)
-        self.browserDatabaseURL = dbURL
-        self.sqliteStore = KernelSQLiteStore(profileDirectory: dir, browserDatabaseURL: dbURL)
+        self.sqliteStore = KernelSQLiteStore(profileDirectory: dir)
         self.fileStore = KernelFileStore(profileDirectory: dir)
         self.secretsVault = KernelSecretsVault(profileID: resolvedProfileID)
         self.stateFile = AddonStateFile.load(from: dir)
@@ -960,7 +954,7 @@ final class AddonRuntime: ObservableObject {
     }
 
     /// Switches the runtime to a different profile's directory and database.
-    func switchProfile(profileID: String = BrowserProfile.defaultID, directory: URL, browserDatabaseURL: URL) {
+    func switchProfile(profileID: String = BrowserProfile.defaultID, directory: URL) {
         reloadTask?.cancel()
         reloadTask = nil
         lastUserSources = []
@@ -971,8 +965,7 @@ final class AddonRuntime: ObservableObject {
         requestedSelection = nil
         providerError = nil
         self.serviceStorage = ServiceStorage(directory: directory)
-        self.browserDatabaseURL = browserDatabaseURL
-        self.sqliteStore.updateProfile(directory: directory, browserDatabaseURL: browserDatabaseURL)
+        self.sqliteStore.updateProfile(directory: directory)
         self.fileStore.updateProfile(directory: directory)
         self.secretsVault.updateProfile(profileID: profileID)
         self.stateFile = AddonStateFile.load(from: directory)
@@ -996,8 +989,27 @@ final class AddonRuntime: ObservableObject {
     func setPreferredProvider(_ addonName: String, forContract contract: String) {
         guard !safeMode, isReady, requestedSelection == nil, providersByContract[contract]?.contains(addonName) == true,
               activeProviders[contract] != addonName else { return }
+        let offer = addonName == ServiceContract.native ? ServiceContract.browser[contract]?.version :
+            records.first(where: { $0.id == addonName })?.manifest.provides[contract]
+        guard let offer, let version = AddonSemver(offer) else { return }
+        let dependents = records.filter { $0.status.isHealthy }.compactMap { record -> String? in
+            guard let range = record.manifest.requires[contract], !version.satisfies(range) else { return nil }
+            return record.id + " " + range
+        }
+        let components = self === AddonRuntime.shared ? LayoutStore.shared.userComponents.compactMap { c -> String? in
+            guard let range = c.services[contract], !version.satisfies(range) else { return nil }
+            return c.type + " " + range
+        } : []
+        let incompatible = dependents + components
+        guard incompatible.isEmpty else {
+            providerError = "\(addonName) cannot serve \(contract) for " + incompatible.sorted().joined(separator: ", ")
+            return
+        }
         // Test the new graph against the same records before committing the choice.
-        requestedSelection = (contract, addonName)
+        let candidate = addonName == ServiceContract.native ? AddonManifest.browserServices :
+            records.first { $0.id == addonName }?.manifest
+        guard let candidate else { return }
+        requestedSelection = (contract, addonName, candidate.providerID)
         providerError = nil
         restartServices()
     }
@@ -1010,6 +1022,7 @@ final class AddonRuntime: ObservableObject {
         stateFile.save(to: profileDirectory)
         appendLog(addon: "Kernel", level: "info", message: enabled ? "Safe Mode enabled: add-ons are off and Aria's native versions run." : "Safe Mode disabled.")
         restartServices()
+        if self === Self.shared { LayoutStore.shared.reloadComponents(force: true) }
     }
 
     /// Whether `directory` is the active profile's directory.
@@ -1026,6 +1039,14 @@ final class AddonRuntime: ObservableObject {
         stateFile.save(to: profileDirectory)
     }
 
+    func recordInstall(_ installs: [String: AddonCatalogInstall]) throws {
+        guard !installs.isEmpty else { return }
+        var next = stateFile
+        next.catalogInstalls.merge(installs) { _, incoming in incoming }
+        try JSONEncoder().encode(next).write(to: profileDirectory.appendingPathComponent(AddonStateFile.fileName), options: .atomic)
+        stateFile = next
+    }
+
     func clearLogs() {
         logs.removeAll()
     }
@@ -1036,15 +1057,14 @@ final class AddonRuntime: ObservableObject {
     nonisolated static func classifyFile(
         source: String,
         fileName: String,
-        sourceURL: URL?,
-        isBundled: Bool
+        sourceURL: URL?
     ) -> AddonFileClassification {
         guard source.contains("defineAddon") else {
             return .component
         }
         let vm = JSVirtualMachine()
         guard let ctx = JSContext(virtualMachine: vm) else {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled, message: "Could not create JavaScript context.")
+            return .addonError(fileName: fileName, sourceURL: sourceURL, message: "Could not create JavaScript context.")
         }
         var exceptionText: String?
         ctx.exceptionHandler = { _, exc in
@@ -1088,7 +1108,7 @@ final class AddonRuntime: ObservableObject {
         """
         let value = ctx.evaluateScript(evalSource, withSourceURL: sourceURL)
         if let err = exceptionText {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled, message: err)
+            return .addonError(fileName: fileName, sourceURL: sourceURL, message: err)
         }
         guard let rawJSON = value?.toString(),
               let obj = AnyJSON.parseJSONString(rawJSON)?.object,
@@ -1100,16 +1120,16 @@ final class AddonRuntime: ObservableObject {
 
         guard let name = obj["name"]?.string,
               name.range(of: "^[A-Z][A-Za-z0-9_-]*$", options: .regularExpression) != nil else {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled,
+            return .addonError(fileName: fileName, sourceURL: sourceURL,
                                message: "Add-on name must start with a capital letter and use letters, digits, - or _.")
         }
         guard obj["hasSetup"]?.bool == true else {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled,
+            return .addonError(fileName: fileName, sourceURL: sourceURL,
                                message: "defineAddon(\"\(name)\") must provide a setup({ deps, kernel }) function.")
         }
         let version = obj["version"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "1.0.0"
         guard AddonSemver(version) != nil else {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled,
+            return .addonError(fileName: fileName, sourceURL: sourceURL,
                                message: "Invalid semver version \"\(version)\".")
         }
 
@@ -1125,7 +1145,7 @@ final class AddonRuntime: ObservableObject {
         let provides = stringMap("provides")
         for (contract, ver) in provides {
             guard AddonSemver(ver) != nil else {
-                return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled,
+                return .addonError(fileName: fileName, sourceURL: sourceURL,
                                    message: "Invalid semver \"\(ver)\" for provided contract \"\(contract)\".")
             }
         }
@@ -1155,12 +1175,11 @@ final class AddonRuntime: ObservableObject {
             permissions: permissions,
             anchors: anchors,
             fileName: fileName,
-            sourceURL: sourceURL,
-            isBundled: isBundled
+            sourceURL: sourceURL
         )
         do { try manifest.parseServices(obj) }
         catch {
-            return .addonError(fileName: fileName, sourceURL: sourceURL, isBundled: isBundled, message: error.localizedDescription)
+            return .addonError(fileName: fileName, sourceURL: sourceURL, message: error.localizedDescription)
         }
         return .addon(manifest)
     }
@@ -1227,7 +1246,7 @@ final class AddonRuntime: ObservableObject {
         // 1. Classify all candidate files off-main-thread.
         let classified: [(AddonSourceFile, AddonFileClassification)] = await Task.detached(priority: .userInitiated) {
             sources.map { file in
-                (file, Self.classifyFile(source: file.source, fileName: file.fileName, sourceURL: file.sourceURL, isBundled: file.isBundled))
+                (file, Self.classifyFile(source: file.source, fileName: file.fileName, sourceURL: file.sourceURL))
             }
         }.value
 
@@ -1237,11 +1256,12 @@ final class AddonRuntime: ObservableObject {
         var sourceByName: [String: String] = [:]
         var finalRecords: [String: AddonRecord] = [:]
 
+        var duplicates: Set<String> = []
         for (file, result) in classified {
             switch result {
             case .component:
                 continue
-            case .addonError(let fileName, let url, let isBundled, let message):
+            case .addonError(let fileName, let url, let message):
                 let fallbackName = (fileName as NSString).deletingPathExtension
                 let manifest = AddonManifest(
                     name: fallbackName,
@@ -1254,20 +1274,23 @@ final class AddonRuntime: ObservableObject {
                     optionalRequires: [:],
                     permissions: [],
                     fileName: fileName,
-                    sourceURL: url,
-                    isBundled: isBundled
+                    sourceURL: url
                 )
                 finalRecords[fallbackName] = AddonRecord(
                     manifest: manifest,
                     status: .error(message),
-                    activeContracts: [],
-                    isFromSafeModeBundle: fromSafeMode
+                    activeContracts: []
                 )
                 appendLog(addon: fallbackName, level: "error", message: message)
-            case .addon(let manifest):
-                if manifestsByName[manifest.name] != nil {
+            case .addon(var manifest):
+                manifest.packageID = file.packageID ?? "file." + (file.fileName as NSString).deletingPathExtension
+                if manifestsByName[manifest.name] != nil || duplicates.contains(manifest.name) || manifest.name == ServiceContract.native {
+                    duplicates.insert(manifest.name)
+                    manifestsByName.removeValue(forKey: manifest.name)
+                    sourceByName.removeValue(forKey: manifest.name)
                     let msg = "Duplicate add-on name \"\(manifest.name)\" in \(file.fileName)."
                     appendLog(addon: manifest.name, level: "error", message: msg)
+                    finalRecords[manifest.name] = AddonRecord(manifest: manifest, status: .error(msg), activeContracts: [])
                     continue
                 }
                 manifestsByName[manifest.name] = manifest
@@ -1282,8 +1305,7 @@ final class AddonRuntime: ObservableObject {
                 finalRecords[manifest.name] = AddonRecord(
                     manifest: manifest,
                     status: .disabled,
-                    activeContracts: [],
-                    isFromSafeModeBundle: false
+                    activeContracts: []
                 )
             } else {
                 enabledManifests.append(manifest)
@@ -1306,7 +1328,7 @@ final class AddonRuntime: ObservableObject {
         for (contract, candidates) in candidatesByContract {
             let builtIn = ServiceContract.browser[contract] != nil
             let prior = builtIn ? stateFile.preferredProviders[contract] : preparing[contract]?.owner ?? stateFile.preferredProviders[contract]
-            let requested = selection?.contract == contract ? selection?.provider : prior
+            let requested = selection?.contract == contract ? selection?.id : prior
             let eligible = candidates.filter { candidate in
                 if let saved = preparing[contract], !builtIn {
                     return candidate.contracts[contract]?.compatible(with: saved.contract) == true
@@ -1314,7 +1336,7 @@ final class AddonRuntime: ObservableObject {
                 return true
             }
             providerNamesByContract[contract] = eligible.map(\.name).sorted()
-            if !fromSafeMode, let requested, let match = eligible.first(where: { $0.name == requested }) {
+            if !fromSafeMode, let requested, let match = eligible.first(where: { $0.providerID == requested }) {
                 winnerByContract[contract] = match
             } else if builtIn {
                 winnerByContract[contract] = native
@@ -1336,8 +1358,7 @@ final class AddonRuntime: ObservableObject {
                     finalRecords[manifest.name] = AddonRecord(
                         manifest: manifest,
                         status: .standby(winners.isEmpty ? "Choose a compatible provider in Service Contracts." : "Active provider is \(winners)."),
-                        activeContracts: [],
-                        isFromSafeModeBundle: fromSafeMode
+                        activeContracts: []
                     )
                     continue
                 }
@@ -1370,8 +1391,7 @@ final class AddonRuntime: ObservableObject {
                         finalRecords[name] = AddonRecord(
                             manifest: manifest,
                             status: .missingDependency(reason),
-                            activeContracts: [],
-                            isFromSafeModeBundle: fromSafeMode
+                            activeContracts: []
                         )
                         appendLog(addon: name, level: "warn", message: reason)
                         pruned = true
@@ -1388,8 +1408,7 @@ final class AddonRuntime: ObservableObject {
             finalRecords[manifest.name] = AddonRecord(
                 manifest: manifest,
                 status: .error(msg),
-                activeContracts: [],
-                isFromSafeModeBundle: fromSafeMode
+                activeContracts: []
             )
             appendLog(addon: manifest.name, level: "error", message: msg)
             for c in manifest.provides.keys where winnerByContract[c]?.name == manifest.name {
@@ -1424,8 +1443,7 @@ final class AddonRuntime: ObservableObject {
                 finalRecords[manifest.name] = AddonRecord(
                     manifest: manifest,
                     status: .missingDependency(failedDep),
-                    activeContracts: [],
-                    isFromSafeModeBundle: fromSafeMode
+                    activeContracts: []
                 )
                 continue
             }
@@ -1487,8 +1505,7 @@ final class AddonRuntime: ObservableObject {
                 finalRecords[manifest.name] = AddonRecord(
                     manifest: manifest,
                     status: .active,
-                    activeContracts: wonContracts,
-                    isFromSafeModeBundle: fromSafeMode
+                    activeContracts: wonContracts
                 )
                 appendLog(addon: manifest.name, level: "info", message: "Started v\(manifest.version)" + (wonContracts.isEmpty ? "" : " providing \(wonContracts.joined(separator: ", "))"))
             } catch {
@@ -1498,8 +1515,7 @@ final class AddonRuntime: ObservableObject {
                 finalRecords[manifest.name] = AddonRecord(
                     manifest: manifest,
                     status: .error(msg),
-                    activeContracts: [],
-                    isFromSafeModeBundle: fromSafeMode
+                    activeContracts: []
                 )
                 appendLog(addon: manifest.name, level: "error", message: "Setup failed: \(msg)")
             }
@@ -1513,6 +1529,13 @@ final class AddonRuntime: ObservableObject {
         do {
             if let selection, liveContracts[selection.contract] != selection.provider {
                 throw AddonRuntimeError.invalidManifest(finalRecords[selection.provider]?.status.detail ?? "Provider unavailable.")
+            }
+            if let selection {
+                for previous in records where previous.status.isHealthy && previous.manifest.requires[selection.contract] != nil {
+                    if finalRecords[previous.id]?.status.isHealthy != true {
+                        throw AddonRuntimeError.invalidManifest("Changing \(selection.contract) would stop \(previous.id).")
+                    }
+                }
             }
             if !fromSafeMode && preparing != serviceStorage.records { try serviceStorage.commit(preparing) }
         } catch {
@@ -1536,7 +1559,7 @@ final class AddonRuntime: ObservableObject {
             requestedSelection = nil
             updateState { state in
                 for (key, name) in liveContracts where name != native.name || selection?.contract == key {
-                    state.preferredProviders[key] = name
+                    state.preferredProviders[key] = manifestsByName[name]?.providerID
                 }
             }
         }
@@ -1563,7 +1586,10 @@ final class AddonRuntime: ObservableObject {
 
         // Fetch detector scripts from active detector contracts so PageContentScripts can inject them synchronously.
         var nextDetectors: [String: String] = [:]
-        for detectorContract in ["autofillDetector", "videoDetector"] where liveContracts[detectorContract] != nil {
+        for detector in PageContentScripts.Detector.allCases {
+            let detectorContract = detector.rawValue
+            guard let provider = liveContracts[detectorContract],
+                  liveVMs[provider]?.manifest.permissions.contains(.detector(detector)) == true else { continue }
             if let value = try? await callLoaded(contract: detectorContract, method: "script", args: []),
                let script = value.string ?? value["script"]?.string,
                !script.isEmpty {

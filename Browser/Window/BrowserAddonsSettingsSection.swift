@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// Settings -> Add-ons (`browser://settings/addons`).
@@ -23,6 +24,10 @@ struct SettingsAddonsSection: View {
             subtitle: "Features are downloaded from Aria’s add-on catalog into your profile’s Addons folder, next to any add-ons you write. Aria never updates or overwrites your add-on files automatically."
         ) {
             HStack(spacing: 8) {
+                Menu("Setups") {
+                    Button("Export Setup…") { shareSetup() }
+                    Button("Import into New Profile…") { openSetup() }
+                }.fixedSize()
                 Button {
                     NSWorkspace.shared.open(layoutStore.addonsURL)
                 } label: {
@@ -53,6 +58,18 @@ struct SettingsAddonsSection: View {
                 .settingsCardBackground()
             }
 
+            ForEach(layoutStore.pendingApprovals) { review in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Review \(review.package.title) · \(review.package.version)").font(.headline)
+                    Text("Local code can read browser data and run its declared scripts. Review all files before trusting this version.")
+                    ForEach(review.files, id: \.self) { file in
+                        Button(file) { NSWorkspace.shared.open(layoutStore.addonsURL.appendingPathComponent(file)) }
+                    }
+                    Text(review.digest).font(.caption.monospaced()).textSelection(.enabled)
+                    Button("Trust This Version") { layoutStore.approve(review) }
+                        .disabled(addonRuntime.safeMode)
+                }.padding(12).settingsCardBackground()
+            }
             featuresCard
             safeModeCard
             contractsCard
@@ -63,6 +80,54 @@ struct SettingsAddonsSection: View {
     }
 
     // MARK: - Features
+
+    private func shareSetup() {
+        do {
+            let bytes = try SharedSetup.export(from: layoutStore)
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "Aria Setup.json"
+            panel.message = "The layout includes custom labels, links and field values. Review them before sending this file to someone."
+            if panel.runModal() == .OK, let url = panel.url {
+                try bytes.write(to: url, options: .atomic)
+                actionError = nil
+            }
+        } catch { actionError = error.localizedDescription }
+    }
+
+    private func openSetup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let setup = try SharedSetup.read(try handle.read(upToCount: SharedSetup.limit + 1) ?? Data())
+            let files = try setup.validate()
+            let review = NSAlert()
+            review.messageText = "Install this setup in a new profile?"
+            let packages = setup.packages.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+            let grants = Set(files.flatMap(\.permissions)).sorted().joined(separator: ", ")
+            let providers = setup.providers.sorted { $0.key < $1.key }.map { "\($0.key) → \($0.value)" }.joined(separator: ", ")
+            review.informativeText = [
+                "Aria will switch to the new profile. Only continue if you trust the layout, links, commands and selected packages.",
+                "\(setup.style) · \(setup.layout.allNodes.count) elements", packages,
+                providers.isEmpty ? "" : providers,
+                grants.isEmpty ? "" : "Service permissions include " + grants,
+                "UI packages can use their declared browser data, shortcuts and website scripts."
+            ].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            review.addButton(withTitle: "Cancel")
+            review.addButton(withTitle: "Install and Switch")
+            guard review.runModal() == .alertSecondButtonReturn else { return }
+            let cache = layoutStore.addonsURL
+            Task {
+                do {
+                    _ = try await setup.install(name: url.deletingPathExtension().lastPathComponent, cache: cache, activate: true)
+                    actionError = nil
+                } catch { actionError = error.localizedDescription }
+            }
+        } catch { actionError = error.localizedDescription }
+    }
 
     private var featuresCard: some View {
         SettingsCard(title: "Features", icon: "square.grid.2x2") {
@@ -92,29 +157,6 @@ struct SettingsAddonsSection: View {
                 .disabled(catalog.isRefreshing)
                 Button("Features & Layout…") { showsSetup = true }
                     .disabled(catalog.catalog == nil || layoutStore.styles.isEmpty)
-            }
-
-            if !addonRuntime.stateFile.pendingCatalogFiles.isEmpty {
-                Divider().opacity(0.45)
-                HStack(spacing: 10) {
-                    Image(systemName: "icloud.slash")
-                        .foregroundStyle(.orange)
-                    Text("Not downloaded yet: \(addonRuntime.stateFile.pendingCatalogFiles.joined(separator: ", ")).")
-                        .font(.system(size: 11.5))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("Retry") {
-                        let directory = layoutStore.directory
-                        let addonsURL = layoutStore.addonsURL
-                        Task {
-                            let failures = await catalog.installPending(into: addonsURL)
-                            guard layoutStore.directory == directory else { return }
-                            layoutStore.reloadComponents()
-                            actionError = failures.isEmpty ? nil : failures.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
-                        }
-                    }
-                    .disabled(!catalog.installing.isEmpty)
-                }
             }
 
             if let features = catalog.catalog?.features, !features.isEmpty {
@@ -189,7 +231,9 @@ struct SettingsAddonsSection: View {
     }
 
     private func featureRow(_ feature: AddonCatalog.Feature) -> some View {
-        let statuses = catalogFiles(of: feature).map { catalog.status(of: $0, state: addonRuntime.stateFile) }
+        let dependencies = catalog.files(for: [feature.id])
+        let permissions = Set(dependencies.flatMap(\.permissions)).sorted()
+        let statuses = dependencies.map { catalog.status(of: $0, state: addonRuntime.stateFile) }
         let summary = featureSummary(statuses)
         let busy = feature.files.contains(where: catalog.installing.contains)
         return HStack(alignment: .top, spacing: 10) {
@@ -208,6 +252,9 @@ struct SettingsAddonsSection: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if !permissions.isEmpty {
+                    Text("Requires " + permissions.joined(separator: ", ")).font(.caption).foregroundStyle(.orange)
+                }
                 Text(feature.files.joined(separator: " · "))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.tertiary)
@@ -220,7 +267,7 @@ struct SettingsAddonsSection: View {
                     if !statuses.contains(.notInstalled), let selected = addonRuntime.stateFile.selectedFeatures,
                        !selected.contains(feature.id) {
                         Button("Enable") {
-                            addonRuntime.updateState { $0.selectedFeatures = selected + [feature.id] }
+                            addonRuntime.updateState { $0.selectedFeatures = catalog.packageIDs(for: selected + [feature.id]) }
                             layoutStore.reloadComponents(force: true)
                         }
                     } else if statuses.contains(.notInstalled) {
@@ -232,7 +279,7 @@ struct SettingsAddonsSection: View {
                         }
                     } else if statuses.contains(.updateAvailable) && !statuses.contains(.customized) {
                         Button("Update") {
-                            let wanted = catalogFiles(of: feature).filter {
+                            let wanted = dependencies.filter {
                                 catalog.status(of: $0, state: addonRuntime.stateFile) == .updateAvailable
                             }
                             install(wanted, replacing: true, feature: feature)
@@ -244,6 +291,7 @@ struct SettingsAddonsSection: View {
                                 Button("Replace with Catalog Version…") { replacingFeature = feature }
                             }
                             Button("Remove…", role: .destructive) { removingFeature = feature }
+                                .disabled(catalog.catalog?.requiredFeatureIDs(for: layoutStore.currentStyleID).contains(feature.id) == true)
                         } label: {
                             Image(systemName: "ellipsis.circle")
                                 .font(.system(size: 14))
@@ -282,7 +330,7 @@ struct SettingsAddonsSection: View {
                 addonRuntime.updateState { state in
                     var selected = state.selectedFeatures ?? current
                     if !selected.contains(feature.id) { selected.append(feature.id) }
-                    state.selectedFeatures = selected
+                    state.selectedFeatures = catalog.packageIDs(for: selected)
                 }
                 actionError = nil
             } else {
@@ -294,9 +342,13 @@ struct SettingsAddonsSection: View {
 
     /// Trashes the feature's files that no other installed feature uses.
     private func remove(_ feature: AddonCatalog.Feature) {
-        let others = (catalog.catalog?.features ?? []).filter { $0.id != feature.id && catalog.isInstalled($0) }
+        let others = (catalog.catalog?.features ?? []).filter { $0.id != feature.id && layoutStore.currentFeatures.contains($0.id) }
         let stillNeeded = Set(catalog.files(for: others.map(\.id)).map(\.name))
         let current = layoutStore.currentFeatures
+        guard stillNeeded.isDisjoint(with: feature.files) else {
+            actionError = "Disable features that depend on " + feature.title + " before removing it."
+            return
+        }
         var removed: [String] = []
         performFileAction {
             for file in feature.files where !stillNeeded.contains(file) {
@@ -335,7 +387,7 @@ struct SettingsAddonsSection: View {
                 Spacer()
                 Toggle("", isOn: Binding(
                     get: { addonRuntime.safeMode },
-                    set: { addonRuntime.setSafeMode($0); layoutStore.reloadComponents(force: true) }
+                    set: { addonRuntime.setSafeMode($0) }
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
@@ -473,9 +525,7 @@ struct SettingsAddonsSection: View {
                         .controlSize(.small)
                     }
 
-                    if !record.isFromSafeModeBundle {
-                        addonFileMenu(fileName: m.fileName, sourceURL: m.sourceURL)
-                    }
+                    addonFileMenu(fileName: m.fileName, sourceURL: m.sourceURL)
                 }
             }
 

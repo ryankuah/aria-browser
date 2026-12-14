@@ -109,6 +109,8 @@ export default defineComponent({
   opensAs: "page",
   route: "history",
   uses: ["history"],
+  hooks: [{ hook: "history.record", value: "allow" }],
+  keys: { "cmd+y": sdk.components.open() },
   handles: {
     history: sdk.components.open(),
   },

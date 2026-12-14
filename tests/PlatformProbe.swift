@@ -46,7 +46,7 @@ struct Probe {
         try check(store.document == .recovery && store.userComponents.allSatisfy(\.isNative), "empty installation")
         let browser = BrowserState()
         try await wait("startup") { browser.hasLoadedStartupData }
-        try testVaultMigration()
+        try testStorage()
         try await testKernel(store)
         try await testLinks(browser)
         try testSurfaces(browser)
@@ -54,6 +54,8 @@ struct Probe {
         try await testServices(browser)
         if ProcessInfo.processInfo.environment["ARIA_SERVICES_ONLY"] == "1" { return }
         try await testCatalog(store, browser)
+        try await testApplications(store)
+        try await testSharedSetup(store)
         let profiles = ProfileStore.shared
         let profile = try profiles.createProfile(name: "Isolated", switchToNew: false)
         let old = profiles.activeProfile
@@ -77,56 +79,29 @@ struct Probe {
         try await testWindow()
     }
 
-    static func testVaultMigration() throws {
-        let path = ProfileStore.shared.activeDirectory.appendingPathComponent("test-migration.sqlite")
-        try BrowserDatabase.open(at: path).close()
+    static func testStorage() throws {
+        let root = ProfileStore.shared.activeDirectory
+        try check((try? JSONDecoder().decode(ListSettings.self, from: Data(#"{"source":"tabs"}"#.utf8))) == nil,
+                  "old list source accepted")
+        try check(!PageContentScripts.userScripts(for: PageContentSettings()).contains { $0.source.contains("__ariaAutofill") || $0.source.contains("__ariaVideo") },
+                  "empty profile injected optional detector")
+        let url = root.appendingPathComponent("obsolete.sqlite")
         var db: OpaquePointer?
-        guard sqlite3_open(path.path, &db) == SQLITE_OK else { throw Failure(description: "fixture open") }
-        let login = UUID()
-        let sql = """
-        ALTER TABLE sessions DROP COLUMN presentation;
-        DROP TABLE credential_import;
-        PRAGMA user_version=14;
-        CREATE TABLE addon_documents(collection TEXT, id TEXT, data TEXT);
-        INSERT INTO addon_documents VALUES
-        ('sealed_logins','malformed','{'),
-        ('addon_migrations','a','{"id":"passwords.sealed_logins","migratedAt":4}'),
-        ('sealed_logins','b','{"id":"\(login.uuidString)","origin":"https://example.test","host":"example.test","scheme":"https","sealedPassword":"AQI="}'),
-        ('sealed_passkeys','c','{"id":"key","rpId":"example.test","userHandleBase64":"AQI=","sealedPrivateKey":"AwQ="}'),
-        ('password_never_save','d','{"origin":"https://never.test"}');
-        """
-        let rc = sqlite3_exec(db, sql, nil, nil, nil)
+        guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw Failure(description: "fixture open") }
+        sqlite3_exec(db, "PRAGMA user_version=15", nil, nil, nil)
         sqlite3_close(db)
-        try check(rc == SQLITE_OK, "migration fixture")
-        let native = try BrowserDatabase.open(at: path)
-        let staged = try native.pendingImports()
-        try check(try native.loadLoginCredentials().isEmpty && staged.count == 4, "untrusted login auto-imported")
-        try check(try native.loadPasskeys().isEmpty, "untrusted passkey auto-imported")
-        for item in staged where item.site != nil { try native.reviewImport(item, include: true) }
-        let credential = try native.loadLoginCredentials().first!
-        try check(try native.passwordSecret(credentialID: credential.id) == Data([1,2]), "login ciphertext")
-        try check(try native.passkeyPrivateKey(id: "key") == Data([3,4]), "passkey ciphertext")
-        try check(try native.loadNeverSaveOrigins() == ["https://never.test"], "never-save")
-        try check(try native.pendingImports().count == 1, "invalid records must remain for review")
-        try native.deleteLoginCredential(id: credential.id)
-        native.close()
-        let reopened = try BrowserDatabase.open(at: path)
-        try check(try reopened.loadLoginCredentials().isEmpty, "deleted credential resurrected")
-        reopened.close()
-        let services = KernelSQLiteStore(profileDirectory: ProfileStore.shared.activeDirectory, browserDatabaseURL: path)
-        let handle = try services.open(name: "browser", addonName: "Probe", owner: "A")
+        let original = try Data(contentsOf: url)
+        try check((try? BrowserDatabase.open(at: url)) == nil, "accepted obsolete schema")
+        try check(try Data(contentsOf: url) == original, "modified rejected database")
+        let services = KernelSQLiteStore(profileDirectory: root)
         defer { services.closeAll() }
-        _ = try services.query(handle: handle, owner: "A", sql: "SELECT id FROM bookmarks")
-        for table in ["credential_import","login_credentials","passkeys","sessions","password_never_save"] {
-            let result = try? services.query(handle: handle, owner: "A", sql: "SELECT * FROM " + table)
-            try check(result == nil, "service read " + table)
-        }
-        for table in ["bookmarks","sessions","tabs","settings","history_visits","downloads"] {
-            let result = try? services.exec(handle: handle, owner: "A", sql: "DELETE FROM " + table + " WHERE 0")
-            try check(result == nil, "service wrote " + table)
-        }
+        try check((try? services.open(name: "browser", addonName: "A", owner: "A")) == nil, "opened browser database")
+        let handle = try services.open(name: "items", addonName: "A", owner: "A")
+        _ = try services.exec(handle: handle, owner: "A", sql: "CREATE TABLE items (title TEXT)")
+        let other = try services.open(name: "items", addonName: "B", owner: "B")
+        try check((try? services.query(handle: other, owner: "B", sql: "SELECT * FROM items")) == nil, "shared table")
         try check((try? services.query(handle: handle, owner: "B", sql: "SELECT 1")) == nil, "foreign handle")
-        print("✓ staged vault migration, malformed data, deletion, service SQL and handle isolation")
+        print("✓ unsupported profile rejected unchanged, private databases and handle isolation")
     }
 
     static func testSurfaces(_ browser: BrowserState) throws {
@@ -224,6 +199,8 @@ struct Probe {
             try source.write(to: store.addonsURL.appendingPathComponent(name + ".js"), atomically: true, encoding: .utf8)
         }
         store.reloadComponents(force: true)
+        try check(!store.pendingApprovals.isEmpty && store.definition(for: "Box") == nil, "ran unapproved code")
+        for review in store.pendingApprovals { store.approve(review) }
         try await wait("sample add-ons") { store.definition(for: "Desk") != nil || !store.componentErrors.isEmpty }
         try check(store.componentErrors.isEmpty, "\(store.componentErrors)")
         let failures = try await store.applyFeatureSetup(features: [], styleID: "desk")
@@ -245,9 +222,9 @@ struct Probe {
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
         try samples["Box"]!.write(to: bundle.appendingPathComponent("Box.js"), atomically: true, encoding: .utf8)
         let manifest = bundle.deletingLastPathComponent().appendingPathComponent("manifest.json")
-        try #"{"schema":1,"title":"Kit","files":["Views/Box.js"]}"#.write(to: manifest, atomically: true, encoding: .utf8)
-        try check(try LayoutStore.readFiles(in: folder).packages["Kit/Views/Box.js"] == "Kit", "package discovery")
-        try #"{"schema":1,"title":"Kit","files":["../Bad.js"]}"#.write(to: manifest, atomically: true, encoding: .utf8)
+        try #"{"schema":3,"id":"kit","version":"1.0.0","title":"Kit","files":["Views/Box.js"]}"#.write(to: manifest, atomically: true, encoding: .utf8)
+        try check(try LayoutStore.readFiles(in: folder).owners["Kit/Views/Box.js"]?.id == "local.kit", "package discovery")
+        try #"{"schema":3,"id":"kit","version":"1.0.0","title":"Kit","files":["../Bad.js"]}"#.write(to: manifest, atomically: true, encoding: .utf8)
         try check(try !LayoutStore.readFiles(in: folder).unreadable.isEmpty, "bundle path escape")
 
         guard let list = store.document.node("Feed-answers"), let host = store.definition(for: "Feed"),
@@ -384,35 +361,61 @@ struct Probe {
         let catalog = AddonCatalogStore.shared.catalog!
         let features = catalog.features.map(\.id).filter { $0 != "claudeCode" }
         try check(catalog.styles?.count ?? 0 >= 2, "no signed shells")
-        struct LegacyStyles: Decodable { var styles: [LayoutStyle] }
-        let baseline = try JSONDecoder().decode(LegacyStyles.self, from: Data(contentsOf:
-            URL(fileURLWithPath: "tests/legacy-layouts/styles.json")))
-        try check(Set(baseline.styles.map(\.id)).isSubset(of: Set((catalog.styles ?? []).map(\.id))), "legacy shell missing")
+        try check(catalog.features.filter { $0.requiredForSetup == true }.map(\.id) == ["pages"],
+                  "only Web Pages should be automatic")
+        for style in catalog.styles ?? [] {
+            let failures = try await store.applyFeatureSetup(features: [], styleID: style.id)
+            await AddonRuntime.shared.waitUntilReady()
+            try check(failures.isEmpty && store.currentFeatures == ["pages"] && store.document.webView != nil &&
+                      store.definition(for: "WebPages") != nil && store.definition(for: "PageTabs") == nil,
+                      "empty selection should install only Web Pages with \(style.id)")
+        }
+        let recommended = catalog.features.filter { $0.recommended == true }.map(\.id)
+        let install = try await store.applyFeatureSetup(features: recommended, styleID: "sidebar")
+        await AddonRuntime.shared.waitUntilReady()
+        let essentials = Set(store.userComponents.map(\.type))
+        try check(install.isEmpty && store.componentErrors.isEmpty && store.document.webView != nil &&
+                  Set(store.currentFeatures) == Set(recommended).union(["pages"]) &&
+                  essentials.isSuperset(of: ["WebPages", "PageTabs", "SavedSites", "DownloadShelf", "Suggestions", "HistoryMatches"]) &&
+                  essentials.isDisjoint(with: ["Notebook", "PageCanvas"]), "essential package selection \(essentials)")
+        try await checkFeatureChanges(store, recommended: recommended)
+        let current = store.document
+        let bytes = try Data(contentsOf: store.configURL)
+        AddonRuntime.shared.setSafeMode(true)
+        await AddonRuntime.shared.waitUntilReady()
+        try check(store.document == .recovery && store.userComponents.allSatisfy(\.isNative) &&
+                  store.recoveryBindings.count == 4 && store.canAnswer("editAddress"), "Safe Mode controls")
+        try check((try? store.save(.recovery)) == nil && (try? Data(contentsOf: store.configURL)) == bytes,
+                  "Safe Mode replaced the saved document")
+        AddonRuntime.shared.setSafeMode(false)
+        try await wait("recovery exit") { store.userComponents.contains { $0.type == "WebPages" } }
+        try check(store.document == current, "recovery dropped the user's layout")
+        print("✓ recommended packages, Safe Mode address and page, saved layout restored")
         for style in catalog.styles ?? [] {
             let failures = try await store.applyFeatureSetup(features: features, styleID: style.id)
             try check(failures.isEmpty && store.componentErrors.isEmpty, "\(failures) \(store.componentErrors)")
             let layout = store.document
             try layout.validate()
+            if style.id == "sidebar" {
+                try check(Set(layout.allNodes.compactMap(\.slot)).isSuperset(of: ["sidebar.header", "sidebar.body", "sidebar.footer"]),
+                          "missing editable sidebar slots")
+                let keybinds = KeybindStore.shared
+                let bindings = keybinds.componentBindings(in: store.activeDefinitions)
+                guard let find = bindings.first(where: { $0.action.kind == .command && $0.action.target == "find" }),
+                      let panel = bindings.first(where: { LayoutDocument.panelID($0.component) != nil && $0.shortcut == find.shortcut })
+                else { throw Failure(description: "missing Find bindings") }
+                try check(KeybindStore.canShare(find, panel, in: layout), "panel + command collision")
+                keybinds.rebind(find, to: "cmd+opt+ctrl+f", among: bindings, in: layout)
+                keybinds.rebind(find, to: nil, among: bindings, in: layout)
+                try check(keybinds.validationError == nil, "restore shared key")
+            }
             let components = store.userComponents
             if ["topbar", "sidebar"].contains(style.id) {
-                let legacy = try JSONDecoder().decode(LayoutDocument.self, from: Data(contentsOf: URL(fileURLWithPath: "tests/legacy-layouts/\(style.id).json"))).migrated()!
-                for node in legacy.allNodes where !legacy.pagePanels.flatMap(\.flattened).contains(node) {
-                    guard let placed = layout.node(node.id) else { throw Failure(description: "lost \(style.id) / \(node.id)") }
-                    try check(placed.layout == node.layout && placed.type == node.type && placed.props == node.props &&
-                              placed.panel == node.panel, "moved \(style.id) / \(node.id)")
-                }
                 try check(layout.pagePanels.count == 2, "page overlays \(layout.pagePanels.map(\.id))")
                 try check(layout.node("tabs")?.listSettings.provider == "PageTabs" &&
                           layout.node("bookmarks")?.listSettings.provider == "SavedSites" &&
-                          layout.node("downloads-list")?.listSettings.provider == "DownloadShelf", "legacy provider")
+                          layout.node("downloads-list")?.listSettings.provider == "DownloadShelf", "default provider")
                 let configured = store.styles.first { $0.id == style.id }!
-                guard let original = baseline.styles.first(where: { $0.id == style.id }) else {
-                    throw Failure(description: "missing baseline style")
-                }
-                var expected = original.features
-                if style.id == "sidebar" { expected["suggestions"] = ["address-suggestions"] }
-                try check(configured.features == expected &&
-                          (original.rules ?? []).allSatisfy { configured.rules?.contains($0) == true }, "lost layout rules")
                 let blank = try store.layout(style: configured, features: [])
                 if style.id == "sidebar" {
                     try check(blank.node("address-suggestions") == nil && blank.node("simple-address") != nil &&
@@ -528,6 +531,7 @@ struct Probe {
         });
         """#.write(to: listener, atomically: true, encoding: .utf8)
         LayoutStore.shared.reloadComponents(force: true)
+        for review in LayoutStore.shared.pendingApprovals { LayoutStore.shared.approve(review) }
         await AddonRuntime.shared.waitUntilReady()
         let url = URL(string: CommandLine.arguments[1])!
         let window = ProbeWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 740),
@@ -791,6 +795,7 @@ struct Probe {
             }
             print("✓ \(style) ⌘T, Return, bookmark, unpin, zoom, Find, close, reopen, History and @closed")
         }
+        try await testMountedNotes(window: window, store: store) { press("n", 45) }
     }
 
     static func testOverlays(_ browser: BrowserState, tab: BrowserPage) async throws {

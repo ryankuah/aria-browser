@@ -277,7 +277,7 @@ struct BrowserWindowView: View {
 
     /// A new profile shows setup until features are chosen there or it's skipped.
     private var isOnboardingPresented: Bool {
-        layoutStore.hasLoadedComponents && layoutStore.needsFeatureSetup
+        !services.safeMode && layoutStore.hasLoadedComponents && layoutStore.needsFeatureSetup
     }
 
     private var isLayoutEditorActive: Bool {
@@ -1060,7 +1060,8 @@ struct BrowserWindowView: View {
                 // With neither, the keybind toggles the panel itself (e.g. ⇧⌘S).
                 // `KeybindStore.sharing` decides the same way for the Keybinds page; keep the two in step.
                 if let panel = matches.first(where: { LayoutDocument.panelID($0.component) != nil }) {
-                    let inside = matches.filter { layoutStore.document.places($0.component, inside: panel.component) }
+                    let nested = matches.filter { layoutStore.document.places($0.component, inside: panel.component) }
+                    let inside = nested.isEmpty ? Array(matches.filter { $0.action.kind == .command }.prefix(1)) : nested
                     let builtIn = inside.isEmpty ? keybindStore.matching(event) : nil
                     if inside.isEmpty && builtIn == nil {
                         perform(panel.action, in: panel.component, host: panel.component, origin: .userKey, event: nil)
@@ -1080,7 +1081,8 @@ struct BrowserWindowView: View {
                 return nil
             }
 
-            if let binding = keybindStore.matching(event), canRunCommand(binding.command, arg: binding.arg) {
+            if let binding = keybindStore.matching(event) ?? layoutStore.recoveryBindings.first(where: { $0.shortcut?.matches(event) == true }),
+               canRunCommand(binding.command, arg: binding.arg) {
                 runCommand(binding.command, binding.arg, from: "", host: "", origin: .userKey)
                 return nil
             }
@@ -1148,6 +1150,9 @@ struct BrowserWindowView: View {
         case .nowhere:
             return false
         case .page:
+            if definition.application != nil {
+                return isComponentPageOpen(definition) || (!panelsAround || isShowingWherePlaced(name))
+            }
             return runtime.trees[name] != nil && isComponentPageOpen(definition)
         case .placed, .overlay:
             let placed = definition.opensAs == .placed
@@ -1262,6 +1267,7 @@ struct BrowserWindowView: View {
             if node.triggerOwnerID != nil { return !document.triggerIsEnabled(node) }
             if node.isPanel { return !isOpen(node.name, panelsAround: false) }
             guard node.role == .view, node.type != LayoutDocument.webViewType else { return false }
+            if layoutStore.definition(for: node.name)?.application != nil { return false }
             return layoutStore.definition(for: node.name)?.opensAs != .placed || !isOpen(node.name, panelsAround: false)
         }.map(\.id))
     }

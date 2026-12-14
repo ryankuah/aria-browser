@@ -1,4 +1,4 @@
-// Compare the native application + UI runtime with the baseline taken before building packages.
+// Verify the reviewed Aria 3 kernel and SDK independently of the package catalog.
 // The catalog snapshot is signed generated discovery data. It contains no executable code.
 import fs from "node:fs";
 import path from "node:path";
@@ -16,47 +16,45 @@ const banned = [
   [/\b(BrowserTab|AddonServiceBridge|selectedTabID|visibleTabs)\b/, "second page model or fallback store"],
   [/state\.tabs\b|\btabs:\s*Object\.freeze\(|interface TabsAPI/, "private tab projection"],
   [/\b(?:PageTabs|SavedSites|TabMatches|BookmarkMatches|HistoryMatches|SplitView|WorkbenchShell|PageCanvas|DownloadShelf|ReferenceDesk|TemporaryPages|TemporaryCards|PageStacks|ActivityFeed|Follower|PageTree|AdaptivePair|CompareGrid|LinkPeek|ClosedMatches|ShelfMatches|QuickSettings|CredentialPanel|Spaces|SpaceSwitcher|SpaceTemplates|RecentSpaces|AlphabeticalBookmarks)\b/, "dependency on optional UX"],
+  [/\b(?:WebPages|NotesStore|Notebook|VaultLauncher|HistoryReplica|ResearchSyncButton|NoteButton|NavigationControls|PasswordManager)\b/, "hardcoded package export"],
+  [/\b(?:importState|tabId|isBundled|isFromSafeModeBundle|migrateIfNeeded|setAccent|importCredentialDocuments)\b/, "removed API or compatibility path"],
+  [/private static let (autofill|video) = #"""/, "embedded alternative detector"],
 ];
 const record = process.argv.includes("--record");
-const corrections = record ? {} : JSON.parse(fs.readFileSync("tests/core-corrections.json", "utf8"));
-// Keep the requested service architecture change separate from the earlier
-// package migration fixes. Walk both changes backwards to verify the freeze.
-const upgrade = record ? {} : JSON.parse(fs.readFileSync("tests/service-upgrade.json", "utf8"));
-const baseline = createHash("sha256");
 const digest = createHash("sha256");
-for (const file of Object.keys({ ...corrections, ...upgrade })) {
-  if (!entries.includes(file)) throw Error("Unknown corrected file " + file);
-}
+const inventory = JSON.parse(fs.readFileSync("Addons/catalog.json", "utf8"));
+if (inventory.schema !== 3) throw Error("Expected package schema 3");
+const featureFiles = new Set(inventory.files.map(f => f.name));
 for (const file of entries.sort()) {
+  if (featureFiles.has(path.basename(file))) throw Error("Feature in native target: " + file);
   const data = fs.readFileSync(file);
   if (/\.(?:swift|js|ts)$/.test(file)) {
-    const source = data.toString("utf8").replace(/\/\/ Only the importer knows[^]*?\n        } else \{/, "");
-    for (const [re, message] of banned) if (re.test(source)) throw Error(file + ": " + message);
+    for (const [re, message] of banned) if (re.test(data.toString("utf8"))) throw Error(file + ": " + message);
   }
-  const actual = createHash("sha256").update(data).digest();
-  let earlier = actual.toString("hex");
-  for (const stage of [upgrade, corrections]) {
-    const change = stage[file];
-    if (!change) continue;
-    if (!change.reason || (change.before !== null && !/^[0-9a-f]{64}$/.test(change.before)) ||
-        change.before === change.after || earlier !== change.after) {
-      throw Error("Unrecorded platform change in " + file);
-    }
-    earlier = change.before;
-  }
-  if (earlier !== null) baseline.update(file + "\0").update(Buffer.from(earlier, "hex"));
-  digest.update(file + "\0").update(actual);
+  digest.update(file + "\0").update(createHash("sha256").update(data).digest());
 }
 const hash = digest.digest("hex");
 if (record) {
   fs.writeFileSync("tests/core.sha256", hash + "\n");
-  fs.writeFileSync("tests/core-corrections.json", "{}\n");
-  fs.writeFileSync("tests/service-upgrade.json", "{}\n");
-  console.log("Recorded core baseline " + hash);
+  console.log("Recorded Aria 3 kernel and SDK " + hash);
 } else {
-  if (fs.readFileSync("tests/core.sha256", "utf8").trim() !== baseline.digest("hex")) {
-    throw Error("The native application or SDK changed outside the reviewed corrections.");
+  if (fs.readFileSync("tests/core.sha256", "utf8").trim() !== hash) throw Error("The reviewed kernel or SDK changed.");
+  console.log("Verified Aria 3 kernel and SDK " + hash);
+}
+
+// Optional artifact check. Detect accidental resource inclusion even when a
+// project build phase obtains the JavaScript from outside Browser/.
+for (const arg of process.argv.slice(2).filter(arg => arg.startsWith("--app="))) {
+  const resources = path.join(arg.slice(6), "Contents/Resources");
+  const actual = fs.readdirSync(resources, { recursive: true }).filter(file => file.endsWith(".js"));
+  if (actual.length !== 1 || actual[0] !== "PanelDefaults/sandbox-prelude.js") {
+    throw Error("Unexpected scripts in " + resources + ": " + actual.join(", "));
   }
-  console.log("Verified original freeze, %d corrected files, %d service upgrade files.", Object.keys(corrections).length, Object.keys(upgrade).length);
-  console.log("Verified core " + hash);
+  for (const file of ["sandbox-prelude.js", "aria.d.ts", "catalog-snapshot.json", "catalog-snapshot.json.sig"]) {
+    const source = fs.readFileSync(path.join("Browser/Resources/PanelDefaults", file));
+    if (!fs.readFileSync(path.join(resources, "PanelDefaults", file)).equals(source)) {
+      throw Error("Bundled SDK or catalog differs from this checkout: " + file);
+    }
+  }
+  console.log("Verified package-free resources in " + arg.slice(6));
 }

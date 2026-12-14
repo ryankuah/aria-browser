@@ -1,6 +1,12 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
+/** @type {ActionFunction} */
+const reopen = (aria, state) => {
+  const last = state.session.recent[0];
+  if (last) aria.pages.restore(last.id);
+};
+
 export default defineComponent({
   name: "Session",
   title: "Restore open pages",
@@ -14,10 +20,6 @@ export default defineComponent({
     { hook: "session.focus", value: "saved" },
     { hook: "page.remember", value: "allow" },
   ],
-  handles: {
-    reopenPage(aria, state) {
-      const last = state.session.recent[0];
-      if (last) aria.pages.restore(last.id);
-    },
-  },
+  keys: { "cmd+shift+t": reopen },
+  handles: { reopenPage: reopen },
 });

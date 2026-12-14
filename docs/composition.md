@@ -4,6 +4,12 @@ A page belongs to the browser window. A tab, tree node, bookmark, and canvas pan
 
 Use **Settings → Add-ons** to find the active profile’s files. Components and services live together in `Addons/`. The layout editor and a coding agent both edit `ui-config.json`. Read `capabilities.json` to discover the current packages, events, commands, slots, templates, hooks and active service providers. The [typed API](../Browser/Resources/PanelDefaults/aria.d.ts) lives beside that file in the profile.
 
+## One package, several placements
+
+Open the add-on library and group by **Add-on**. Pick an export, drag it into the focused container, and edit its children from the layer tree. Use shared settings for reusable defaults and the instance section to override one placement. Flow children can be reordered and resized along the parent axis. Choose **Use Flexible Size** to release a fixed length. Copying a compound layout remaps internal input keys and link targets. Repeated slots lose their global registration.
+
+The default sidebar has `sidebar.header`, `sidebar.body` and `sidebar.footer`. A contribution can target one area and accept further placements itself. The [address prompt](../Addons/Omnibox.js) combines a field with an editable, provider-backed list. [Notes](../Addons/Notebook.js) exposes an offline page that can also be placed as a panel. Its [button](../Addons/NoteButton.js) has a separate appearance and placement. Both share one [service record](../Addons/NotesStore.js).
+
 ## Try the catalog
 
 For an unpublished build, run [scripts/run-local.sh](../scripts/run-local.sh) with Node, Python 3 and Xcode installed. It uses this checkout’s signed catalog and a separate development profile. A fresh profile can start with an address field and a WebView. Choose a shell and features to download their files. The shipping resources contain discovery metadata, the worker prelude and the SDK declarations. Shells and feature scripts are separate downloads.
@@ -27,7 +33,7 @@ For an unpublished build, run [scripts/run-local.sh](../scripts/run-local.sh) wi
 | Temporary Pages | ⌥⌘U excludes a page from session restore and recently closed. Repeat to undo. Activity Cards can also undo this. Browsing history and cookies remain. |
 | Calculator and Units | Enable Address Suggestions. Try `(2 + 4) * 7` or `3 mi to km`. Use ↓ to highlight the answer, then Return to copy. Tab inserts a calculator result. |
 
-⌘-click normally opens a background page immediately after its source. The Tabs package supplies ⇧⌘-click for a foreground page. An active workspace can choose a different policy.
+⌘-click normally opens a background page immediately after its source. Web Pages supplies ⇧⌘-click for a foreground page. An active workspace can choose a different policy.
 
 ## Choose the smallest contract
 
@@ -44,7 +50,7 @@ For an unpublished build, run [scripts/run-local.sh](../scripts/run-local.sh) wi
 
 ### Add an omnibox result
 
-Save this as `Addons/WordCount.js` with Address Suggestions installed. Type `words some text`. The editor generates a row for the new kind. Customize its parts under the Suggestions list. Disable the provider there to hide it for that list.
+Save this as `Addons/WordCount.js` with Address Suggestions installed. Review the new file in **Settings → Add-ons** and trust this version. Type `words some text`. The editor generates a row for the new kind. Customize its parts under the Suggestions list. Disable the provider there to hide it for that list.
 
 ```js
 export default defineComponent({
@@ -94,7 +100,7 @@ Active workspace plans can change plain clicks. A separate `link.route` rule for
 
 ### Connect services and UI
 
-Declare a compatible range in `services`, then call `aria.services.request(contract, method, payload, key)`. The reply replaces `local[key]`. Read with `state` and refresh on `serviceChanged`. A component can read service state automatically. Mutations require user input. Native contracts also require their matching `uses` section.
+Declare a compatible range in `services`, then call `aria.service(contract)[method](payload, key)`. The reply replaces `local[key]`. Read with `state` and refresh on `serviceChanged`. A component can read service state automatically. Mutations require user input. Native contracts also require their matching `uses` section.
 
 [Spaces](../Addons/Spaces.js), [its separate consumer](../Addons/SpaceSwitcher.js) and [a third-party extension example](../Addons/SpaceTemplates.js) demonstrate a service with hooks and contributions. See [public services](services.md) for a working example, permissions and replacement semantics. A name beginning with `ui.` grants no access by itself.
 
@@ -102,19 +108,9 @@ Declare a compatible range in `services`, then call `aria.services.request(contr
 
 The [visual browser project](https://www.reddit.com/r/SideProject/comments/1yi8sag/i_made_a_visual_browser_because_i_got_sick_of_tabs/) inspired the spatial workspace. A [discussion in r/browsers](https://www.reddit.com/r/browsers/comments/1vrnufd/which_browser_feature_feels_like_this_to_you_even/) suggested keeping a source page beside a second page that follows its links. The examples explore those interactions using ordinary public APIs.
 
-Opus and Neon reviewed the core. The reviews identified issues around ownership of placements, conflicting edits, isolation of page scripts and services, one live view per page, protected session storage and credential migration. The current design and the [native probe](../tests/PlatformProbe.swift) address those areas. The [JavaScript suite](../scripts/test-addons.mjs) exercises the same worker prelude as the app. Test instructions are in [development](development.md).
+The [delivery ledger](delivery.md) records the implementation checks. [Independent package examples](extensions.md) cover research history and a separate desktop companion. Use the [development instructions](development.md) to run them locally.
 
-The [baseline](../tests/core.sha256) covers the browser, SDK, project and catalog builder before package migration. The [check](../scripts/check-core.mjs) reconstructs it using the [corrections](../tests/core-corrections.json). Generated catalog metadata is excluded. The subsequent [service upgrade](../tests/service-upgrade.json) is tracked separately. The check reconstructs both stages and the original baseline.
-
-- Migrating the classic packages exposed a metadata bug. Clearing a value could leave a JSON null and keep its page tag active. The registry now removes the key explicitly.
-- The optional packages ran on that corrected baseline. The temporary-page experiment also exposed a general callback bug. A list provider's global JavaScript shortcut had no render job under its base name. The package uses a separate behavior component and card provider connected by a channel and command. A subsequent platform correction independently resolves named handlers and keeps anonymous callbacks tied to displayed controls.
-- Review of that callback path led to one origin policy for direct page actions and routed commands, including address submission, permission changes and recovery commands. The changes apply to all packages. The native renderer has no dependencies on particular workspace or suggestion packages.
-- Repeated native input runs exposed a timing bug between typing and selecting an asynchronous result. A list now defers selection and completion until its rendered inputs match. Typing again or switching profiles cancels pending keys.
-- Tests of movable panes exposed unreliable pointer delivery over live views. The native renderer reserves the handle region and routes drag input through AppKit. The workspace still owns the placement and stores the resulting coordinates.
-
-### Constraints to consider when designing a package
-
-- One workspace plan is active per window. Additional nested hosts can independently show pages. Internal pages, fullscreen and anchored site controls have native presentation constraints. The current canvas positions up to six live panes at a time. Infinite pan, continuous zoom, suspended-page thumbnails and explicit page eviction would need more native resource controls.
+- A workspace can arrange multiple live pages. The supplied canvas supports up to six. Continuous pan, snapshot caching and explicit eviction are additional work.
 - A profile switch changes all windows. Simultaneous independent profile windows and separate cookie jars per pane would require separate service and data-store lifetimes.
 - A field, template, blueprint or shell declared in the layout can be edited visually. An arbitrary JavaScript function generating a view can expose editable properties, but the editor cannot reconstruct that function from a picture of its output.
 - Page, field and video anchors are supported. A custom DOM range anchor needs a new geometry contract. Arbitrary request interception and focus-aware plain-key modes for web pages also need additional host APIs.

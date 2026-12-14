@@ -420,10 +420,8 @@ extension LayoutNode {
         for kind in spec.kinds where known.insert(kind.id).inserted {
             let source = sources.first(where: { kind.id.hasPrefix($0.type + "__") }) ?? host
             let raw = source.type == host.type ? kind.id : String(kind.id.dropFirst(source.type.count + 2))
-            // An older single-provider layout may have an edited template under its original name.
-            let legacy = spec.kinds.contains { $0.id == raw } ? nil : children.first { $0.isItem && $0.itemSettings.kind == raw }
             let fallback = LayoutNode.item(kind: kind.id, source: .component, provider: source.provider, idPrefix: id)
-            var row = (legacy ?? source.templates[raw])?.instantiated(as: id + "-" + kind.id) ?? fallback
+            var row = source.templates[raw]?.instantiated(as: id + "-" + kind.id) ?? fallback
             var item = row.itemSettings
             item.kind = kind.id
             row.item = item

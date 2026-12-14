@@ -1,6 +1,10 @@
 // Use the browser's actual component prelude and dispatch protocol, including replayed actions.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 process.chdir(fileURLToPath(new URL("..", import.meta.url)));
@@ -368,3 +372,50 @@ await service.teardown();
 assert.equal(handler, null);
 assert.equal(worker("ClaudeCodePage", "describe").route, "claude-code");
 console.log("✓ agent service setup, tool listing and teardown with in-memory transport");
+
+// Both independent packages use the normal worker and requestService envelope.
+const extension = "../examples/extensions/";
+const launcher = extension + "VaultLauncher/VaultButton";
+const vaultButton = render(launcher, state).tree;
+assert.ok(vaultButton.enabled);
+assert.deepEqual(vaultButton.action.arg, {
+  contract: "vaultLauncher", method: "present", payload: "example.org", key: "vaultLauncher",
+});
+for (const page of [{ ...tab, internal: true }, { ...tab, url: "http://example.org" }]) {
+  assert.equal(render(launcher, { pages: { focused: tab.id, all: [page] } }).tree.enabled, false);
+}
+const sync = extension + "HistoryReplica/SyncButton";
+assert.deepEqual(render(sync, state).tree.action.arg, {
+  contract: "researchHistory", method: "sync", payload: null, key: "replica",
+});
+assert.match(render(sync, state, {}, {}, { replica: { articles: [{}, {}] } }).tree.label, /^2 articles/);
+console.log("✓ independent vault and history controls, host filtering and service replies");
+
+// Share only the files owned by the signed parent. One edited file is sufficient.
+const scratch = fs.mkdtempSync(path.join(tmpdir(), "aria-fork-"));
+try {
+  const out = path.join(scratch, "result");
+  const original = fs.readFileSync("Addons/NoteButton.js", "utf8");
+  const edit = original.replace('name: "NoteButton"', 'name: "ClipButton"');
+  assert.notEqual(edit, original);
+  fs.writeFileSync(path.join(scratch, "NoteButton.js"), edit);
+  const fork = () => execFileSync(process.execPath, ["scripts/addon-catalog.mjs", "fork", "notes", scratch,
+    "my-notes", out], { stdio: "pipe" });
+  fork();
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, "manifest.json"), "utf8"));
+  assert.equal(manifest.id, "my-notes");
+  assert.equal(manifest.fork.signed, false);
+  assert.equal(manifest.fork.parent, "aria.notes");
+  assert.equal(manifest.files.length, 3);
+  const sha = data => createHash("sha256").update(data).digest("hex");
+  for (const file of manifest.files) {
+    assert.equal(sha(fs.readFileSync(path.join(out, file))), manifest.fork.hashes[file]);
+    assert.equal(sha(fs.readFileSync(path.join("Addons", file))), manifest.fork.base[file]);
+  }
+  assert.ok(manifest.fork.permissions["Notebook.js"].includes("offline-app"));
+  assert.match(fs.readFileSync(path.join(out, "changes.patch"), "utf8"), /^\+.*ClipButton/m);
+  assert.throws(fork, /fork </);
+  console.log("✓ unsigned fork, parent and output hashes, declared permissions, diff and overwrite refusal");
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}

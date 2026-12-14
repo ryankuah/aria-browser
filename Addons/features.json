@@ -1,7 +1,21 @@
 {
-  "schema": 2,
-  "minAppVersion": "2.0.0",
+  "schema": 3,
+  "minAppVersion": "3.0.0",
   "features": [
+    {
+      "id": "pages",
+      "title": "Web Pages",
+      "icon": "globe",
+      "summary": "Place live pages, navigate, search, zoom and open links in the background.",
+      "files": [
+        "WebPages.js",
+        "NavigationControls.js",
+        "LinkGestures.js"
+      ],
+      "requiredForSetup": true,
+      "version": "1.0.0",
+      "dependencies": []
+    },
     {
       "id": "tabs",
       "title": "Tabs",
@@ -9,10 +23,13 @@
       "summary": "Organize open pages with draggable, editable tab rows and number shortcuts.",
       "files": [
         "Tabs.js",
-        "PageTabs.js",
-        "LinkGestures.js"
+        "PageTabs.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "session",
@@ -22,7 +39,11 @@
       "files": [
         "Session.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "suggestions",
@@ -36,7 +57,11 @@
         "BookmarkMatches.js",
         "TabMatches.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "bookmarks",
@@ -47,7 +72,11 @@
         "Bookmarks.js",
         "SavedSites.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "history",
@@ -58,7 +87,11 @@
         "HistoryPage.js",
         "VisitList.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "downloads",
@@ -68,7 +101,11 @@
       "files": [
         "DownloadShelf.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "passwords",
@@ -80,7 +117,11 @@
         "PasswordManager.js",
         "CredentialPanel.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "video",
@@ -91,7 +132,11 @@
         "VideoDetector.js",
         "MediaPanel.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "storage",
@@ -101,7 +146,9 @@
       "files": [
         "Storage.js"
       ],
-      "recommended": true
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": []
     },
     {
       "id": "errorPages",
@@ -111,7 +158,11 @@
       "files": [
         "PageFailure.js"
       ],
-      "recommended": true
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "console",
@@ -121,7 +172,11 @@
       "files": [
         "Console.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "claudeCode",
@@ -132,7 +187,11 @@
         "ClaudeCode.js",
         "ClaudeCodePage.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "quickSettings",
@@ -142,7 +201,9 @@
       "files": [
         "QuickSettings.js"
       ],
-      "recommended": false
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": []
     },
     {
       "id": "workspaces",
@@ -159,7 +220,11 @@
         "ReferenceDesk.js",
         "AdaptivePair.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "profiles",
@@ -170,7 +235,9 @@
         "ProfilePicker.js",
         "ProfileList.js"
       ],
-      "recommended": false
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": []
     },
     {
       "id": "pageTree",
@@ -180,7 +247,11 @@
       "files": [
         "PageTree.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "instantAnswers",
@@ -191,19 +262,27 @@
         "Calculator.js",
         "UnitMatches.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "suggestions"
+      ]
     },
     {
       "id": "readingShelf",
       "title": "Reading List",
       "icon": "books.vertical",
-      "summary": "Save pages with ⌥⌘R. Type @read in Address Suggestions to search them. Requires Add-on storage.",
+      "summary": "Save pages with ⌥⌘R. Type @read in Address Suggestions to search them.",
       "files": [
         "ShelfStore.js",
         "ReadingShelf.js",
         "ShelfMatches.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "stacks",
@@ -213,7 +292,11 @@
       "files": [
         "PageStacks.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "activity",
@@ -225,7 +308,11 @@
         "SoundCards.js",
         "DuplicateCards.js"
       ],
-      "recommended": false
+      "recommended": true,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "recentSearch",
@@ -235,7 +322,11 @@
       "files": [
         "ClosedMatches.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "suggestions"
+      ]
     },
     {
       "id": "temporary",
@@ -246,7 +337,11 @@
         "TemporaryPages.js",
         "TemporaryCards.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "session"
+      ]
     },
     {
       "id": "spaces",
@@ -257,7 +352,11 @@
         "Spaces.js",
         "SpaceSwitcher.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "pages"
+      ]
     },
     {
       "id": "spaceTemplates",
@@ -267,7 +366,11 @@
       "files": [
         "SpaceTemplates.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "spaces"
+      ]
     },
     {
       "id": "bookmarkOrder",
@@ -277,7 +380,25 @@
       "files": [
         "AlphabeticalBookmarks.js"
       ],
-      "recommended": false
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": [
+        "bookmarks"
+      ]
+    },
+    {
+      "id": "notes",
+      "title": "Notes",
+      "icon": "note.text",
+      "summary": "Write offline in a page or panel. Press ⌥⌘N to open. Clip a page using the toolbar button.",
+      "files": [
+        "NotesStore.js",
+        "Notebook.js",
+        "NoteButton.js"
+      ],
+      "recommended": false,
+      "version": "1.0.0",
+      "dependencies": []
     }
   ],
   "styles": [

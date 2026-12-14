@@ -10,13 +10,13 @@ export default defineComponent({
   opensAs: "none",
   shell: {
     id: "workbench",
-    features: { tabs: ["ordinary"], suggestions: ["matches"] },
+    features: { pages: ["main"], tabs: ["ordinary"], suggestions: ["matches"] },
     rules: [
       { with: ["stacks"], remove: ["ordinary"] },
       { without: ["tabs", "stacks", "activity"], remove: ["rail"], layout: { main: { right: 0 } } },
     ],
     root: [
-      { id: "main", type: "WebView", slot: "page.overlays", layout: { top: 44, left: 0, right: 254, bottom: 0 } },
+      { id: "main", type: "WebPages", slot: "page.overlays", layout: { top: 44, left: 0, right: 254, bottom: 0 } },
       { id: "toolbar", type: "Panel", layout: { left: 0, right: 0, top: 0, height: 40 },
         panel: { title: "Toolbar", alwaysShowing: true, flow: "horizontal", spacing: 5, background: "glass", cornerRadius: 10 },
         children: [

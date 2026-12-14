@@ -4,7 +4,7 @@
 
 Aria is a macOS browser with an editable interface. Visual edits and code share the same layout document. Add-ons decide how pages appear, how shortcuts work and which suggestions and notifications you see.
 
-This checkout targets Aria 2.0. Try the local catalog with [scripts/run-local.sh](scripts/run-local.sh). Published builds and the GitHub catalog can differ from this checkout.
+This checkout targets Aria 3.0 and uses a new profile directory. Existing Aria 2 data stays untouched. Try the local catalog with [scripts/run-local.sh](scripts/run-local.sh). Published builds and the GitHub catalog can differ from this checkout.
 
 [Download Aria for Mac](https://github.com/ryankuah/aria-browser/releases/latest) · [Build from source](docs/development.md) · [Report an issue](https://github.com/ryankuah/aria-browser/issues)
 
@@ -21,7 +21,13 @@ This checkout targets Aria 2.0. Try the local catalog with [scripts/run-local.sh
 
 ## Choose features and a layout
 
-The first time you open a profile, Aria asks which features to install, then offers a layout from the signed catalog. **Sidebar** and **Top Bar** recreate the original browser. **Workbench** puts a toolbar above the page and a flexible rail on the right. The shell and chosen features download together. To change either choice later, choose **Features & Layout…** in **Settings → Layout**. To install, update or remove one feature, use **Settings → Add-ons**.
+The first time you open a profile, Aria asks which features to install, then offers a layout from the signed catalog. **Sidebar** and **Top Bar** place the same browser services in different layouts. **Workbench** puts a toolbar above the page and a flexible rail on the right. The shell and chosen features download together. To change either choice later, choose **Features & Layout…** in **Settings → Layout**. To install, update or remove one feature, use **Settings → Add-ons**.
+
+Each catalog layout automatically includes **Web Pages** for its page surface and common shortcuts. **Tabs**, **History**, **Bookmarks** and **Session** can be chosen separately. **Notes** supplies an offline application, a shared document service and a clip button. Press **⌥⌘N** to open it or place it in a panel.
+
+In **Settings → Add-ons → Setups**, export a signed-package setup or import one into a new profile. Review custom property strings before sharing. A setup includes the layout, package versions, file hashes and provider choices. Use the [fork command](docs/development.md#share-an-edited-package) to distribute edited code for separate review.
+
+[Architecture plan](docs/architecture.md) · [Implementation and evidence](docs/delivery.md) · [Extension tests and ideas](docs/extensions.md)
 
 ## Edit the layout
 
@@ -54,7 +60,7 @@ The [composition guide](docs/composition.md) covers shell slots, editable row te
 
 ## Write an add-on
 
-Save a JavaScript file in your profile’s `Addons/` folder and its controls become available in the layout editor. Save this as `Addons/DownloadCount.js`, then open the Downloads group in the layout editor and drag the component into a panel.
+Save the following file as `Addons/DownloadCount.js` in your profile. Review and approve its exact version in **Settings → Add-ons**. Search for DownloadCount in the layout editor and drag it into a panel.
 
 ```js
 // @ts-check
@@ -80,7 +86,7 @@ export default defineComponent({
 - **Behavior is add-on code too.** In the address bar, the arrow keys fill in the highlighted suggestion, and the address closes when you go to another page or tab. Both come from [`Suggestions.js`](Addons/Suggestions.js) through its `highlight` and `on` handlers and `aria.address.preview`.
 - **Replace a basic control.** A file named `Button.js`, `Text.js`, `Field.js`, `Picker.js` or `Divider.js` draws that control everywhere it’s placed. Remove the file and the native control comes back.
 
-Password components request native operations. Ordinary component state contains login metadata. When upgrading a profile, review pending earlier records on **browser://passwords**. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
+Password components request native operations. Ordinary component state contains login metadata. Only the browser can authorize a fill or a passkey operation. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
 
 ## Connect Claude Code
 

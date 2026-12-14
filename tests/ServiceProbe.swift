@@ -5,11 +5,10 @@ extension Probe {
     static func testServices(_ browser: BrowserState) async throws {
         let directory = ProfileStore.shared.activeDirectory.appendingPathComponent("services-test")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let db = directory.appendingPathComponent("test.sqlite")
         let profile = browser.activeProfileID
-        let runtime = AddonRuntime(profileID: profile, profileDirectory: directory, browserDatabaseURL: db)
+        let runtime = AddonRuntime(profileID: profile, profileDirectory: directory)
         func source(_ name: String, _ text: String) -> AddonSourceFile {
-            .init(fileName: name + ".js", source: text, sourceURL: nil, isBundled: false)
+            .init(fileName: name + ".js", source: text, sourceURL: nil)
         }
         func file(_ name: String, in folder: String = "Addons") throws -> AddonSourceFile {
             source(name, try String(contentsOfFile: folder + "/" + name + ".js", encoding: .utf8))
@@ -36,6 +35,36 @@ extension Probe {
             await runtime.waitUntilReady()
         }
 
+        // A fork reuses its parent's export. Require an explicit handoff and
+        // keep its private file store distinct from the portable record.
+        var parentPackage = source("Counter", #"""
+        export default defineAddon({
+          name:"Counter", permissions:["fs"], provides:{counter:"1.0.0"},
+          contracts:{counter:{schema:"counter/1", initial:{count:0,seen:false}, actions:["tick"]}},
+          setup({kernel}) {return {counter:{
+            async tick(_, {state}) {
+              const seen = await kernel.fs.exists("cache");
+              await kernel.fs.writeText("cache", "private");
+              return {state:{count:state.count+1, seen}};
+            }
+          }}}
+        });
+        """#)
+        parentPackage.packageID = "local.first"
+        var fork = parentPackage
+        fork.packageID = "local.second"
+        await load([parentPackage])
+        _ = try await request("tick", contract: "counter")
+        let kept = try await request("tick", contract: "counter")
+        try check(kept["seen"] == true, "counter private data missing")
+        await load([fork])
+        try check(runtime.activeProviders["counter"] == nil, "namesake seized the provider")
+        await select("Counter", for: "counter")
+        let adopted = try await request("tick", contract: "counter")
+        try check(adopted["count"] == 3 && adopted["seen"] == false, "fork crossed private storage")
+        await load([parentPackage, fork])
+        try check(runtime.activeProviders["counter"] == nil, "duplicate export ran")
+        print("✓ explicit handoff to a namesake fork, isolated private files and duplicate rejection")
         let primary = try file("Spaces")
         let alternative = try file("RecentSpaces", in: "examples/services")
         let templates = try file("SpaceTemplates")
@@ -49,6 +78,7 @@ extension Probe {
             return {observer:{
               read: () => deps.spaces.state(), events: () => events,
               tag: id => deps.spaces.setMetadata({id, value:"service-only"}),
+              mutate: () => deps.spaces.create({name: "Background"}),
             }};
           }
         });
@@ -96,7 +126,12 @@ extension Probe {
         let page = AnyJSON(browser.focusedPageID!.uuidString)
         _ = try await request("addPage", ["id": first, "page": page])
         _ = try await request("setMetadata", ["id": first, "value": "red"])
-        _ = try await runtime.call(contract: "observer", method: "tag", args: [first])
+        for method in ["tag", "mutate"] {
+            do {
+                _ = try await runtime.call(contract: "observer", method: method, args: [first])
+                throw Failure(description: "Service elevated a background request")
+            } catch is AddonRuntimeError {}
+        }
         let color = try await request("metadata", ["id": first], consumer: "SpaceSwitcher#list")
         let hidden = try await request("metadata", ["id": first], consumer: "Other")
         try check(color == "red" && hidden == .null, "metadata crossed caller namespaces")
@@ -133,6 +168,13 @@ extension Probe {
         try check(result["all"]?.array?.first?["name"] == "New Space", "hook lost on switch")
         let consumer = try await runtime.call(contract: "observer", method: "read")
         try check(consumer == result, "independent consumer lost access")
+        let newer = source("Newer", observer.source.replacingOccurrences(of: "Observer", with: "Newer")
+            .replacingOccurrences(of: "observer", with: "newer").replacingOccurrences(of: "^1", with: "^1.1"))
+        await load(all + [newer])
+        await select("Spaces")
+        try check(runtime.activeProviders["spaces"] == "RecentSpaces" && runtime.providerError != nil &&
+                  runtime.records.contains { $0.id == "Newer" && $0.status.isHealthy }, "provider stranded a dependent")
+        await load(all)
         runtime.setAddonEnabled("RecentSpaces", enabled: false)
         await runtime.waitUntilReady()
         try check(runtime.activeProviders["spaces"] == nil, "disabled provider silently replaced")
@@ -171,10 +213,45 @@ extension Probe {
             throw Failure(description: "An invalid projection hid browser records")
         } catch is AddonRuntimeError {}
         await select(ServiceContract.native, for: name)
+        let db = BrowserPersistenceStoreRegistry.shared.store(for: ProfileStore.shared.activeProfile)
+        let base = "research.example.invalid"
+        for url in ["https://\(base)/articles/paper?private=never#sent", "https://\(base)/articles/paper",
+                    "https://other.example.invalid/articles/private", "https://\(base)/account"] {
+            _ = await db.recordHistoryVisit(url: URL(string: url)!, title: "Secret title", pageID: nil, journeyID: nil, parentVisitID: nil)
+        }
+        let endpoint = URL(string: CommandLine.arguments[1])!
+        let host = "127.0.0.1:\(endpoint.port!)"
+        func fixture(_ identifier: String, _ destination: String) throws -> AddonSourceFile {
+            let package = try file(identifier, in: "examples/extensions/" + identifier)
+            let text = package.source.replacingOccurrences(of: "https://\(destination).example.invalid/", with: endpoint.absoluteString)
+                .replacingOccurrences(of: "\(destination).example.invalid:443", with: host)
+            return source(identifier, text)
+        }
+        let replica = try fixture("HistoryReplica", "sync")
+        let launcher = try fixture("VaultLauncher", "vault")
+        await load([replica, launcher])
+        try check(runtime.records.first(where: { $0.id == "HistoryReplica" })?.manifest.hasBrowserPermission == false, "history needed automation")
+        try await denied("sync", contract: "researchHistory", origin: .lifecycle)
+        let snapshot = try await request("sync", contract: "researchHistory")
+        let again = try await request("sync", contract: "researchHistory")
+        try check(snapshot["articles"]?.array?.count == 3 && snapshot == again && !snapshot.jsonString().contains("private"),
+                  "history sync redaction or conflict retry")
+        let launched = try await request("present", AnyJSON(base), contract: "vaultLauncher")
+        try check(launched == ["presented": true], "vault broker output")
+        for bad in ["file:///abc", base + "/private", ""] {
+            do {
+                _ = try await request("present", AnyJSON(bad), contract: "vaultLauncher")
+                throw Failure(description: "vault broker accepted non-host")
+            } catch is AddonRuntimeError {}
+        }
+        let ungranted = source("HistoryReplica", replica.source.replacingOccurrences(of: "read:browser.history", with: "events"))
+        await load([ungranted])
+        try await denied("sync", contract: "researchHistory")
+        print("✓ independent read-only history replica, redaction, ETag conflict, replay, permission denial and vault companion fixture")
         runtime.setSafeMode(true)
         await runtime.waitUntilReady()
         try check(runtime.activeProviders[name] == ServiceContract.native && runtime.activeProviders["spaces"] == nil, "recovery")
-        let restart = AddonRuntime(profileID: profile, profileDirectory: directory, browserDatabaseURL: db)
+        let restart = AddonRuntime(profileID: profile, profileDirectory: directory)
         restart.setSafeMode(false)
         restart.reload(with: all)
         await restart.waitUntilReady()

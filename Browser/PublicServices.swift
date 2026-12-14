@@ -16,11 +16,14 @@ struct ServiceContract: Codable, Equatable, Sendable {
     let metadata: Bool
     let section: String?
     let orderedField: String?
+    /// Volatile replies for sibling UI only. Never included in shared state.
+    var packageQueries: [String] = []
+    var packageActions: [String] = []
     var signals: [String] { section == nil ? [] : events }
 
     static func validName(_ value: String) -> Bool {
         value.utf8.count <= 128 && value.range(of: #"^[a-z][a-zA-Z0-9]*(?:[.-][a-zA-Z0-9]+)*$"#, options: .regularExpression) != nil &&
-            !["state", "metadata", "setMetadata", "contributions", "describe", "adopt", "importState",
+            !["state", "metadata", "setMetadata", "contributions", "describe", "adopt",
               "constructor", "prototype", "then", "toString", "valueOf", "teardown"].contains(value)
     }
     static func names(_ raw: AnyJSON?) throws -> [String] {
@@ -40,9 +43,14 @@ struct ServiceContract: Codable, Equatable, Sendable {
         guard Set(hooks).isSubset(of: actions), Set(points).isDisjoint(with: actions) else {
             throw AddonRuntimeError.invalidManifest("Hooks must target actions. Contribution points need distinct names.")
         }
+        let queries = try names(value["packageQueries"]), commands = try names(value["packageActions"])
+        guard Set(queries + commands + actions + points).count == queries.count + commands.count + actions.count + points.count else {
+            throw AddonRuntimeError.invalidManifest("Service methods must have distinct names.")
+        }
         return try Self(version: version, schema: schema, initial: initial, actions: actions,
                         events: names(value["events"]), hooks: hooks, contributions: points,
-                        metadata: value["metadata"]?.bool == true, section: nil, orderedField: nil)
+                        metadata: value["metadata"]?.bool == true, section: nil, orderedField: nil,
+                        packageQueries: queries, packageActions: commands)
     }
 
     static let browser: [String: ServiceContract] = {
@@ -91,6 +99,7 @@ struct ServiceContract: Codable, Equatable, Sendable {
         schema == old.schema && AddonSemver(version)?.major == AddonSemver(old.version)?.major &&
             Set(actions).isSuperset(of: old.actions) && Set(hooks).isSuperset(of: old.hooks) &&
             Set(events).isSuperset(of: old.events) && Set(contributions).isSuperset(of: old.contributions) &&
+            Set(packageQueries).isSuperset(of: old.packageQueries) && Set(packageActions).isSuperset(of: old.packageActions) &&
             (!old.metadata || metadata) && section == old.section
     }
 
@@ -113,7 +122,7 @@ struct ServiceContract: Codable, Equatable, Sendable {
     var description: [String: AnyJSON] {
         func strings(_ values: [String]) -> AnyJSON { .array(values.map(AnyJSON.string)) }
         return ["version": AnyJSON(version), "schema": AnyJSON(schema), "state": strings(stateFields),
-                "actions": strings(actions), "events": strings(["changed"] + events), "hooks": strings(hooks),
+                "actions": strings(actions), "packageQueries": strings(packageQueries), "packageActions": strings(packageActions), "events": strings(["changed"] + events), "hooks": strings(hooks),
                 "metadata": AnyJSON(metadata), "contributions": strings(contributions),
                 "uses": AnyJSON(section), "storage": section == nil ? "contract" : "browser",
                 "replacement": section == nil ? "provider" : (orderedField == nil ? "protected" : "ordering"),
@@ -160,7 +169,7 @@ extension AddonManifest {
     static var browserServices: Self {
         Self(name: ServiceContract.native, version: "1.0.0", title: "Aria", icon: "globe", summary: "Browser services",
              provides: ServiceContract.browser.mapValues(\.version), requires: [:], optionalRequires: [:], permissions: [],
-             contracts: ServiceContract.browser, fileName: "", sourceURL: nil, isBundled: true)
+             contracts: ServiceContract.browser, fileName: "", sourceURL: nil)
     }
 }
 
@@ -209,18 +218,23 @@ struct ServiceStorage {
 extension AddonRuntime {
     enum ServiceCaller {
         case component(String, ActionOrigin, Set<String>, String)
+        case application(String)
         case service(AddonManifest)
 
         var namespace: String {
             switch self {
             case let .component(name, _, _, _): "component:" + LayoutDocument.baseType(name)
-            case let .service(m): "service:" + m.name
+            case let .application(id): "application:" + id
+            case let .service(m): "service:" + m.providerID
             }
         }
         var interactive: Bool {
             switch self {
             case let .component(_, origin, _, _): origin == .userAction || origin == .userKey
-            case .service: true
+            // A background VM never inherits a component gesture. Apps can only
+            // mutate the managed service in their own package, checked at mount.
+            case .service: false
+            case .application: true
             }
         }
         var description: AnyJSON {
@@ -228,6 +242,7 @@ extension AddonRuntime {
             case let .component(name, origin, _, window):
                 ["component": AnyJSON(LayoutDocument.baseType(name)), "instance": AnyJSON(name),
                  "origin": AnyJSON(String(describing: origin)), "windowId": AnyJSON(window)]
+            case let .application(id): ["application": AnyJSON(id)]
             case let .service(m): ["service": AnyJSON(m.name)]
             }
         }
@@ -293,13 +308,13 @@ extension AddonRuntime {
             }
             let state = previous?.state ?? spec.initial
             if spec.section == nil { try spec.validate(state) }
-            let members = spec.section == nil ? spec.actions : ["state"]
+            let members = spec.section == nil ? spec.actions + spec.packageQueries + spec.packageActions : ["state"]
             let initial = try await vm.call(contract: name, method: "$prepare",
-                args: [.array(members.map(AnyJSON.string)), state, .bool(previous != nil), .bool(previous == nil && spec.section == nil)])
+                args: [.array(members.map(AnyJSON.string)), state, .bool(previous != nil)])
             if spec.section == nil {
                 let retained = previous?.state ?? initial
                 try spec.validate(retained)
-                staged[name] = .init(contract: spec, owner: manifest.name, state: retained, metadata: previous?.metadata ?? [:])
+                staged[name] = .init(contract: spec, owner: manifest.providerID, state: retained, metadata: previous?.metadata ?? [:])
             }
         }
         guard reloadGeneration == generation else { throw CancellationError() }
@@ -329,7 +344,7 @@ extension AddonRuntime {
                              "provider": AnyJSON(activeProviders[name]), "windowId": AnyJSON(windowID)]
         for vm in vmsByAddon.values {
             let m = vm.manifest
-            guard m.permissions.contains(.events), spec.section.map({ m.hasBrowserPermission && ServiceContract.vmReadable.contains($0) }) ?? true,
+            guard m.permissions.contains(.events), spec.section.map({ m.canRead($0) }) ?? true,
                   let range = m.requires[name] ?? m.optionalRequires[name],
                   AddonSemver(spec.version)?.satisfies(range) == true else { continue }
             vm.deliverEvent(name: "service." + name, payload: info)
@@ -379,21 +394,36 @@ extension AddonRuntime {
         let denied = AddonRuntimeError.permissionDenied(addon: caller.namespace, permission: name + "." + method)
         if method == "describe" { return publicCapabilities[name] ?? .null }
         guard input.jsonString().utf8.count <= ServiceStorage.maxBytes else { throw denied }
-        let writing = method == "setMetadata" || spec.actions.contains(method)
+        let writing = method == "setMetadata" || spec.actions.contains(method) || spec.packageActions.contains(method)
         if writing && (!caller.interactive || !isReady) { throw denied }
+        if spec.packageQueries.contains(method) || spec.packageActions.contains(method) {
+            guard case let .component(component, origin, _, windowID) = caller,
+                  let browser, browser.eventWindowID == windowID, browser.activeProfileID == profileID,
+                  origin == .userAction || origin == .userKey || origin == .lifecycle,
+                  let vm = vmsByAddon[owner],
+                  let package = LayoutStore.shared.packageOwners[vm.manifest.fileName],
+                  let definition = LayoutStore.shared.definition(for: component),
+                  definition.identity == package, definition.services[name] != nil
+            else { throw denied }
+            let result = try await vm.call(contract: name, method: method, args: [input, caller.description])
+            try checked(generation, browser: browser)
+            guard result.jsonString().utf8.count <= ServiceStorage.maxBytes else { throw denied }
+            return result
+        }
         var window = browser
         if let section = spec.section {
             switch caller {
+            case .application: throw denied
             case let .component(_, _, uses, windowID):
                 guard uses.contains(section), let browser, browser.eventWindowID == windowID else { throw denied }
             case let .service(manifest):
                 // VM dependencies can read safe sections. They cannot synthesize
                 // a user gesture, read protected controls or act on an internal page.
-                guard manifest.hasBrowserPermission, !spec.actions.contains(method),
-                      ServiceContract.vmReadable.contains(section) else { throw denied }
+                guard manifest.canRead(section), !spec.actions.contains(method) else { throw denied }
                 window = BrowserWindowCoordinator.shared.browsers.first { $0.activeProfileID == profileID }
             }
             guard window?.activeProfileID == profileID else { throw denied }
+            if section == "history", method == "state" { await window?.prepareHistorySnapshot() }
         }
         try checked(generation, browser: window)
         var record = (isReady ? serviceStorage.records[name] : preparing[name]) ??

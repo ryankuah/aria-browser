@@ -403,9 +403,11 @@ final class BrowserWebView: WKWebView {
             userContentController.add(mediaMessageHandler, name: "browserMedia")
         }
         if let pageContentMessageHandler {
-            userContentController.addScriptMessageHandler(
-                pageContentMessageHandler, contentWorld: PageContentScripts.world, name: PageContentScripts.handlerName
-            )
+            for detector in PageContentScripts.Detector.allCases {
+                userContentController.addScriptMessageHandler(
+                    pageContentMessageHandler, contentWorld: detector.world, name: PageContentScripts.handlerName
+                )
+            }
             userContentController.addScriptMessageHandler(
                 pageContentMessageHandler, contentWorld: .page, name: PageContentScripts.passkeyHandlerName
             )

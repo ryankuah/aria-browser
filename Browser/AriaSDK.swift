@@ -311,7 +311,6 @@ final class AriaSDK {
         if Settings.execute(name, arg, in: browser, defaultBrowser: defaultBrowser) { return true }
         if Console.execute(name, arg, in: browser) { return true }
         if Notices.execute(name, arg, callerComponent: callerComponent, in: browser) { return true }
-        if Window.execute(name, arg, in: browser) { return true }
         if Address.execute(name, arg, in: browser) { return true }
         if Clipboard.execute(name, arg) { return true }
 
@@ -976,15 +975,6 @@ final class AriaSDK {
                 return false
             }
             return true
-        }
-    }
-
-    @MainActor
-    enum Window {
-        static func execute(_ name: String, _ arg: AnyJSON?, in browser: BrowserState) -> Bool {
-            // Aria follows the system's appearance and accent color, so this no longer does anything.
-            // It's still accepted so add-ons written for older versions don't fail.
-            name == "setAccent"
         }
     }
 

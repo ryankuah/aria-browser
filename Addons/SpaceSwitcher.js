@@ -3,12 +3,12 @@
 
 /** @type {ActionFunction} */
 const refresh = aria => {
-  aria.services.request("spaces", "state", null, "spaces");
-  aria.services.request("spaces", "contributions", "templates", "templates");
+  aria.service("spaces").state(null, "spaces");
+  aria.service("spaces").contributions("templates", "templates");
 };
 
 /** @param {string} method @param {JSONData} value */
-const change = (method, value) => sdk.services.request("spaces", method, value, "spaces");
+const change = (method, value) => sdk.service("spaces")[method](value, "spaces");
 
 export default defineComponent({
   name: "SpaceSwitcher",
@@ -45,7 +45,7 @@ export default defineComponent({
           onKey: { escape: sdk.components.close() },
           onSubmit(aria, _state, _local, value) {
             if (typeof value === "string" && value.trim()) {
-              aria.services.request("spaces", "create", { name: value }, "spaces");
+              aria.service("spaces").create({ name: value }, "spaces");
               aria.set("draft", "");
             }
           },

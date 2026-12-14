@@ -41,7 +41,7 @@ const TARGET_PROPS = {
 };
 
 const TAB_ID = {
-  tabId: { type: "string", description: "The tab to use, from list_tabs. Defaults to the active tab of the front window." },
+  pageId: { type: "string", description: "The tab to use, from list_tabs. Defaults to the active tab of the front window." },
 };
 
 /** @param {string} value */
@@ -92,51 +92,51 @@ const TOOLS = {
     description: "Loads an address (or a search) in a tab and waits for it to load.",
     input: { url: { type: "string", description: "An http(s) address, a domain, or search words." }, ...TAB_ID },
     required: ["url"],
-    async run({ url, tabId }, browser) {
-      return text(describeTab(await browser.navigate({ url, tabId })));
+    async run({ url, pageId }, browser) {
+      return text(describeTab(await browser.navigate({ url, pageId })));
     },
   },
 
   go_back: {
     description: "Goes back one page in a tab's history.",
     input: { ...TAB_ID },
-    async run({ tabId }, browser) {
-      return text(describeTab(await browser.back({ tabId })));
+    async run({ pageId }, browser) {
+      return text(describeTab(await browser.back({ pageId })));
     },
   },
 
   go_forward: {
     description: "Goes forward one page in a tab's history.",
     input: { ...TAB_ID },
-    async run({ tabId }, browser) {
-      return text(describeTab(await browser.forward({ tabId })));
+    async run({ pageId }, browser) {
+      return text(describeTab(await browser.forward({ pageId })));
     },
   },
 
   reload: {
     description: "Reloads a tab and waits for it to load.",
     input: { ...TAB_ID },
-    async run({ tabId }, browser) {
-      return text(describeTab(await browser.reload({ tabId })));
+    async run({ pageId }, browser) {
+      return text(describeTab(await browser.reload({ pageId })));
     },
   },
 
   select_tab: {
     description: "Makes a tab the active tab of its window.",
-    input: { tabId: TAB_ID.tabId },
-    required: ["tabId"],
-    async run({ tabId }, browser) {
-      return text(describeTab(await browser.select({ tabId })));
+    input: { pageId: TAB_ID.pageId },
+    required: ["pageId"],
+    async run({ pageId }, browser) {
+      return text(describeTab(await browser.select({ pageId })));
     },
   },
 
   close_tab: {
     description: "Closes a tab.",
-    input: { tabId: TAB_ID.tabId },
-    required: ["tabId"],
-    async run({ tabId }, browser) {
-      await browser.close({ tabId });
-      return text(`Closed ${tabId}.`);
+    input: { pageId: TAB_ID.pageId },
+    required: ["pageId"],
+    async run({ pageId }, browser) {
+      await browser.close({ pageId });
+      return text(`Closed ${pageId}.`);
     },
   },
 
@@ -148,9 +148,9 @@ const TOOLS = {
       selector: { type: "string", description: "Read only the first element matching this CSS selector." },
       maxLength: { type: "number", description: "The most characters of text to return. Defaults to 20000." },
     },
-    async run({ tabId, selector, maxLength }, browser) {
+    async run({ pageId, selector, maxLength }, browser) {
       const page = await browser.eval({
-        tabId,
+        pageId,
         args: { selector: selector || "", maxLength: Number(maxLength) || 20000 },
         code: `
           const root = selector ? document.querySelector(selector) : document.body;
@@ -171,9 +171,9 @@ const TOOLS = {
       ...TAB_ID,
       limit: { type: "number", description: "The most elements to list. Defaults to 250." },
     },
-    async run({ tabId, limit }, browser) {
+    async run({ pageId, limit }, browser) {
       const result = await browser.eval({
-        tabId,
+        pageId,
         args: { limit: Number(limit) || 250 },
         code: `
           const refs = new Map();
@@ -245,9 +245,9 @@ const TOOLS = {
   click: {
     description: "Clicks an element, then waits briefly in case it starts loading a page.",
     input: { ...TARGET_PROPS, ...TAB_ID },
-    async run({ ref, selector, tabId }, browser) {
+    async run({ ref, selector, pageId }, browser) {
       const clicked = await browser.eval({
-        tabId,
+        pageId,
         args: { ref: ref || "", selector: selector || "" },
         code: FIND_ELEMENT + `
           el.scrollIntoView({ block: "center", inline: "center" });
@@ -262,7 +262,7 @@ const TOOLS = {
           return (el.innerText || el.getAttribute("aria-label") || el.tagName).replace(/\\s+/g, " ").trim().slice(0, 80);
         `,
       });
-      const tab = await browser.waitForLoad({ tabId, timeoutMs: 15000 });
+      const tab = await browser.waitForLoad({ pageId, timeoutMs: 15000 });
       return text(`Clicked ${JSON.stringify(clicked)}.\n${describeTab(tab)}`);
     },
   },
@@ -277,9 +277,9 @@ const TOOLS = {
       ...TAB_ID,
     },
     required: ["text"],
-    async run({ ref, selector, text: value, append, submit, tabId }, browser) {
+    async run({ ref, selector, text: value, append, submit, pageId }, browser) {
       await browser.eval({
-        tabId,
+        pageId,
         args: { ref: ref || "", selector: selector || "", value: String(value ?? ""), append: !!append, submit: !!submit },
         code: FIND_ELEMENT + `
           el.scrollIntoView({ block: "center" });
@@ -309,7 +309,7 @@ const TOOLS = {
         `,
       });
       if (!submit) return text("Typed.");
-      const tab = await browser.waitForLoad({ tabId, timeoutMs: 15000 });
+      const tab = await browser.waitForLoad({ pageId, timeoutMs: 15000 });
       return text(`Typed and submitted.\n${describeTab(tab)}`);
     },
   },
@@ -318,9 +318,9 @@ const TOOLS = {
     description: "Chooses an option in a <select> menu, by its visible text or value.",
     input: { ...TARGET_PROPS, option: { type: "string", description: "The option's text or value." }, ...TAB_ID },
     required: ["option"],
-    async run({ ref, selector, option, tabId }, browser) {
+    async run({ ref, selector, option, pageId }, browser) {
       const chosen = await browser.eval({
-        tabId,
+        pageId,
         args: { ref: ref || "", selector: selector || "", option: String(option) },
         code: FIND_ELEMENT + `
           if (!(el instanceof HTMLSelectElement)) throw new Error("That element isn't a menu (<select>).");
@@ -343,9 +343,9 @@ const TOOLS = {
       ...TARGET_PROPS,
       ...TAB_ID,
     },
-    async run({ direction, ref, selector, tabId }, browser) {
+    async run({ direction, ref, selector, pageId }, browser) {
       const position = await browser.eval({
-        tabId,
+        pageId,
         args: { direction: direction || "down", ref: ref || "", selector: selector || "" },
         code: `
           if (ref || selector) {
@@ -373,10 +373,10 @@ const TOOLS = {
       timeoutMs: { type: "number", description: "How long to wait. Defaults to 10000." },
       ...TAB_ID,
     },
-    async run({ text: wanted, selector, timeoutMs, tabId }, browser) {
+    async run({ text: wanted, selector, timeoutMs, pageId }, browser) {
       const timeout = Math.min(Number(timeoutMs) || 10000, 60000);
       const found = await browser.eval({
-        tabId,
+        pageId,
         timeoutMs: timeout + 2000,
         args: { wanted: wanted || "", selector: selector || "", timeout },
         code: `
@@ -402,8 +402,8 @@ const TOOLS = {
       ...TAB_ID,
     },
     required: ["code"],
-    async run({ code, world, tabId }, browser) {
-      const value = await browser.eval({ tabId, code: String(code), world: world === "page" ? "page" : "isolated", timeoutMs: 30000 });
+    async run({ code, world, pageId }, browser) {
+      const value = await browser.eval({ pageId, code: String(code), world: world === "page" ? "page" : "isolated", timeoutMs: 30000 });
       return value === null || value === undefined ? text("(no value returned)") : json(value);
     },
   },
@@ -415,8 +415,8 @@ const TOOLS = {
       ...TAB_ID,
       maxWidth: { type: "number", description: "Scale the image down to this width in pixels. Defaults to 1280." },
     },
-    async run({ tabId, maxWidth }, browser) {
-      const shot = await browser.screenshot({ tabId, maxWidth: Number(maxWidth) || 1280 });
+    async run({ pageId, maxWidth }, browser) {
+      const shot = await browser.screenshot({ pageId, maxWidth: Number(maxWidth) || 1280 });
       return { content: [{ type: "image", data: shot.data, mimeType: shot.mimeType }] };
     },
   },
@@ -429,8 +429,8 @@ const TOOLS = {
       limit: { type: "number", description: "How many to return. Defaults to 50." },
       ...TAB_ID,
     },
-    async run({ level, limit, tabId }, browser) {
-      const messages = await browser.console({ level, limit: Number(limit) || 50, tabId });
+    async run({ level, limit, pageId }, browser) {
+      const messages = await browser.console({ level, limit: Number(limit) || 50, pageId });
       if (messages.length === 0) return text("No console messages.");
       return text(messages.map((m) => `[${m.level}] ${m.message}${m.url ? `  (${m.url})` : ""}`).join("\n"));
     },
@@ -468,11 +468,17 @@ export default defineAddon({
   title: "Claude Code",
   icon: "terminal",
   summary: "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots.",
+  provides: { agentConnection: "1.0.0" },
+  contracts: { agentConnection: {
+    schema: "agent-connection/1", initial: {}, actions: [],
+    packageQueries: ["configuration"], packageActions: ["rotateToken"],
+  } },
   permissions: ["browser", `serve:${PORT}`, "sqlite"],
 
   async setup({ kernel }) {
     const browser = kernel.browser;
-    const db = await kernel.sqlite.open("browser");
+    const db = await kernel.sqlite.open("connection");
+    await db.exec("CREATE TABLE IF NOT EXISTS addon_kv(namespace TEXT,key TEXT,value TEXT,updated_at REAL,PRIMARY KEY(namespace,key))", []);
 
     /** @param {string} key */
     const kvGet = async (key) => {
@@ -600,6 +606,13 @@ export default defineAddon({
     }
 
     return {
+      agentConnection: {
+        async configuration() { return { server: await kvGet("server"), token: await token() }; },
+        async rotateToken() {
+          await kvSet("token", (kernel.uuid() + kernel.uuid()).replace(/-/g, ""));
+          return { server: await kvGet("server"), token: await token() };
+        },
+      },
       async teardown() {
         server?.close();
         await kvSet("server", { url, status: "stopped", error: null, since: kernel.now() });

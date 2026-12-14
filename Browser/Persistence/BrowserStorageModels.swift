@@ -197,26 +197,3 @@ enum BrowserDatabaseError: LocalizedError {
         }
     }
 }
-
-struct CredentialImport: Identifiable, Equatable, Sendable {
-    let id: Int64
-    let collection: String
-    let row: AnyJSON?
-    var site: String? {
-        if collection == "sealed_passkeys" {
-            guard let rp = row?["rpId"]?.string, !rp.isEmpty, URL(string: "https://" + rp)?.host == rp else { return nil }
-            return rp
-        }
-        guard let text = row?["origin"]?.string, let url = URL(string: text),
-              StoredLoginCredential.normalizedOrigin(for: url) == text else { return nil }
-        return text
-    }
-    var account: String { row?["username"]?.string ?? row?["userName"]?.string ?? "" }
-    var kind: String {
-        switch collection {
-        case "sealed_logins": "Password"
-        case "sealed_passkeys": "Passkey"
-        default: "Never save"
-        }
-    }
-}

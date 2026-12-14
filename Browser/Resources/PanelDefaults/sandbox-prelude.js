@@ -46,8 +46,13 @@ const codeString = (code) =>
 
 const makeSDK = (emit) =>
   Object.freeze({
-    services: Object.freeze({
-      request: (contract, method, payload, key) => emit("command", "requestService", { contract, method, payload, key }),
+    // UI calls produce actions. Replies land in the instance-local key.
+    service: (contract) => new Proxy(Object.create(null), {
+      get(_target, method) {
+        if (typeof method !== "string" || method === "then") return undefined;
+        return (payload = null, key = contract) =>
+          emit("command", "requestService", { contract, method, payload, key });
+      },
     }),
     pages: Object.freeze({
       focus: (id) => emit("command", "focusPage", String(id)),
@@ -212,17 +217,6 @@ const makeSDK = (emit) =>
     }),
     window: Object.freeze({
       customize: () => emit("command", "customize"),
-      // No longer has an effect: Aria follows the system's appearance. Kept so older add-ons don't fail.
-      setAccent: (hex, pageId) =>
-        emit(
-          "command",
-          "setAccent",
-          pageId == null
-            ? hex == null
-              ? null
-              : String(hex)
-            : { color: hex == null ? null : String(hex), pageId: String(pageId) }
-        ),
     }),
     components: Object.freeze({
       open: (name) => emit("open", name),
@@ -561,7 +555,7 @@ function tree(node, fns) {
 
 function render(spec, data, fns) {
   if (typeof spec.render !== "function") {
-    if (spec.opensAs === "none" || typeof spec.items === "function") return null;
+    if (spec.application || spec.opensAs === "none" || typeof spec.items === "function") return null;
     throw Error("render must be a function.");
   }
   return tree(spec.render(Object.freeze({ ...data.props }), data.state, data.local), fns);

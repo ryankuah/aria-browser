@@ -2,7 +2,7 @@
 /// <reference path="../aria.d.ts" />
 
 // Any service implementing this read contract can supply rows. No access to its backing store.
-const reload = sdk.services.request("shelf", "state", null, "shelf");
+const reload = sdk.service("shelf").state(null, "shelf");
 export default defineComponent({
   name: "ShelfMatches",
   title: "Reading list suggestions",

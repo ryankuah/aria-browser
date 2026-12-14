@@ -253,7 +253,7 @@ export default defineAddon({
       summary: "It hangs under the field being typed in. Double-click a row to move its parts.",
     },
   },
-  permissions: [],
+  permissions: ["site-script:autofillDetector"],
 
   async setup() {
     return {

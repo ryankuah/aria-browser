@@ -409,7 +409,7 @@ type Command =
   | "openDownload" | "revealDownload" | "cancelDownload" | "retryDownload" | "copyDownloadPath" | "copyDownloadSource"
   | "openDownloadsFolder" | "showNotice" | "dismissNotice" | "respondNotice" | "setNoticeField" | "clearNotices" | "refreshHistory"
   | "setBezelStyle" | "setSearchEngine" | "makeDefaultBrowser"
-  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "setAccent" | "console" | "editAddress"
+  | "clearConsole" | "copyConsole" | "history" | "settings" | "customize" | "console" | "editAddress"
   | "typeAddress" | "submitAddress" | "blurAddress" | "endAddress" | "downloads"
   | "moveSelection" | "chooseSelection" | "listKey" | "setInput" | "blurInput";
 
@@ -598,9 +598,7 @@ interface ClipboardAPI<R> {
 
 interface WindowAPI<R> {
   customize(): R;
-  /** Sets the window accent color (`#RRGGBB`), or `null` to reset. Pass `pageId` to scope to one tab. */
-  /** @deprecated Has no effect. Aria follows the system's light or dark mode and accent color. */
-  setAccent(hex: string | null, pageId?: string): R;
+
 }
 
 /**
@@ -656,7 +654,8 @@ interface InputsAPI<R> {
 /** Structured SDK exposing browser capabilities to add-ons. */
 interface AriaSDK<R> {
   /** The service response replaces local[key]. Automatic requests can read state, describe, metadata and contributions. Actions need user input. */
-  readonly services: { request(contract: string, method: string, payload: JSONData, key: string): R };
+  /** Versioned contract proxy. Replies are written to local[key], defaulting to the contract name. */
+  service(contract: string): Record<string, (payload?: JSONData, key?: string) => R>;
   readonly pages: {
     focus(id: string): R;
     open(url: string, background?: boolean, metadata?: JSONData): R;
@@ -983,6 +982,8 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   templates?: Record<string, JSONData>;
   /** Public service contracts, e.g. { "ui.reading": "^1" }. */
   services?: Record<string, string>;
+  /** Self-contained HTML for a page or a placed view. Only its package's declared managed contract is exposed. */
+  application?: { html: string; contract: string };
   /** An editable Panel subtree available to drag into the layout editor. */
   blueprint?: JSONData;
   /** Starting layout. A Panel or WebView may name a child slot with a "slot" property. */
@@ -1374,7 +1375,7 @@ interface KernelBrowserPage {
 
 interface KernelBrowserTarget {
   /** A tab id from `pages()`. Defaults to the active tab of the front window. */
-  tabId?: string;
+  pageId?: string;
 }
 
 interface KernelBrowserWait extends KernelBrowserTarget {
@@ -1394,8 +1395,8 @@ interface KernelBrowser {
   back(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
   forward(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
   reload(options?: KernelBrowserWait): Promise<KernelBrowserPage>;
-  select(options: { tabId: string }): Promise<KernelBrowserPage>;
-  close(options: { tabId: string }): Promise<boolean>;
+  select(options: { pageId: string }): Promise<KernelBrowserPage>;
+  close(options: { pageId: string }): Promise<boolean>;
   /** Resolves once the tab isn't loading (after a short grace period for a load that hasn't started). */
   waitForLoad(options?: KernelBrowserTarget & { timeoutMs?: number }): Promise<KernelBrowserPage>;
   /**
@@ -1537,6 +1538,8 @@ interface ServiceDeclaration {
   schema: string;
   initial: Record<string, JSONData>;
   actions: readonly string[];
+  packageQueries?: readonly string[];
+  packageActions?: readonly string[];
   events?: readonly string[];
   hooks?: readonly string[];
   metadata?: boolean;
@@ -1576,6 +1579,8 @@ interface AddonSpec {
   /** Optional contracts injected as `null` when unavailable. */
   readonly optionalRequires?: Readonly<Record<string, string>>;
   /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"browser"`, `"serve:<port>"`, `"events"`, or `"net:<host-pattern>"`. */
+  /** read:browser.history, read:browser.bookmarks, read:browser.downloads, read:browser.settings
+   * and read:browser.profiles grant the named section without granting page automation. */
   readonly permissions?: readonly string[];
   /** Page overlay anchors registered by this add-on for discovery in the Layout Editor. */
   readonly anchors?: Readonly<Record<string, AddonAnchorSpec>>;

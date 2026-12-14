@@ -120,7 +120,9 @@ private struct BrowserCommands: Commands {
         let panelAvailable = !requiresPanel || store.canAnswer(name)
         let queryAvailable = !requiresFindQuery || browserCommandActions?.hasFindQuery == true
         let available = panelAvailable && queryAvailable
-        let shortcut = available ? (componentShortcut ?? keybinds.shortcut(for: name))?.menuShortcut : nil
+        let recovery = store.recoveryBindings.first(where: { $0.command == name })?.shortcut
+        let resolved = name == "settings" ? KeyShortcut("cmd+,") : componentShortcut ?? keybinds.shortcut(for: name) ?? recovery
+        let shortcut = available ? resolved?.menuShortcut : nil
         return Button(label) { browserCommandActions?.run(name) }
             .keyboardShortcut(shortcut)
             .disabled(browserCommandActions == nil || !available)

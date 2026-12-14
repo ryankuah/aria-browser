@@ -118,7 +118,7 @@ final class KernelBrowserBridge {
 
         case "console":
             let browser: BrowserState
-            if args["tabId"]?.string != nil {
+            if args["pageId"]?.string != nil {
                 browser = try resolve(args).browser
             } else {
                 browser = try frontBrowser()
@@ -168,9 +168,9 @@ final class KernelBrowserBridge {
         return front
     }
 
-    /// The tab named by `args.tabId`, or the front window's active tab.
+    /// The tab named by `args.pageId`, or the front window's active tab.
     private func resolve(_ args: AnyJSON, requireID: Bool = false) throws -> (browser: BrowserState, tab: BrowserPage) {
-        if let raw = args["tabId"]?.string, !raw.isEmpty {
+        if let raw = args["pageId"]?.string, !raw.isEmpty {
             guard let id = UUID(uuidString: raw) else { throw BridgeError.unknownPage(raw) }
             for window in windows() {
                 if let tab = window.browser.pages.open.first(where: { $0.id == id }) {

@@ -10,6 +10,6 @@ Installed copies of Aria download the files in this folder when someone picks a 
 
 After changing a package or feature declaration, run `node scripts/addon-catalog.mjs build`, then `verify`, and commit the regenerated catalog and app snapshot along with your changes. See [the add-on architecture](../docs/addon-architecture.md).
 
-Every add-on is optional. The basic controls (Button, Text, Field, Picker and Divider) are drawn natively by the app, so a profile with no add-ons still has a working window. A file here named after one of them replaces it.
+The catalog marks Web Pages with `requiredForSetup` so each downloaded layout has a working page. Skip Setup opens the native address field and page without downloading any add-ons. The basic controls (Button, Text, Field, Picker and Divider) are drawn natively by the app, so a profile with no add-ons still has a working window. A file here named after one of them replaces it.
 
 The catalog lists shell files and feature groups separately. One feature can install several independent components and services. The browser can also load a local package from an explicit manifest. See [building an add-on](../docs/composition.md) for working examples and [development](../docs/development.md) for running unpublished builds.

@@ -1,0 +1,4 @@
+{
+  "schema": 3, "id": "vault-launcher", "version": "1.0.0",
+  "title": "Vault launcher", "files": ["VaultLauncher.js", "VaultButton.js"]
+}

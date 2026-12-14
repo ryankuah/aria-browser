@@ -215,6 +215,21 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         loadPersistedState()
     }
 
+    // Freeze outgoing policy while its profile still owns the active packages.
+    private var leavingProfile: (id: String, snapshot: WindowSnapshot?)?
+
+    func prepareForProfileChange() {
+        guard leavingProfile == nil else { return }
+        sessionPersistenceTask?.cancel()
+        leavingProfile = (activeProfileID, capturesSession ? sessionSnapshot() : nil)
+    }
+
+    private var capturesSession: Bool {
+        hasLoadedStartupData && behavior.components.contains { component in
+            component.hooks.contains { $0.hook == "session.capture" && $0.value == "allow" }
+        }
+    }
+
     func switchProfile(to profile: BrowserProfile) {
         _ = performProfileSwitch(to: profile)
     }
@@ -293,7 +308,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         sessionPersistenceTask?.cancel()
         sessionPersistenceTask = nil
         let store = persistence
-        let snapshot = hasLoadedStartupData ? sessionSnapshot() : nil
+        let snapshot = capturesSession ? sessionSnapshot() : nil
         Task {
             if let snapshot {
                 await store.saveSession(snapshot, sessionID: BrowserDatabase.defaultSessionID, replacing: previous)
@@ -317,7 +332,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         sessionPersistenceTask = nil
         let outgoingPersistence = persistence
         let outgoingSessionID = windowSessionID
-        let outgoingSnapshot = hasLoadedStartupData ? sessionSnapshot() : nil
+        let outgoingSnapshot = leavingProfile?.id == activeProfileID
+            ? leavingProfile?.snapshot : (capturesSession ? sessionSnapshot() : nil)
+        leavingProfile = nil
         let cancelledAt = Date()
         var cancelledDownloads: [BrowserDownload] = []
         let activeIDs = activeDownloadIDs
@@ -552,7 +569,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         hidePageContentOverlays(pageID: id)
         let graph = behavior
         let next = pages.successor(after: index, graph: graph)
-        if pages.decision("page.remember", for: closingPage, graph: graph) != "skip" {
+        if pages.decision("page.remember", for: closingPage, graph: graph) == "allow" {
             rememberClosedPage(closingPage, position: index)
         }
         closingPage.prepareForClose()
@@ -926,9 +943,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
               !name.isEmpty else {
             return
         }
-        // Older copies of the PasswordManager component asked to save logins themselves; Aria does now.
-        if component == "PasswordManager" && name == "loginSubmitted" { return }
-
         let verifiedOrigin: String
         let verifiedHref: String
         let isMainFrame: Bool
@@ -1103,6 +1117,20 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
         openDownloadedFile(download)
         dismissToast(forDownloadID: id)
+    }
+
+    /// History may not have a visible UI. An on-demand reader must still see
+    /// the current native records, including recent visits made while hidden.
+    func prepareHistorySnapshot() async {
+        let generation = profileGeneration
+        for record in historyRecordTasksByPageID.values { await record.value }
+        guard generation == profileGeneration else { return }
+        if isHistoryDirty || historyVisits.isEmpty { refreshHistoryEntries() }
+        await historyRefreshTask?.value
+        if isHistoryDirty && generation == profileGeneration {
+            refreshHistoryEntries()
+            await historyRefreshTask?.value
+        }
     }
 
     func refreshHistoryEntries(limit: Int = 500) {
@@ -2037,7 +2065,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         passkeys = startupData.passkeys
         neverSaveOrigins = startupData.neverSaveOrigins
         applyStoredBrowserState(bookmarks: startupData.bookmarks, session: startupData.session, presentation: startupData.presentation)
-        if let presentation = startupData.presentation { pages.restore(presentation) }
+        if let presentation = startupData.presentation, behavior.choices["session.restore"] != nil { pages.restore(presentation) }
 
         isApplyingStoredState = false
         hasLoadedStartupData = true
@@ -2277,7 +2305,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
             let tags = Set(channels.compactMap { channel, source in
                 presentation?["metadata"]?[source]?[stored.id.uuidString] != nil ? channel : nil
             })
-            return graph.decide("session.restore", url: stored.url, workspace: workspace, tags: tags, focused: selected) != "skip"
+            return graph.decide("session.restore", url: stored.url, workspace: workspace, tags: tags, focused: selected) == "allow"
         }
             .sorted { $0.position < $1.position }
             .map { storedPage -> BrowserPage in
@@ -2979,7 +3007,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         let title = tab.displayTitle
         let pageID = tab.id
         historyURLByPageID[pageID] = urlString
-        guard pages.decision("history.record", for: tab, graph: behavior) != "skip" else { return }
+        guard pages.decision("history.record", for: tab, graph: behavior) == "allow" else { return }
         enqueueHistoryRecord(pageID: pageID, url: url, title: title)
     }
 
@@ -3100,20 +3128,20 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     }
 
     func persistSession() {
-        guard hasLoadedStartupData, !isApplyingStoredState else { return }
+        guard capturesSession, leavingProfile == nil, !isApplyingStoredState else { return }
         let generation = profileGeneration
         let sessionID = windowSessionID
         sessionPersistenceTask?.cancel()
         sessionPersistenceTask = Task { [weak self, persistence] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled, let self, self.profileGeneration == generation,
-                  self.windowSessionID == sessionID else { return }
+                  self.windowSessionID == sessionID, self.capturesSession, self.leavingProfile == nil else { return }
             await persistence.saveSession(self.sessionSnapshot(), sessionID: sessionID)
         }
     }
 
     func flushSession() async {
-        guard hasLoadedStartupData else { return }
+        guard capturesSession, leavingProfile == nil else { return }
         sessionPersistenceTask?.cancel()
         let store = persistence
         await store.saveSession(sessionSnapshot(), sessionID: windowSessionID)
@@ -3121,7 +3149,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func sessionSnapshot() -> WindowSnapshot {
         let graph = behavior
-        let saved = pages.open.filter { pages.decision("session.capture", for: $0, graph: graph) != "skip" }
+        let saved = pages.open.filter { pages.decision("session.capture", for: $0, graph: graph) == "allow" }
         let focused = saved.contains { $0.id == focusedPageID } ? focusedPageID : saved.first?.id
         let items = saved.enumerated().map { position, page in
             BrowserPageSnapshot(id: page.id, position: position, title: page.displayTitle,

@@ -4,13 +4,6 @@ import Security
 import CryptoKit
 import SQLite3
 
-/// Profile-scoped SQLite connection manager exposed to add-ons with `"sqlite"` permission.
-///
-/// - `open("browser")` opens the profile's `browser.sqlite` so storage add-ons can adopt
-///   existing tables (`history_visits`, `bookmarks`, `favicons`, `settings`, `addon_kv`) in place.
-/// - Any other name opens `<profile>/AddonData/<addonName>/<sanitized>.sqlite`.
-/// - Secret tables (`login_credentials`, `passkeys`, `password_never_save`) are strictly denied
-///   via `sqlite3_set_authorizer`, regardless of SQL statement shape.
 /// One open database. Its lock is held for every operation and for closing, so the connection is never
 /// freed while a query on an add-on's queue is still using it.
 private final class KernelSQLiteHandle: @unchecked Sendable {
@@ -37,13 +30,6 @@ private final class KernelSQLiteHandle: @unchecked Sendable {
 }
 
 final class KernelSQLiteStore: @unchecked Sendable {
-    private static let deniedSecretTables: Set<String> = [
-        "credential_import", "sessions",
-        "login_credentials",
-        "passkeys",
-        "password_never_save",
-    ]
-
     private static let allowedReadPragmas: Set<String> = [
         "table_info",
         "table_xinfo",
@@ -55,20 +41,17 @@ final class KernelSQLiteStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var profileDirectory: URL
-    private var browserDatabaseURL: URL
     private var handles: [String: KernelSQLiteHandle] = [:]
     private var nextHandleID: UInt64 = 0
 
-    init(profileDirectory: URL, browserDatabaseURL: URL) {
+    init(profileDirectory: URL) {
         self.profileDirectory = profileDirectory
-        self.browserDatabaseURL = browserDatabaseURL
     }
 
-    func updateProfile(directory: URL, browserDatabaseURL: URL) {
+    func updateProfile(directory: URL) {
         closeAll()
         lock.lock()
         self.profileDirectory = directory
-        self.browserDatabaseURL = browserDatabaseURL
         lock.unlock()
     }
 
@@ -82,14 +65,10 @@ final class KernelSQLiteStore: @unchecked Sendable {
         let targetURL: URL
         lock.lock()
         let currentProfileDir = profileDirectory
-        let currentBrowserDB = browserDatabaseURL
         lock.unlock()
 
-        if trimmed == "browser" {
-            // Ensure base schema & WAL mode exist before any add-on queries browser.sqlite.
-            try BrowserDatabase.open(at: currentBrowserDB).close()
-            targetURL = currentBrowserDB
-        } else {
+        guard trimmed != "browser" else { throw BrowserDatabaseError.sqliteFailure("Use a private package database.") }
+        do {
             let safeName = trimmed
                 .replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -124,7 +103,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
         }
 
         // Install strict authorizer AFTER pragma configuration.
-        sqlite3_set_authorizer(db, { browser, actionCode, arg1, arg2, dbName, _ in
+        sqlite3_set_authorizer(db, { _, actionCode, arg1, arg2, dbName, _ in
             if let dbName {
                 let dbString = String(cString: dbName).lowercased()
                 if !dbString.isEmpty && dbString != "main" && dbString != "temp" {
@@ -133,11 +112,6 @@ final class KernelSQLiteStore: @unchecked Sendable {
             }
             let target1 = arg1.map { String(cString: $0).lowercased() }
             let target2 = arg2.map { String(cString: $0).lowercased() }
-            func touchesSecretTable() -> Bool {
-                if let target1, KernelSQLiteStore.deniedSecretTables.contains(target1) { return true }
-                if let target2, KernelSQLiteStore.deniedSecretTables.contains(target2) { return true }
-                return false
-            }
             switch actionCode {
             case SQLITE_ATTACH, SQLITE_DETACH:
                 return SQLITE_DENY
@@ -151,13 +125,6 @@ final class KernelSQLiteStore: @unchecked Sendable {
                  SQLITE_CREATE_INDEX, SQLITE_DROP_INDEX, SQLITE_REINDEX,
                  SQLITE_CREATE_TRIGGER, SQLITE_DROP_TRIGGER,
                  SQLITE_CREATE_VIEW, SQLITE_DROP_VIEW:
-                if browser != nil, actionCode != SQLITE_READ {
-                    let tables = [target1, target2].compactMap { $0 }
-                    if tables.contains(where: { $0 != "addon_kv" && BrowserDatabase.sdkProtectedCoreTables.contains($0) }) { return SQLITE_DENY }
-                }
-                if browser != nil && touchesSecretTable() {
-                    return SQLITE_DENY
-                }
                 return SQLITE_OK
             case SQLITE_SELECT, SQLITE_FUNCTION, SQLITE_RECURSIVE,
                  SQLITE_TRANSACTION, SQLITE_SAVEPOINT,
@@ -169,7 +136,7 @@ final class KernelSQLiteStore: @unchecked Sendable {
             default:
                 return SQLITE_DENY
             }
-        }, trimmed == "browser" ? UnsafeMutableRawPointer(db) : nil)
+        }, nil)
 
         lock.lock()
         nextHandleID &+= 1

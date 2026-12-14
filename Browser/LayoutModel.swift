@@ -546,19 +546,8 @@ struct ListSettings: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let raw = try c.decodeIfPresent(String.self, forKey: .source) ?? ListSource.notices.rawValue
-        // Only the importer knows the names used by pre-provider documents.
-        if let name = ["suggestions": "Suggestions", "tabs": "PageTabs", "bookmarks": "SavedSites",
-                       "downloads": "DownloadShelf", "history": "VisitList", "profiles": "ProfileList"][raw] {
-            source = .component
-            provider = name
-        } else {
-            guard let parsed = ListSource(rawValue: raw) else {
-                throw DecodingError.dataCorruptedError(forKey: .source, in: c, debugDescription: "Unknown list source \(raw).")
-            }
-            source = parsed
-            provider = parsed == .component ? try c.decodeIfPresent(String.self, forKey: .provider) : nil
-        }
+        source = try c.decodeIfPresent(ListSource.self, forKey: .source) ?? .notices
+        provider = source == .component ? try c.decode(String.self, forKey: .provider) : nil
         knownKinds = try c.decodeIfPresent(Set<String>.self, forKey: .knownKinds) ?? []
         disabledProviders = try c.decodeIfPresent(Set<String>.self, forKey: .disabledProviders) ?? []
         inputs = try c.decodeIfPresent([String: String].self, forKey: .inputs) ?? [:]
@@ -699,6 +688,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
     var type: String
     var role: Role = .view
     var slot: String?
+    var componentRef: String?
     /// Where it sits in the window, or in the panel that holds it.
     var layout = Placement()
     /// A panel's look and what opens it.
@@ -741,7 +731,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 
     static func newID() -> String { UUID().uuidString.prefix(8).lowercased() }
 
-    private enum CodingKeys: String, CodingKey { case id, type, role, slot, title, layout, props, panel, list, item, section, children }
+    private enum CodingKeys: String, CodingKey { case id, type, role, slot, componentRef, title, layout, props, panel, list, item, section, children }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -749,6 +739,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
         type = try container.decode(String.self, forKey: .type)
         role = try container.decodeIfPresent(Role.self, forKey: .role) ?? .view
         slot = try container.decodeIfPresent(String.self, forKey: .slot)
+        componentRef = try container.decodeIfPresent(String.self, forKey: .componentRef)
         layout = try container.decodeIfPresent(Placement.self, forKey: .layout) ?? Placement()
         panel = try container.decodeIfPresent(PanelSettings.self, forKey: .panel)
         list = try container.decodeIfPresent(ListSettings.self, forKey: .list)
@@ -765,6 +756,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
         try container.encode(type, forKey: .type)
         if role != .view { try container.encode(role, forKey: .role) }
         try container.encodeIfPresent(slot, forKey: .slot)
+        try container.encodeIfPresent(componentRef, forKey: .componentRef)
         try container.encodeIfPresent(title, forKey: .title)
         if !layout.isEmpty { try container.encode(layout, forKey: .layout) }
         try container.encodeIfPresent(props, forKey: .props)
@@ -828,7 +820,7 @@ struct LayoutNode: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct LayoutDocument: Codable, Equatable, Sendable {
-    static let currentVersion = 18
+    static let currentVersion = 19
     static let webViewType = "WebView"
     static let trafficLightsType = "TrafficLights"
     static let panelType = "Panel"
@@ -920,45 +912,6 @@ struct LayoutDocument: Codable, Equatable, Sendable {
         return document
     }
 
-    static let importedCommands = ["newTab": "newPage", "closeTab": "closePage", "selectTab": "focusPage",
-        "reopenTab": "reopenPage", "moveTab": "movePage", "muteTab": "mutePage", "openTab": "openAddress",
-        "bookmarkTab": "saveBookmark", "unpinTab": "pins.release", "selectItem": "tabs.selectItem"]
-
-    /// The versions `migrated()` brings up to date.
-    static let migratableVersions: Set<Int> = [14, 15, 16, 17]
-
-    /// The layout in the current version's format, or nil when it's from a version Aria can't bring forward.
-    /// - v14 → v15: `list:suggestions` becomes the `Suggestions` component provider (`list:Suggestions`).
-    /// - v15 → v16: page overlays (autofill, video control) live directly inside `WebView.children` in
-    ///   `ui-config.json` with `PanelSettings.anchor`, eliminating the separate `page-content.json` file.
-    /// - v16 → v17: a clear panel's outline moves onto the list it holds. The list only grows as tall as
-    ///   its rows, so an outline on the panel drew the panel's whole frame around empty space.
-    func migrated(pageContent: LayoutDocument? = nil) -> LayoutDocument? {
-        guard version != Self.currentVersion else { return self }
-        guard Self.migratableVersions.contains(version) else { return nil }
-        var result = self
-        result.version = Self.currentVersion
-        for node in allNodes where node.props?["linked"]?.string == "list:suggestions" {
-            result.update(node.id) { $0.props?["linked"] = .string("list:Suggestions") }
-        }
-        for node in allNodes {
-            if let old = node.props?["action"]?.string, let action = Self.importedCommands[old] {
-                result.update(node.id) { $0.props?["action"] = .string(action) }
-            }
-        }
-        if version < 16, let web = result.webView, web.children.isEmpty {
-            let panels = PageContentLayout.normalizedPanels(from: pageContent?.root ?? PageContentLayout.defaultPanels)
-            result.update(web.id) { $0.children = panels }
-        }
-        for panel in allNodes where panel.panel?.background == "none" && panel.panel?.border == "outline" {
-            let shown = panel.children.filter { $0.role != .hover }
-            guard shown.count == 1, let list = shown.first?.list, list.background != "none", list.border == "none" else { continue }
-            result.update(panel.id) { $0.panel?.border = "none" }
-            result.update(shown[0].id) { $0.list?.border = "outline" }
-        }
-        return result
-    }
-
     var webViews: [LayoutNode] { allNodes.filter { $0.type == Self.webViewType } }
     /// The default docking anchor is independent of page focus.
     var webView: LayoutNode? { webViews.first { $0.props?["binding"]?.string == "workspace" } ?? webViews.first }
@@ -1006,6 +959,10 @@ struct LayoutDocument: Codable, Equatable, Sendable {
             return nil
         }
         return find(root)
+    }
+
+    func values(for node: LayoutNode, type: String? = nil) -> [String: JSONValue] {
+        props(of: type ?? node.type).merging(node.props ?? [:]) { _, instance in instance }
     }
 
     func props(of type: String) -> [String: JSONValue] { props[type] ?? [:] }
@@ -1238,6 +1195,12 @@ struct LayoutClipboardItem: Codable {
             guard ids[node.id] == nil else { return nil }
             ids[node.id] = LayoutNode.newID()
         }
+        // An input is private to the compound view when it contains both
+        // endpoints. A reference to an outside input deliberately stays shared.
+        let fields = Set(nodes.compactMap { $0.props?["input"]?.string })
+        let bindings = Set(nodes.flatMap { Array($0.list?.inputs.values ?? [:].values) })
+        let inputs = Dictionary(uniqueKeysWithValues: fields.intersection(bindings)
+            .subtracting(["address", "find", ""]).map { ($0, LayoutNode.newID()) })
         let sameProfile = self.profileID == profileID
         func duplicate(_ node: LayoutNode) -> LayoutNode? {
             if node.type == LayoutDocument.trafficLightsType && document.trafficLights != nil { return nil }
@@ -1246,6 +1209,11 @@ struct LayoutClipboardItem: Codable {
             copy.id = id
             copy.slot = nil
             if let link = node.props?["linked"]?.string, let target = ids[link] { copy.props?["linked"] = .string(target) }
+            if let key = node.props?["input"]?.string, let mapped = inputs[key] { copy.props?["input"] = .string(mapped) }
+            if var settings = copy.list {
+                settings.inputs = settings.inputs.mapValues { inputs[$0] ?? $0 }
+                copy.list = settings
+            }
             if let owner = node.triggerOwnerID {
                 if let newOwner = ids[owner] { copy.type = LayoutDocument.panelName(newOwner) }
                 else if !sameProfile || document.node(owner)?.isPanel != true { return nil }

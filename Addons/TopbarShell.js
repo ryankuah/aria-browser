@@ -11,12 +11,11 @@ export default defineComponent({
   shell: {
     "id": "topbar",
     "features": {
+      "pages": ["web"],
       "tabs": ["tabs", "new-tab", "menu-new-tab", "menu-reopen"],
       "bookmarks": ["bookmarks", "bookmark-btn"],
       "history": ["history", "menu-history"],
       "downloads": ["downloads-btn", "downloads-panel", "menu-downloads"],
-      "passwords": ["autofill"],
-      "video": ["video"],
       "suggestions": ["suggestions-panel"],
       "console": ["menu-console"],
     },
@@ -36,7 +35,7 @@ export default defineComponent({
     "root": [
       {
         "id": "web",
-        "type": "WebView",
+        "type": "WebPages",
         "layout": {"left": 0, "top": 116, "right": 0, "bottom": 0},
         "children": [],
         "slot": "page.overlays",

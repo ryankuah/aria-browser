@@ -24,7 +24,7 @@ enum BrowserSecretBox {
     }
 
     /// Named after the app, so a test copy with its own bundle id never touches the real app's key.
-    private static let service = (Bundle.main.bundleIdentifier ?? "com.ryankuah.browser") + ".secrets"
+    private static let service = (Bundle.main.bundleIdentifier ?? "com.ryankuah.browser") + ".v3.secrets"
     private static let keys = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
 
     static func seal(_ plaintext: Data, profileID: String) throws -> Data {
@@ -56,7 +56,7 @@ enum BrowserSecretBox {
     /// An add-on key cannot open a native credential or another package's ciphertext.
     static func addonKey(profileID: String, owner: String) throws -> SymmetricKey {
         HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: try keyData(for: profileID)),
-                               info: Data(("aria.addon.v2/" + owner).utf8), outputByteCount: 32)
+                               info: Data(("aria.addon.v3/" + owner).utf8), outputByteCount: 32)
     }
 
     /// Forgets a deleted profile's key, which makes anything left in its database unreadable.

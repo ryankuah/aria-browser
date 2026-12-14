@@ -140,8 +140,11 @@ final class PageContentMessageHandler: NSObject, WKScriptMessageHandlerWithReply
         }
         if message.name == PageContentScripts.passkeyHandlerName {
             browser.handlePasskeyMessage(type, body, frame: message.frameInfo, tab: tab, reply: replyHandler)
-        } else {
+        } else if let detector = PageContentScripts.Detector.allCases.first(where: { $0.world.name == message.world.name }),
+                  detector.installed, detector.accepts(type) {
             browser.handlePageContentMessage(type, body, frame: message.frameInfo, tab: tab, reply: replyHandler)
+        } else {
+            replyHandler(nil, nil)
         }
     }
 }
@@ -180,7 +183,9 @@ extension BrowserState {
         }
         let update = PageContentScripts.liveUpdate(settings)
         for tab in pages.open {
-            tab.webView.evaluateJavaScript(update, in: nil, in: PageContentScripts.world) { _ in }
+            for detector in PageContentScripts.Detector.allCases where detector.installed {
+                tab.webView.evaluateJavaScript(update, in: nil, in: detector.world) { _ in }
+            }
         }
     }
 
@@ -417,7 +422,7 @@ extension BrowserState {
         guard let overlay = videoOverlay,
               ["slower", "faster", "toggle", "pip", "back", "forward"].contains(action) else { return }
         callPageContent("return globalThis.__ariaVideo ? __ariaVideo.command(id, action) : null",
-                        ["id": overlay.videoID, "action": action], token: overlay.token, pageID: overlay.pageID) { [weak self] result in
+                        ["id": overlay.videoID, "action": action], token: overlay.token, pageID: overlay.pageID, detector: .video) { [weak self] result in
             guard let self, let state = result as? [String: Any], self.videoOverlay?.token == overlay.token,
                   self.videoOverlay?.videoID == overlay.videoID else { return }
             if let speed = state["speed"] as? Double { self.videoOverlay?.speed = speed }
@@ -426,12 +431,12 @@ extension BrowserState {
 
     /// Runs `body` in the page content world of the frame that sent `token`.
     private func callPageContent(_ body: String, _ arguments: [String: Any], token: String, pageID: BrowserPage.ID,
-                                 completion: (@MainActor (Any?) -> Void)? = nil) {
-        guard let tab = pages.open.first(where: { $0.id == pageID }), let frame = pageContentRuntime.frames[token] else { return }
+                                 detector: PageContentScripts.Detector = .field, completion: (@MainActor (Any?) -> Void)? = nil) {
+        guard detector.installed, let tab = pages.open.first(where: { $0.id == pageID }), let frame = pageContentRuntime.frames[token] else { return }
         var args = arguments
         args["frameToken"] = token
         let script = "if (globalThis.__ariaFrame?.token !== frameToken) return;\n" + body
-        tab.webView.callAsyncJavaScript(script, arguments: args, in: frame, in: PageContentScripts.world) { result in
+        tab.webView.callAsyncJavaScript(script, arguments: args, in: frame, in: detector.world) { result in
             let value = try? result.get()
             MainActor.assumeIsolated { completion?(value) }
         }

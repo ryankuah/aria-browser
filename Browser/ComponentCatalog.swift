@@ -50,7 +50,7 @@ enum ActionOrigin: Equatable, Sendable {
 
 /// Browser events a component can answer in its file's `on`.
 enum ComponentEvent {
-    /// The active tab committed a navigation to another page. The event is `{ url, tabId }`.
+    /// The active tab committed a navigation to another page. The event is `{ url, pageId }`.
     static let pageChanged = "pageChanged"
     /// Another tab became the active one. The event is `{ pageId }`.
     static let pageFocused = "pageFocused"
@@ -241,6 +241,8 @@ struct ComponentDefinition: Identifiable, Sendable {
     /// The component's file. Nil for what Aria draws itself: the WebView, the traffic lights and panels.
     var source: URL?
     var package: String?
+    var identity: PackageIdentity?
+    var application: ApplicationDocument?
     /// Set by the file's `alwaysOpen`. Without it, a component with no activators is always open.
     var alwaysOpenOverride: Bool?
     /// The parts of the browser state it reads, beyond the basics.
@@ -305,35 +307,14 @@ struct ComponentDefinition: Identifiable, Sendable {
     var isNative = false
     var id: String { type }
 
-    /// Whether a placement with `props` fulfills `role`, using declared `roles` (with legacy fallback for
-    /// older user-edited `Field.js` files that predate `roles`).
     func hasRole(_ role: String, props: [String: JSONValue]) -> Bool {
-        let resolved = resolved(props)
-        if !roles.isEmpty {
-            return roles.contains { $0.role == role && $0.matches(props: resolved) }
-        }
-        // Backwards compatibility for user-edited Field.js files that predate declarative `roles`.
-        if (baseType ?? type) == "Field" && (role == "address" || role == "find" || role == "input") {
-            return resolved["content"]?.string == role
-        }
-        return false
+        let values = resolved(props)
+        return roles.contains { $0.role == role && $0.matches(props: values) }
     }
 
-    /// Preview rules matching a placement's `props` (with legacy fallback for older `Field.js`/`Text.js`).
     func matchingPreviews(props: [String: JSONValue]) -> [ComponentPreviewRule] {
-        let resolved = resolved(props)
-        if !previews.isEmpty {
-            return previews.filter { $0.matches(props: resolved) }
-        }
-        let base = baseType ?? type
-        if base == "Text", resolved["content"]?.string == "zoom" {
-            return [ComponentPreviewRule(prop: "content", equals: "zoom", kind: "zoom", state: nil)]
-        }
-        if base == "Field", resolved["content"]?.string == "find" {
-            return [ComponentPreviewRule(prop: "content", equals: "find", kind: "find",
-                                         state: ["page": ["find": ["query": "", "matched": nil, "focus": 0]]])]
-        }
-        return []
+        let values = resolved(props)
+        return previews.filter { $0.matches(props: values) }
     }
 
     /// Drawn directly by the layout renderer rather than through a render, so it never waits for one.
@@ -360,7 +341,7 @@ struct ComponentDefinition: Identifiable, Sendable {
     /// The things the editor can place for this component.
     var placeableRoles: [LayoutNode.Role] {
         var roles: [LayoutNode.Role] = []
-        if opensAs == .placed { roles.append(.view) }
+        if opensAs == .placed || application != nil { roles.append(.view) }
         if activator(.hover) != nil { roles.append(.hover) }
         return roles
     }
@@ -792,6 +773,7 @@ enum ComponentCatalog {
         var paddingY: Double?
         var activate: [Activate]
         var props: [Prop]
+        var application: ApplicationDocument?
         var hasRender: Bool
         var accepts: String?
         var contributes: String?
@@ -888,7 +870,7 @@ enum ComponentCatalog {
             && (!(spec.pageScripts ?? []).isEmpty || !(spec.onPageEvent ?? [:]).isEmpty
                 || !(spec.keys ?? [:]).isEmpty || !(spec.handles ?? [:]).isEmpty || spec.provides != nil
                 || spec.hasWorkspace == true || spec.hasArrangement == true || spec.blueprint != nil || spec.shell != nil || spec.placements != nil || spec.linkRules != nil || spec.hooks != nil || spec.publishes != nil || !(spec.on ?? [:]).isEmpty)
-        guard spec.hasRender || hasBehaviorOnly else {
+        guard spec.application != nil || spec.hasRender || hasBehaviorOnly else {
             throw fail("give render, a function that returns pieces.")
         }
         if spec.route != nil && opensAs != .page {
@@ -963,7 +945,7 @@ enum ComponentCatalog {
                 throw fail("keys \"\(keys)\" needs modifiers and one key, like \"cmd+shift+d\".")
             }
             return KeyBinding(keys: keys, shortcut: shortcut, action: action)
-        }.filter { $0.action.kind != .command || !KeybindCommandOption.isRetired($0.action.target) }
+        }.filter { $0.action.kind != .command || !AriaSDK.Policy.protectedHostCommands.contains($0.action.target) }
         let pageScripts: [ComponentPageScript] = try (spec.pageScripts ?? []).enumerated().map { index, item in
             let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !code.isEmpty else {
@@ -1014,7 +996,18 @@ enum ComponentCatalog {
         definition.uses = uses
         for (contract, range) in spec.services ?? [:] {
             guard ServiceContract.validName(contract), !range.isEmpty else { throw fail("Declare a service name and version range.") }
+            if let native = ServiceContract.browser[contract], let section = native.section {
+                guard AddonSemver(native.version)?.satisfies(range) == true else { throw fail("Incompatible host contract.") }
+                definition.uses.insert(section)
+            }
             definition.services[contract] = range
+        }
+        if let app = spec.application {
+            guard !spec.hasRender, (opensAs == .page || opensAs == .placed),
+                  app.html.utf8.count <= 2_097_152, !app.html.isEmpty,
+                  !app.contract.hasPrefix("browser."), definition.services[app.contract] != nil
+            else { throw fail("Declare a self-contained document and its local service dependency.") }
+            definition.application = app
         }
         if spec.accepts != nil || spec.contributes != nil {
             guard spec.provides != nil, spec.accepts == nil || spec.contributes == nil,
@@ -1033,7 +1026,7 @@ enum ComponentCatalog {
             definition.isWorkspace = true
         }
         if let node = spec.blueprint {
-            guard node.isPanel, opensAs == .nowhere else { throw fail("A blueprint needs a panel root and opensAs none.") }
+            guard (node.isPanel || node.type == LayoutDocument.webViewType), opensAs == .nowhere else { throw fail("A blueprint needs a panel or page host root and opensAs none.") }
             try LayoutDocument(root: [node]).validate()
             definition.blueprint = node
         }
@@ -1169,8 +1162,7 @@ enum ComponentCatalog {
 
     /// One placement of an instanced component, as something with its own name: the component's
     /// definition, named "<type>#<id>" and titled after the placement.
-    static func instance(_ base: ComponentDefinition, node: LayoutNode) -> ComponentDefinition {
-        let props = node.props ?? [:]
+    static func instance(_ base: ComponentDefinition, node: LayoutNode, props: [String: JSONValue]) -> ComponentDefinition {
         let customIcon = props["icon"]?.string?.trimmingCharacters(in: .whitespaces)
         let matchingPreset = base.presets.first { preset in
             if let title = node.title, !title.isEmpty, preset.title == title { return true }
@@ -1184,6 +1176,9 @@ enum ComponentCatalog {
             group: matchingPreset?.group ?? base.group, props: base.props, activators: [], opensAs: .placed,
             width: matchingPreset?.width ?? base.width, height: matchingPreset?.height ?? base.height, source: base.source)
         definition.alwaysOpenOverride = base.alwaysOpenOverride
+        definition.application = base.application
+        definition.identity = base.identity
+        definition.package = base.package
         definition.uses = base.uses
         definition.services = base.services
         definition.on = base.on
