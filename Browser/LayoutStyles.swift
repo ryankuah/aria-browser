@@ -33,19 +33,20 @@ struct LayoutStyle: Codable, Identifiable, Equatable, Sendable {
     /// Feature id → ids of the template nodes that belong to it.
     var features: [String: [String]]
     var rules: [Rule]?
-    /// Setup recommends this style when every one of these features is chosen.
-    var recommendedWhen: [String]?
 
-    static let recovery = LayoutStyle(id: "minimal", title: "Minimal", summary: "Address field and page.",
-                                      icon: "macwindow", layout: "", highlights: [], features: [:])
-
-    /// The first style whose `recommendedWhen` the features satisfy, else the first style.
-    static func recommended(in styles: [LayoutStyle], for features: Set<String>) -> LayoutStyle? {
-        styles.first { style in
-            guard let wanted = style.recommendedWhen, !wanted.isEmpty else { return false }
-            return wanted.allSatisfy(features.contains)
-        } ?? styles.first
+    /// Placement hints for the setup illustration, available before installing the shell.
+    struct Preview: Codable, Equatable, Sendable {
+        enum Position: String, Codable { case leading, top, trailing }
+        var position: Position
+        var tabs: String?
+        var bookmarks: String?
+        var downloads: String?
     }
+    var preview: Preview?
+
+    static let recovery = LayoutStyle(id: "minimal", title: "Start from scratch",
+                                      summary: "Just a page and address field. Add and arrange controls yourself.",
+                                      icon: "macwindow", layout: "", highlights: [], features: [:])
 }
 
 enum LayoutComposer {

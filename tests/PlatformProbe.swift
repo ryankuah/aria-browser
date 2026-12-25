@@ -38,6 +38,10 @@ struct Probe {
 
     static func run() async throws {
         let store = LayoutStore.shared
+        if ProcessInfo.processInfo.environment["ARIA_FULLSCREEN_ONLY"] == "1" {
+            try await testVideoFullscreen()
+            return
+        }
         let catalog = AddonCatalogStore.shared
         if ProcessInfo.processInfo.environment["ARIA_CORE_ONLY"] != "1" {
             await catalog.refresh()
@@ -116,7 +120,7 @@ struct Probe {
         try doc.validate()
         let frames = WindowFrames(doc, in: bounds, hidden: []) { _ in .zero }
         let drawn = WindowSurfaces(document: doc, frames: frames, hidden: [], bounds: bounds, pages: browser.pages,
-                                   workspace:nil, fullscreen:false, internalPage:false)
+                                   workspace:nil, layoutEditorActive:false, internalPage:false)
         try check(drawn.previews["v1"] == browser.focusedPageID && drawn.visible.count == 2 &&
                   Set(drawn.visible).count == 2 && drawn.focusedHost == "v0", "duplicate live hosts \(drawn)")
         var fixed = doc
@@ -131,11 +135,11 @@ struct Probe {
         try check(pages.metadata["Action"] == nil, "clearing metadata")
         pages.workspace = "Example"
         let pinned = WindowSurfaces(document: fixed, frames: frames, hidden: [], bounds: bounds, pages: pages,
-                                    workspace: .single(focus), fullscreen: false, internalPage: false)
+                                    workspace: .single(focus), layoutEditorActive: false, internalPage: false)
         try check(pinned.focusedHost == "v1" && Set(pinned.visible).count == pinned.visible.count, "stolen explicit host")
         for id in ["v0","v1","v2"] { fixed.update(id) { $0.props = ["binding":.string(other.uuidString)] } }
         let spare = WindowSurfaces(document: fixed, frames: frames, hidden: [], bounds: bounds, pages: pages,
-                                   workspace:nil, fullscreen:false, internalPage:false)
+                                   workspace:nil, layoutEditorActive:false, internalPage:false)
         try check(spare.visible.contains(focus) && !spare.focusedFrame.isEmpty, "lost focus")
         var docked = doc
         docked.update("box") { $0.layout.left = 123 }
@@ -258,6 +262,27 @@ struct Probe {
             try check(AriaSDK.Policy.denialReason(action, origin: .lifecycle, callerComponent: "Box", callerUses: ["pages"]) != nil,
                       "unbounded lifecycle action")
         }
+        // Open detector permission & target action security boundary.
+        let customDetector = PageContentScripts.Detector(rawValue: "codeBlockDetector")
+        try check(AddonPermission(raw: "site-script:codeBlockDetector") == .detector(customDetector), "open detector permission")
+        try check(customDetector.accepts("target") && customDetector.accepts("targetHide") && !customDetector.accepts("autofill") && !customDetector.accepts("submitted"),
+                  "detector message trust boundary")
+        try check(AriaSDK.Policy.isAllowed("pageTargetAction", origin: .userAction)
+                  && !AriaSDK.Policy.isAllowed("pageTargetAction", origin: .userKey)
+                  && !AriaSDK.Policy.isAllowed("pageTargetAction", origin: .pageEvent)
+                  && AriaSDK.Policy.requiredSection(for: "pageTargetAction") == "page", "pageTargetAction policy")
+        let customAnchor = PanelSettings.PageAnchor.custom("code")
+        var customSettings = PanelSettings()
+        customSettings.title = "Code"
+        customSettings.anchor = customAnchor
+        customSettings.alwaysShowing = true
+        let customPanel = LayoutNode(id: "code-panel", type: "Panel", layout: Placement(left: 380, top: 68, width: 120, height: 32),
+                                     panel: customSettings)
+        let customPlaced = PageContentLayout.target(LayoutDocument(root: [customPanel]), anchor: customAnchor,
+                                                    target: CGRect(x: 40, y: 40, width: 400, height: 240), placement: .corner,
+                                                    page: CGRect(x: 0, y: 0, width: 800, height: 600), window: CGSize(width: 800, height: 600),
+                                                    natural: { _ in .zero })
+        try check(customPlaced != nil, "custom detector anchor placement")
         let runtime = ComponentRuntime()
         let early = runtime.beginRequest("Widget", key: "query")
         let latest = runtime.beginRequest("Widget", key: "query")
@@ -307,6 +332,16 @@ struct Probe {
         try check(!runtime.settled && runtime.items.isEmpty, "reset")
         await runtime.update(input)
         try await wait("render after reset") { runtime.items[instance] != nil }
+        // Dropping the offscreen sandbox host (as when WebKit terminates/reloads its WebContent process)
+        // must automatically reload the sandbox and resend the worker prelude instead of leaving lists empty.
+        _ = try await ScriptSandbox.shared.engine.evaluateJavaScript("delete globalThis.__ariaSandbox")
+        runtime.reset()
+        await runtime.update(input)
+        try await wait("render after dropped sandbox host") { runtime.items[instance] != nil && runtime.errors.isEmpty }
+        ScriptSandbox.shared.webViewWebContentProcessDidTerminate(ScriptSandbox.shared.engine)
+        runtime.reset()
+        await runtime.update(input)
+        try await wait("render after webContent termination") { runtime.items[instance] != nil && runtime.errors.isEmpty }
         let service = AddonRuntime.shared
         do {
             _ = try await service.callFromComponent("Feed", windowID: "w", profile: ProfileStore.shared.activeProfileID,
@@ -360,17 +395,57 @@ struct Probe {
     static func testCatalog(_ store: LayoutStore, _ browser: BrowserState) async throws {
         let catalog = AddonCatalogStore.shared.catalog!
         let features = catalog.features.map(\.id).filter { $0 != "claudeCode" }
-        try check(catalog.styles?.count ?? 0 >= 2, "no signed shells")
+        try check(catalog.styles?.map(\.id) == ["sidebar", "topbar"], "unexpected preset list")
+        try check(catalog.features.allSatisfy { !$0.usage(for: []).isEmpty }, "missing basic add-on usage")
+        let split = catalog.feature("split")!
+        try check(split.usage(for: ["tabs"]).count == split.usage(for: []).count + 1 &&
+                  split.usage(for: []).allSatisfy { $0.when == nil }, "conditional split gesture")
+        for horizontal in [true, false] {
+            let rects = [CGRect(x: 0, y: 0, width: 100, height: 40)]
+            func drop(_ p: CGFloat, targets: Set<Int> = [0]) -> ListDropTarget {
+                .resolve(CGPoint(x: horizontal ? p * 100 : 50, y: horizontal ? 20 : p * 40),
+                         rects: rects, horizontal: horizontal, targets: targets)
+            }
+            try check(drop(0.5) == .row(0) && drop(0.1) == .gap(0) && drop(0.9) == .gap(1) &&
+                      drop(0.4, targets: []) == .gap(0), "drop zones on row or column")
+        }
+        print("✓ conditional usage and horizontal and vertical drop targets")
+        let recommended = catalog.features.filter { $0.recommended == true }.map(\.id)
+        let blank = LayoutStyle.recovery.id
+        try check(catalog.starterFeatureIDs(for: blank).isEmpty && catalog.starterFeatureIDs(for: "local").isEmpty,
+                  "scratch or local shell inherited recommendations")
+        let empty = try await store.applyFeatureSetup(features: [], styleID: blank)
+        await AddonRuntime.shared.waitUntilReady()
+        try check(empty.isEmpty && store.currentFeatures.isEmpty && store.document == .recovery &&
+                  store.userComponents.allSatisfy(\.isNative), "scratch installed a package or preset")
+        let sharedBlank = try SharedSetup.read(SharedSetup.export(from: store))
+        try check(sharedBlank.style == blank && sharedBlank.inventory.isEmpty, "blank setup needs a shell")
+        var custom = store.document
+        custom.update("location") { $0.layout.height = 31 }
+        try store.save(custom)
+        try await store.applyFeatureSetup(features: ["video", "tabs"], styleID: blank)
+        try check(store.document.pagePanels.count == 1 && store.document.node("location")?.layout.height == 31 &&
+                  store.definition(for: "PageTabs") != nil && store.document.node("tabs") == nil &&
+                  store.userComponents.allSatisfy { $0.shell == nil }, "custom setup replaced an edit or loaded a shell")
+        try await store.applyFeatureSetup(features: [], styleID: blank)
+        try check(store.document.pagePanels.isEmpty && store.document.node("location")?.layout.height == 31,
+                  "scratch reconfiguration left a disabled overlay or removed a manual edit")
+        print("✓ empty, editable and shareable scratch layout without a shell")
         try check(catalog.features.filter { $0.requiredForSetup == true }.map(\.id) == ["pages"],
                   "only Web Pages should be automatic")
         for style in catalog.styles ?? [] {
+            let starter = SetupSelection(catalog: catalog, initial: catalog.starterFeatureIDs(for: style.id))
+            try check(starter.enabled == ["organize", "address", "saved", "visits", "files", "signins", "identity"] &&
+                      starter.selected == Set(recommended).union(["pages"]), "preset default systems")
+            try await store.applyFeatureSetup(features: starter.selected.sorted(), styleID: style.id)
+            try check(store.document.node("tabs") != nil && store.document.node("bookmarks") != nil &&
+                      store.document.node("downloads-list") != nil, "preset missing default controls")
             let failures = try await store.applyFeatureSetup(features: [], styleID: style.id)
             await AddonRuntime.shared.waitUntilReady()
             try check(failures.isEmpty && store.currentFeatures == ["pages"] && store.document.webView != nil &&
                       store.definition(for: "WebPages") != nil && store.definition(for: "PageTabs") == nil,
                       "empty selection should install only Web Pages with \(style.id)")
         }
-        let recommended = catalog.features.filter { $0.recommended == true }.map(\.id)
         let install = try await store.applyFeatureSetup(features: recommended, styleID: "sidebar")
         await AddonRuntime.shared.waitUntilReady()
         let essentials = Set(store.userComponents.map(\.type))
@@ -394,7 +469,7 @@ struct Probe {
         for style in catalog.styles ?? [] {
             let failures = try await store.applyFeatureSetup(features: features, styleID: style.id)
             try check(failures.isEmpty && store.componentErrors.isEmpty, "\(failures) \(store.componentErrors)")
-            let layout = store.document
+            var layout = store.document
             try layout.validate()
             if style.id == "sidebar" {
                 try check(Set(layout.allNodes.compactMap(\.slot)).isSuperset(of: ["sidebar.header", "sidebar.body", "sidebar.footer"]),
@@ -406,6 +481,8 @@ struct Probe {
                 else { throw Failure(description: "missing Find bindings") }
                 try check(KeybindStore.canShare(find, panel, in: layout), "panel + command collision")
                 keybinds.rebind(find, to: "cmd+opt+ctrl+f", among: bindings, in: layout)
+                let changed = keybinds.componentBindings(in: store.activeDefinitions).filter { $0.component == find.component }
+                try check(FeatureUsage.shortcutLabel(["cmd+f"], bindings: changed) == "⌃⌥⌘F", "usage ignored custom binding")
                 keybinds.rebind(find, to: nil, among: bindings, in: layout)
                 try check(keybinds.validationError == nil, "restore shared key")
             }
@@ -425,6 +502,13 @@ struct Probe {
                 try check(blank.webView != nil && blank.node("tabs") == nil &&
                           blank.allNodes.contains { $0.props?["content"]?.string == "address" }, "minimal selection")
             }
+            // Activity is now a manually placed panel, independent of either preset.
+            guard let activity = store.definition(for: "ActivityFeed")?.blueprint else {
+                throw Failure(description: "missing Activity panel")
+            }
+            layout.root.append(activity.instantiated(as: "my-activity"))
+            layout.installTemplates(components)
+            try layout.validate()
             let runtime = ComponentRuntime()
             browser.beginAddress(.newPage, text: "127")
             var input = RenderInput(sources: LayoutStore.renderSources(store.sources, in: layout, components: components),
@@ -454,20 +538,22 @@ struct Probe {
             browser.endAddress()
             print("✓ \(style.id) via signed catalog, \(layout.allNodes.count) nodes, \(input.sources.count) render jobs")
         }
+        // A custom panel can host the independent page list without a preset.
         let railID = "PageStacks-stacks"
-        var changes = store.document
-        try check(changes.node(railID) != nil && changes.node("ordinary") == nil, "conflicting page lists")
-        changes.update("toolbar") { $0.layout.height = 43 }
-        try store.save(changes)
-        let bare = try await store.applyFeatureSetup(features: ["stacks"], styleID: "workbench")
+        let bare = try await store.applyFeatureSetup(features: ["stacks"], styleID: blank)
         try check(bare.isEmpty && store.definition(for: "PageTabs") == nil && store.definition(for: "Suggestions") == nil,
                   "selected features leaked")
-        try check(store.document.node("toolbar")?.layout.height == 43 &&
-                  store.document.node(railID + "-filter")?.props?["linked"]?.string == railID + "-pages",
-                  "lost customization or filter reference")
+        var layout = store.document
+        var panel = LayoutNode(id: "custom-panel", type: "Panel", layout: Placement(left: 0, top: 42, width: 246, height: 360),
+                               panel: PanelSettings(title: "My lists"))
+        panel.slot = "navigation.pages"
+        layout.root.append(panel)
         let groups = store.userComponents
         let runtime = ComponentRuntime()
-        let layout = store.document
+        try check(layout.place(groups, style: blank).isEmpty, "custom panel rejected stack")
+        layout.installTemplates(groups)
+        try check(layout.node(railID + "-filter")?.props?["linked"]?.string == railID + "-pages",
+                  "lost filter reference")
         let id = browser.focusedPage!.id.uuidString
         let list = layout.node(railID + "-pages")!
         let host = store.definition(for: "PageStacks")!
@@ -485,13 +571,12 @@ struct Probe {
         let commands = await runtime.call(instance, select, event: Contributions.payload(row))
         try check(commands.first?.target == "pageMetadata" && commands.first?.arg?["id"]?.string == id &&
                   commands.first?.arg?["value"]?.string == "Research", "stack assignment")
-        let standard = try await store.applyFeatureSetup(features: ["tabs"], styleID: "workbench")
-        try check(standard.isEmpty && store.document.node(railID) == nil && store.document.node("ordinary") != nil,
+        let standard = try await store.applyFeatureSetup(features: ["tabs"], styleID: blank)
+        try check(standard.isEmpty && store.definition(for: "PageStacks") == nil && store.definition(for: "PageTabs") != nil,
                   "page list replacement")
-        let full = try await store.applyFeatureSetup(features: features, styleID: "workbench")
-        try check(full.isEmpty && store.document.node(railID) != nil && store.document.node("ordinary") == nil &&
-                  store.document.node("toolbar")?.layout.height == 43, "restoring optional features")
-        print("✓ standalone stack assignments, list replacement, edited toolbar preserved")
+        let full = try await store.applyFeatureSetup(features: features, styleID: "topbar")
+        try check(full.isEmpty && store.document.node("tabs") != nil, "restoring optional features")
+        print("✓ standalone stack assignments in a custom panel, independent list replacement")
         await AddonRuntime.shared.waitUntilReady()
         try check(store.definition(for: "Session") != nil && AddonRuntime.shared.hasProvider(for: "storage"),
                   "active packages \(AddonRuntime.shared.activeProviders)")
@@ -517,8 +602,89 @@ struct Probe {
         override var isKeyWindow: Bool { true }
     }
 
+    static func testVideoFullscreen() async throws {
+        LayoutStore.shared.skipFeatureSetup()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 540),
+                              styleMask: [.titled, .resizable, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: BrowserWindowView(externalURLRouter: .shared))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await wait("fullscreen window") { BrowserWindowCoordinator.shared.browsers.first?.hasLoadedStartupData == true }
+        let model = BrowserWindowCoordinator.shared.browsers.first!
+        let url = URL(string: CommandLine.arguments[1])!
+        let web = model.openKernelPage(url: url, background: false).webView
+        try await wait("fullscreen fixture") { web.window === window && web.url == url && !web.isLoading }
+        try await Task.sleep(for: .milliseconds(300))
+        _ = try await web.evaluateJavaScript(#"""
+            document.body.innerHTML = '<main><video muted playsinline></video></main>';
+            const video = document.querySelector('video'), canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            setInterval(() => { ctx.fillStyle = "teal"; ctx.fillRect(0,0,300,150);
+                ctx.fillStyle = "white"; ctx.fillText(Date.now(),10,50); }, 40);
+            video.srcObject = canvas.captureStream(25);
+            void 0;
+            """#)
+        let host = web.superview
+        let originalSize = web.bounds.size
+        for target in ["video", "main"] {
+            _ = try await web.evaluateJavaScript("""
+                document.onclick = () => {
+                    video.play();
+                    document.querySelector('\(target)').requestFullscreen();
+                };
+                void 0;
+                """)
+            let point = web.convert(NSPoint(x: 50, y: 50), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1)!
+                if type == .leftMouseDown { web.mouseDown(with: event) } else { web.mouseUp(with: event) }
+            }
+            try await wait("enter fullscreen") { web.fullscreenState == .inFullscreen && model.isElementFullscreenActive }
+            // The DOM can still report fullscreen after a new pane has stolen the web view.
+            guard let fullscreen = web.window, fullscreen !== window, host?.window === window else {
+                throw Failure(description: "Fullscreen lost its WebKit window or original pane")
+            }
+            host?.superview?.needsLayout = true
+            window.contentView?.layoutSubtreeIfNeeded()
+            try check(web.bounds.size == fullscreen.contentView?.bounds.size, "Fullscreen resized to tab bounds")
+            let start = try await web.evaluateJavaScript("video.currentTime") as? Double
+            try await Task.sleep(for: .milliseconds(350))
+            let end = try await web.evaluateJavaScript("video.currentTime") as? Double
+            try check(web.window === fullscreen && (end ?? 0) > (start ?? 0), "Lost fullscreen playback")
+            _ = try await web.evaluateJavaScript("void document.exitFullscreen()")
+            try await wait("return to original pane") {
+                !web.isElementFullscreenTransitionActive && web.window === window &&
+                    web.superview === host && web.bounds.size == originalSize
+            }
+        }
+        print("✓ video and player fullscreen, playback, pane restoration")
+    }
+
     static func testWindow() async throws {
         let listener = LayoutStore.shared.addonsURL.appendingPathComponent("ObserveSettings.js")
+        // Exercise the tab provider's real drop action through the hosted window without
+        // moving the system pointer. Geometry is covered separately in testCatalog.
+        guard let tabs = LayoutStore.shared.sources["PageTabs"] else { throw Failure(description: "Missing tabs") }
+        let fixture = tabs.replacingOccurrences(of: "export default defineComponent(", with: "const tabs = defineComponent(") + #"""
+
+        export default defineComponent({
+          name: "TestTabDrop", uses: ["pages", "bookmarks"], opensAs: "none",
+          keys: {
+            "cmd+ctrl+opt+j"(aria, state, local) {
+              const rows = tabs.items({}, state).slice(-3);
+              if (rows.length === 3 && rows[0].acceptsDrop) {
+                tabs.drop(aria, state, local, { text: rows[2].drag, before: null, onto: rows[0].id });
+              }
+            },
+          },
+        });
+        """#
+        try fixture.write(to: listener.deletingLastPathComponent().appendingPathComponent("TestTabDrop.js"),
+                          atomically: true, encoding: .utf8)
         try #"""
         export default defineAddon({
           name: "ObserveSettings", permissions: ["browser","events"],
@@ -575,9 +741,26 @@ struct Probe {
             try await wait("native input \(text)") { model.address.isEditing && model.address.text == text }
         }
         let source = model.openKernelPage(url: url, background: false)
+        // Each background page inserts immediately after the source.
+        let dragged = model.openKernelPage(url: url.appendingPathComponent("dragged"), background: true)
         let other = model.openKernelPage(url: url.appendingPathComponent("unrelated"), background: true)
+        try check(model.pages.open.suffix(3).map(\.id) == [source.id, other.id, dragged.id], "drop fixture order")
         try await wait("source in window") { source.webView.window === window && !source.webView.isLoading && source.webView.url == url }
         try await Task.sleep(for: .milliseconds(300))
+        press("j", 38, [.command, .option, .control])
+        try await wait("tab drop opens Split View") { model.pages.workspace == "SplitView" }
+        try await wait("drop mounts nonadjacent pair") {
+            model.pages.visible == [source.id, dragged.id] && dragged.webView.window === window
+        }
+        model.focusPage(id: dragged.id)
+        try await Task.sleep(for: .milliseconds(250))
+        try check(model.pages.visible == [source.id, dragged.id], "tab drop pair lost on focus")
+        press("s", 1)
+        try await wait("leave explicit split") { model.pages.workspace == nil }
+        model.focusPage(id: source.id)
+        model.closePage(id: dragged.id)
+        try await wait("single page after drop") { model.pages.visible == [source.id] }
+        print("✓ tab drop handler mounts the selected nonadjacent pages and keeps their order")
         press("s", 1)
         try await wait("split shortcut") { model.pages.workspace == "SplitView" }
         try await wait("split mounted") { source.webView.window === window && other.webView.window === window &&
@@ -747,12 +930,38 @@ struct Probe {
             let destination = url.appendingPathComponent(style)
             try await enter(destination.absoluteString)
             try await Task.sleep(for: .milliseconds(250))
+            guard let editor = window.firstResponder as? NSTextView else { throw Failure(description: "Missing address editor") }
+            let fieldPoint = editor.convert(CGPoint(x: editor.bounds.midX, y: editor.bounds.midY), to: nil)
+            func pageReceivesClick(at point: CGPoint) -> Bool {
+                guard let hit = window.contentView?.hitTest(point), let web = model.focusedPage?.webView else { return false }
+                return hit === web || hit.isDescendant(of: web)
+            }
+            if prompt { try check(!pageReceivesClick(at: fieldPoint), "prompt must cover the page") }
             press("\r", 36, [])
             try await wait("Return navigates \(style)") {
                 model.focusedPage?.webView.url == destination && model.focusedPage?.webView.isLoading == false && !model.address.isEditing
             }
             let id = model.focusedPage!.id
             try check(model.pages.open.count == count + 1, "new tab count")
+            if prompt {
+                try await wait("Return dismisses the address panel") { pageReceivesClick(at: fieldPoint) }
+                // Selecting the fallback row submits through the suggestion provider.
+                // A unique loopback URL keeps the test offline and out of history matches.
+                press("t", 17, .command)
+                try await wait("second prompt") { model.address.isEditing && window.firstResponder is NSTextView }
+                let target = url.appendingPathComponent(UUID().uuidString)
+                try await enter(target.absoluteString)
+                press("\u{f701}", 125, [])
+                try await wait("search row selected") { model.listSelection.values.contains("Suggestions:search") }
+                press("\r", 36, [])
+                try await wait("search row submits and dismisses the address panel") {
+                    model.focusedPage?.webView.url == target && !model.address.isEditing && pageReceivesClick(at: fieldPoint)
+                }
+                try check(model.pages.open.count == count + 2, "search row must open exactly one tab")
+                press("w", 13, .command)
+                try await wait("original page after closing result") { model.focusedPageID == id }
+                print("✓ Return and search row selection dismiss the prompt and uncover the page")
+            }
             press("d", 2, .command)
             try await wait("bookmark association") {
                 guard let site = model.bookmarks.first(where: { $0.url == destination }) else { return false }
@@ -810,6 +1019,10 @@ struct Probe {
             document.querySelector('input').focus(); true;
             """)
         try await wait("sign-up field detector") { browser.autofillOverlay?.rows.first?.kind == "generate" }
+        try await wait("field target state") {
+            browser.pageTargets["field"]?.state["isNewPassword"]?.bool == true
+                && browser.pageTargets["field"]?.actions.contains(where: { $0.id == "toggleReveal" }) == true
+        }
         let rect = browser.autofillOverlay!.rect
         let form = PageContentLayout.autofill(document, field: rect, page: bounds, window: bounds.size,
             rows: [["kind": "generate"]], natural: { _ in .zero })
@@ -819,12 +1032,19 @@ struct Probe {
             document.dispatchEvent(new MouseEvent('mousemove', {clientX:100, clientY:100})); true;
             """)
         try await wait("video detector") { browser.videoOverlay?.pageID == tab.id && browser.autofillOverlay == nil }
+        try await wait("video target state") {
+            browser.pageTargets["video"]?.actions.contains(where: { $0.id == "mute" }) == true
+        }
         guard let video = browser.videoOverlay, let placement = PageContentLayout.video(document, video: video.rect,
             page: bounds, window: bounds.size, natural: { _ in .zero }) else { throw Failure(description: "video placement") }
         browser.videoControl("faster")
         try await wait("faster") { browser.videoOverlay?.speed == 1.25 }
         let rate = try await web.evaluateJavaScript("document.querySelector('video').playbackRate")
         try check((rate as? Double) == 1.25, "playback rate did not change")
+        browser.pageTargetAction(anchor: "video", action: "mute")
+        try await wait("video target mute") { browser.pageTargets["video"]?.state["muted"]?.bool == true }
+        let muted = try await web.evaluateJavaScript("document.querySelector('video').muted")
+        try check((muted as? Bool) == true, "pageTargetAction did not mute video")
         let anchor = PageContentLayout.anchor(of: placement.panel)
         browser.pageContentOverlayHovered(anchor, true)
         _ = try await web.evaluateJavaScript("document.dispatchEvent(new MouseEvent('mousemove', {clientX:2,clientY:2}))")
@@ -876,6 +1096,18 @@ struct Probe {
         browser.onPageEvent = nil
         browser.updateComponentPageScripts([])
         let count = browser.pages.open.count
+        // Unmounted pages defer their loads. Check the actual query destination without contacting a search engine.
+        let query = "aria search probe"
+        try check(browser.navigateAddress(query, openSearchInNewPage: true) &&
+                  browser.pages.open.count == count + 1 && browser.focusedPageID != source.id &&
+                  browser.focusedPage?.url == browser.searchEngine.searchURL(for: query) && source.url == url,
+                  "panel search replaced the current page")
+        let resultID = browser.focusedPageID!
+        try check(browser.navigateAddress(url.absoluteString, openSearchInNewPage: true) &&
+                  browser.focusedPageID == resultID && browser.focusedPage?.url == url, "direct address opened an extra page")
+        try check(browser.navigateAddress(query) && browser.focusedPageID == resultID, "inline search opened an extra page")
+        browser.closePage(id: resultID)
+        browser.focusPage(id: source.id)
         func click(_ y: CGFloat, flags: NSEvent.ModifierFlags) {
             let web = source.webView
             let point = web.convert(NSPoint(x: 32, y: web.isFlipped ? y : web.bounds.height - y), to: nil)

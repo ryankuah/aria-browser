@@ -30,12 +30,13 @@ struct SharedSetup: Codable {
     @MainActor
     static func inventory(_ ids: [String], style: String) throws -> ([String: String], [AddonCatalog.File]) {
         let source = AddonCatalogStore.shared
-        guard let catalog = source.catalog, let base = catalog.styles?.first(where: { $0.id == style }),
-              let shell = catalog.file(named: base.layout) else { throw Problem.unavailable }
+        guard let catalog = source.catalog else { throw Problem.unavailable }
+        let shell = catalog.styles?.first(where: { $0.id == style }).flatMap { catalog.file(named: $0.layout) }
+        guard shell != nil || style == LayoutStyle.recovery.id else { throw Problem.unavailable }
         let files = try source.resolvedFiles(for: ids, in: catalog, styleID: style)
         let selected = Set(files.map(\.name))
         let versions = catalog.features.filter { !selected.isDisjoint(with: $0.files) }.map { ($0.id, $0.version) }
-        return (Dictionary(uniqueKeysWithValues: versions), files + [shell])
+        return (Dictionary(uniqueKeysWithValues: versions), files + (shell.map { [$0] } ?? []))
     }
 
     @MainActor

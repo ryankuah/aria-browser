@@ -163,7 +163,10 @@ final class BrowserWebContainerView: NSView {
     override func layout() {
         super.layout()
         webViewHost.frame = bounds
-        hostedWebView?.frame = webViewHost.bounds
+        // WebKit controls the frame while the view is in its fullscreen window.
+        if let hostedWebView, hostedWebView.superview === webViewHost {
+            hostedWebView.frame = webViewHost.bounds
+        }
         notifyMountedIfReady()
     }
 
@@ -403,11 +406,7 @@ final class BrowserWebView: WKWebView {
             userContentController.add(mediaMessageHandler, name: "browserMedia")
         }
         if let pageContentMessageHandler {
-            for detector in PageContentScripts.Detector.allCases {
-                userContentController.addScriptMessageHandler(
-                    pageContentMessageHandler, contentWorld: detector.world, name: PageContentScripts.handlerName
-                )
-            }
+            configureDetectorWorlds(userContentController, handler: pageContentMessageHandler)
             userContentController.addScriptMessageHandler(
                 pageContentMessageHandler, contentWorld: .page, name: PageContentScripts.passkeyHandlerName
             )
@@ -422,6 +421,19 @@ final class BrowserWebView: WKWebView {
     }
 
     static func componentWorld(_ name: String) -> WKContentWorld { .world(name: "aria.component." + name) }
+
+    static func configureDetectorWorlds(_ controller: WKUserContentController,
+                                        handler: WKScriptMessageHandlerWithReply,
+                                        previous: Set<String> = []) {
+        let active = Set(PageContentScripts.Detector.activeWorlds.map(\.rawValue))
+        for id in previous.union(active) {
+            let detector = PageContentScripts.Detector(rawValue: id)
+            controller.removeScriptMessageHandler(forName: PageContentScripts.handlerName, contentWorld: detector.world)
+            if active.contains(id) {
+                controller.addScriptMessageHandler(handler, contentWorld: detector.world, name: PageContentScripts.handlerName)
+            }
+        }
+    }
 
     static func configureWorlds(_ controller: WKUserContentController, scripts: [ComponentPageScript],
                                 handler: WKScriptMessageHandler, previous: Set<String> = []) {

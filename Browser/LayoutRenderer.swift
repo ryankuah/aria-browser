@@ -334,8 +334,7 @@ struct ItemListView: View {
     /// Rows and parts the editor leaves out. The window stacks real items itself, so it ignores this.
     var hidden: Set<String> = []
     var occludes = false
-    /// Where a tab dragged over a tab list would land: before the row at this index, or at the end.
-    @State private var dropGap: Int?
+    @State private var dropTarget: ListDropTarget?
 
     private struct Row: Identifiable {
         let id: String
@@ -384,6 +383,18 @@ struct ItemListView: View {
         let edge = settings.slideFrom ?? settings.anchor
         let animates = settings.animation == .slide
         let drop = settings.provider.flatMap { environment.definition($0)?.onListDrop }
+        // A grid accepts drops over its vacant cells too. Empty lists only render
+        // their sections, so their drop target must live outside the item block.
+        // Keep the target inside scrolling content for accurate insertion offsets.
+        let dropOnFrame = !hasItems || (settings.perLine > 1 && !geometry.scrolls)
+        let canDrop = drop != nil && !environment.isPreview
+        let owner = LayoutStore.providerName(of: node)
+        let rowIDs = rows.map { $0.data["_originalID"]?.string }
+        let targets = Set(rows.indices.filter { rows[$0].data["acceptsDrop"]?.bool == true })
+        let blockOrigin = geometry.origin(in: CGRect(origin: .zero, size: frame.size))
+        let frameRects = dropOnFrame ? geometry.items.map {
+            $0.offsetBy(dx: blockOrigin.x + geometry.block.minX, dy: blockOrigin.y + geometry.block.minY)
+        } : []
         let items = ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
@@ -391,6 +402,14 @@ struct ItemListView: View {
                 ItemView(node: row.item, source: settings.source, data: row.data, size: rect.size, host: host,
                          environment: environment, occludes: occludes && style == "none", list: context)
                     .frame(width: rect.width, height: rect.height)
+                    .overlay {
+                        if dropTarget == .row(index) {
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(environment.accent.opacity(0.15))
+                                .strokeBorder(environment.accent, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .id(row.id)
                     .position(x: rect.midX, y: rect.midY)
                     .transition(animates
@@ -398,17 +417,15 @@ struct ItemListView: View {
                                       removal: .opacity.combined(with: .scale(scale: 0.96)))
                         : .identity)
             }
-            if let gap = dropGap {
+            if !dropOnFrame, case let .gap(gap) = dropTarget {
                 insertionLine(at: gap, in: Array(geometry.items.prefix(rows.count)), content: geometry.content)
             }
         }
         .frame(width: geometry.content.width, height: geometry.content.height)
-        .modifier(ListDrop(enabled: drop != nil && !environment.isPreview,
-                              ids: rows.map { $0.data["_originalID"]?.string },
-                              action: drop, owner: LayoutStore.providerName(of: node),
-                              rects: Array(geometry.items.prefix(rows.count)), horizontal: settings.isRow,
-                              gap: $dropGap, environment: environment))
-        return ZStack(alignment: .topLeading) {
+        .modifier(ListDrop(enabled: canDrop && !dropOnFrame, ids: rowIDs, targets: targets, action: drop, owner: owner,
+                           rects: geometry.items, horizontal: settings.isRow, target: $dropTarget, environment: environment))
+        let selectedID = rows.first { $0.data["selected"]?.bool == true }?.id
+        let content = ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(Array(above.enumerated()), id: \.element.id) { index, section in
                 sectionView(section, in: geometry.above[index])
@@ -419,7 +436,7 @@ struct ItemListView: View {
                         ScrollViewReader { proxy in
                             ScrollView(settings.isRow ? .horizontal : .vertical) { items }
                                 .scrollIndicators(.automatic)
-                                .onChange(of: rows.first(where: { $0.data["selected"]?.bool == true })?.id, initial: true) { _, id in
+                                .onChange(of: selectedID, initial: true) { _, id in
                                     if let id { proxy.scrollTo(id) }
                                 }
                         }
@@ -443,6 +460,14 @@ struct ItemListView: View {
         .modifier(SolidIf(enabled: style != "none" && shows))
         .modifier(OcclusionModifier(enabled: occludes && style != "none" && shows))
         .frame(width: frame.width, height: frame.height, alignment: settings.grow == .up ? .bottom : .topLeading)
+        return content
+        .modifier(ListDrop(enabled: canDrop && dropOnFrame, ids: rowIDs, targets: targets, action: drop, owner: owner,
+                           rects: frameRects, horizontal: settings.isRow, target: $dropTarget, environment: environment))
+        .overlay {
+            if dropOnFrame, case .gap = dropTarget {
+                shape.stroke(environment.accent, lineWidth: 2).allowsHitTesting(false)
+            }
+        }
         .animation(animates ? .spring(duration: 0.35, bounce: 0.12) : nil, value: rows.map(\.id))
         .onAppear {
             // History lists, and providers that rank history, need it fetched while they show.
@@ -692,16 +717,31 @@ private struct RowMenu: ViewModifier {
     }
 }
 
+/// Only opted-in rows capture a center drop. Their outer quarters still reorder.
+enum ListDropTarget: Equatable {
+    case gap(Int), row(Int)
+
+    static func resolve(_ point: CGPoint, rects: [CGRect], horizontal: Bool, targets: Set<Int>) -> Self {
+        for index in targets where rects.indices.contains(index) {
+            let rect = rects[index]
+            let center = rect.insetBy(dx: horizontal ? rect.width / 4 : 0, dy: horizontal ? 0 : rect.height / 4)
+            if center.contains(point) { return .row(index) }
+        }
+        return .gap(rects.filter { horizontal ? $0.midX < point.x : $0.midY < point.y }.count)
+    }
+}
+
 /// One target spans all rows. The provider decides how to interpret the text.
 private struct ListDrop: ViewModifier {
     let enabled: Bool
     let ids: [String?]
+    let targets: Set<Int>
     let action: PieceAction?
     let owner: String
     /// Each row's frame, in the coordinates of the view this is on.
     let rects: [CGRect]
     let horizontal: Bool
-    @Binding var gap: Int?
+    @Binding var target: ListDropTarget?
     let environment: LayoutEnvironment
 
     func body(content: Content) -> some View {
@@ -712,17 +752,22 @@ private struct ListDrop: ViewModifier {
         }
     }
 
-    fileprivate func gap(at location: CGPoint) -> Int {
-        rects.filter { horizontal ? $0.midX < location.x : $0.midY < location.y }.count
+    fileprivate func destination(at location: CGPoint) -> ListDropTarget {
+        .resolve(location, rects: rects, horizontal: horizontal, targets: targets)
     }
 
     @MainActor
-    fileprivate func move(_ text: String, before index: Int) {
-        let before = index < ids.count ? ids[index].map(AnyJSON.init) ?? .null : .null
-        if let action {
-            environment.perform(action, owner, owner, .userAction, ["text": AnyJSON(text), "before": before])
-            return
+    fileprivate func drop(_ text: String, at destination: ListDropTarget) {
+        guard let action else { return }
+        var event: [String: AnyJSON] = ["text": AnyJSON(text), "before": .null]
+        switch destination {
+        case let .gap(index):
+            if ids.indices.contains(index), let id = ids[index] { event["before"] = AnyJSON(id) }
+        case let .row(index):
+            guard ids.indices.contains(index), let id = ids[index] else { return }
+            event["onto"] = AnyJSON(id)
         }
+        environment.perform(action, owner, owner, .userAction, .object(event))
     }
 
     private struct Delegate: DropDelegate {
@@ -730,24 +775,24 @@ private struct ListDrop: ViewModifier {
 
         func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.plainText]) }
 
-        func dropEntered(info: DropInfo) { modifier.gap = modifier.gap(at: info.location) }
+        func dropEntered(info: DropInfo) { modifier.target = modifier.destination(at: info.location) }
 
         func dropUpdated(info: DropInfo) -> DropProposal? {
-            let next = modifier.gap(at: info.location)
-            if modifier.gap != next { modifier.gap = next }
+            let next = modifier.destination(at: info.location)
+            if modifier.target != next { modifier.target = next }
             return DropProposal(operation: .copy)
         }
 
-        func dropExited(info: DropInfo) { modifier.gap = nil }
+        func dropExited(info: DropInfo) { modifier.target = nil }
 
         func performDrop(info: DropInfo) -> Bool {
-            let index = modifier.gap(at: info.location)
-            modifier.gap = nil
+            let destination = modifier.destination(at: info.location)
+            modifier.target = nil
             guard let provider = info.itemProviders(for: [.plainText]).first else { return false }
             let modifier = modifier
             _ = provider.loadObject(ofClass: NSString.self) { value, _ in
                 guard let text = value as? String else { return }
-                DispatchQueue.main.async { modifier.move(text, before: index) }
+                DispatchQueue.main.async { modifier.drop(text, at: destination) }
             }
             return true
         }

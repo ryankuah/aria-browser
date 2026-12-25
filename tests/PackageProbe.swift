@@ -34,7 +34,52 @@ extension Probe {
         print("✓ live Notes in page and panel, provider revocation and remount")
     }
 
+    static func checkSetupChoices(_ catalog: AddonCatalog) throws {
+        var draft = SetupSelection(catalog: catalog, initial: [])
+        try check(draft.systems.count == 10 && draft.enabled.isEmpty, "empty systems")
+        let address = draft.systems.first { $0.id == "address" }!
+        let organization = draft.systems.first { $0.id == "organize" }!
+        draft.toggle(address)
+        try check(draft.enabled == ["address"] && draft.selected.contains("openMatches"), "install one system")
+        draft.toggle(catalog.feature("openMatches")!)
+        draft.toggle(catalog.feature("units")!)
+        draft.toggle(address)
+        try check(draft.enabled.isEmpty && draft.selected.isEmpty, "disable last system and its dependencies")
+        draft.toggle(address)
+        try check(draft.selected.contains("units") && draft.selected.isDisjoint(with: ["instantAnswers", "openMatches"]),
+                  "keep fine tuning after leaving and re-enabling")
+        draft.toggle(catalog.feature("recentSearch")!)
+        try check(draft.enabled == ["address", "visits"] && draft.selected.contains("session"), "cross-system dependency")
+        draft.toggle(catalog.feature("session")!)
+        try check(!draft.selected.contains("recentSearch"), "remove dependent")
+        draft.toggle(organization)
+        draft.toggle(catalog.feature("spaceTemplates")!)
+        try check(draft.selected.contains("spaces"), "include nested parent")
+        draft.toggle(catalog.feature("spaces")!)
+        try check(!draft.selected.contains("spaceTemplates"), "nested option followed parent")
+        var basic = SetupSelection(catalog: catalog, initial: catalog.starterFeatureIDs(for: "sidebar"))
+        basic.toggle(catalog.feature("bookmarkOrder")!)
+        let preference = "aria.bookmarkOrder:AlphabeticalBookmarks"
+        try check(basic.providerChanges["browser.bookmarks"] == preference, "explicit alphabetical sorting")
+        var reopened = SetupSelection(catalog: catalog, initial: basic.selected, providers: basic.providerChanges)
+        try check(reopened.providerChanges.isEmpty, "opening options did not change a provider")
+        reopened.toggle(catalog.feature("bookmarkOrder")!)
+        try check(reopened.providerChanges["browser.bookmarks"] == ServiceContract.native, "restore browser sorting")
+        var legacy = AddonStateFile()
+        legacy.hasSeparateChoices = nil
+        legacy.selectedFeatures = ["suggestions", "instantAnswers", "workspaces", "session"]
+        var old = try JSONDecoder().decode(AddonStateFile.self, from: JSONEncoder().encode(legacy))
+        old.expandChoices(in: catalog)
+        try check(Set(old.selectedFeatures ?? []).isSuperset(of: ["restore", "units", "openMatches", "reference", "canvas"]),
+                  "preserve previously bundled choices")
+        old.selectedFeatures = ["suggestions"]
+        old.expandChoices(in: catalog)
+        try check(old.selectedFeatures == ["suggestions"], "respect later opt-outs")
+        print("✓ system defaults, independent options, dependency changes and previous bundle selections")
+    }
+
     static func checkFeatureChanges(_ store: LayoutStore, recommended: [String]) async throws {
+        try checkSetupChoices(AddonCatalogStore.shared.catalog!)
         let initial = store.document
         let previousSelection = store.currentFeatures
         var edited = initial
@@ -66,7 +111,11 @@ extension Probe {
 
     static func testSharedSetup(_ store: LayoutStore) async throws {
         var layout = store.document
-        if let stack = layout.node("PageStacks-stacks") {
+        guard let stack = store.definition(for: "PageStacks")?.blueprint else {
+            throw Failure(description: "independent stacks panel missing")
+        }
+        layout.root.append(stack.instantiated(as: "custom-stack"))
+        if let stack = layout.node("custom-stack") {
             let clip = LayoutClipboardItem(layer: stack, document: layout, profileID: "test", size: .zero)
             var example = layout
             guard let id = clip.paste(into: &example, parent: nil, placement: Placement(), profileID: "test"),

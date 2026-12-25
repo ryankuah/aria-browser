@@ -85,11 +85,63 @@ const PAGE_SCRIPT = `(() => {
     }
   };
 
-  let current = null, lastField = null, kind = null, count = 0, selected = -1, request = 0, generated = "";
+  let current = null, lastField = null, kind = null, count = 0, selected = -1, request = 0, generated = "", fieldSeq = 0;
+  const fieldIDs = new WeakMap();
+  const revealedFields = new WeakSet();
+  const idOf = field => {
+    let id = fieldIDs.get(field);
+    if (!id) { id = "f" + ++fieldSeq; fieldIDs.set(field, id); }
+    return id;
+  };
+  const restorePasswordType = field => {
+    if (!field || !revealedFields.has(field)) return;
+    revealedFields.delete(field);
+    if (field.type === "text") field.type = "password";
+  };
+  const fieldSnapshot = (field, fieldKind) => {
+    const passwordLike = fieldKind === "password" || fieldKind === "new" || isPassword(field) || revealedFields.has(field);
+    const revealed = revealedFields.has(field);
+    const state = {
+      kind: fieldKind || "username",
+      isPassword: passwordLike,
+      isNewPassword: fieldKind === "new",
+      hasValue: !!field.value,
+      maxLength: field.maxLength > 0 ? field.maxLength : null,
+      revealed,
+      autocomplete: ac(field) || null,
+    };
+    const actions = [];
+    if (passwordLike) {
+      actions.push({
+        id: "toggleReveal",
+        title: revealed ? "Hide password" : "Show password",
+        icon: revealed ? "eye.slash" : "eye",
+        active: revealed,
+        enabled: true,
+      });
+    }
+    actions.push({ id: "clear", title: "Clear field", icon: "xmark.circle", enabled: !!field.value });
+    return { state, actions };
+  };
+  const publishTarget = (field, fieldKind, rect) => {
+    const snapshot = fieldSnapshot(field, fieldKind);
+    send({
+      type: "target",
+      anchor: "field",
+      id: idOf(field),
+      rect,
+      placement: "below",
+      state: snapshot.state,
+      actions: snapshot.actions,
+    });
+  };
   const isShown = () => count > 0;
   const rectOf = field => frameAPI.place(field.getBoundingClientRect());
   const hide = now => {
-    if (isShown() || current) send({ type: "autofillHide", now: !!now });
+    if (isShown() || current) {
+      send({ type: "autofillHide", now: !!now });
+      send({ type: "targetHide", anchor: "field", linger: now ? 0 : 0.25 });
+    }
     count = 0;
     selected = -1;
   };
@@ -105,6 +157,7 @@ const PAGE_SCRIPT = `(() => {
     if (!rect) return hide(true);
     const sentKind = kind === "password" && field.value ? "filledPassword" : kind;
     const typed = kind === "username" ? field.value.trim() : "";
+    publishTarget(field, fieldKind, rect);
     const reply = await send({ type: "autofill", kind: sentKind, typed, rect, maxLength: field.maxLength });
     if (ticket !== request || document.activeElement !== field) return;
     count = (reply && reply.count) || 0;
@@ -112,12 +165,17 @@ const PAGE_SCRIPT = `(() => {
   };
   let moving = 0;
   const move = () => {
-    if (!isShown() || !current || moving) return;
+    if (!current || moving) return;
     moving = setTimeout(async () => {
       moving = 0;
-      if (!isShown() || !current) return;
+      if (!current) return;
       const rect = await rectOf(current);
-      if (rect) send({ type: "autofillMove", rect }); else hide(true);
+      if (rect) {
+        if (isShown()) send({ type: "autofillMove", rect });
+        publishTarget(current, kind, rect);
+      } else {
+        hide(true);
+      }
     }, 16);
   };
   const select = index => {
@@ -138,7 +196,9 @@ const PAGE_SCRIPT = `(() => {
     if (settings.fill || settings.generate || settings.passkeys) show(field);
   }, true);
   document.addEventListener("focusout", event => {
-    if (target(event) === current) { cancelInputTimer(); request++; hide(false); lastField = current; current = null; }
+    const field = target(event);
+    restorePasswordType(field);
+    if (field === current) { cancelInputTimer(); request++; hide(false); lastField = current; current = null; }
   }, true);
   document.addEventListener("mousedown", event => {
     const field = target(event);
@@ -221,6 +281,28 @@ const PAGE_SCRIPT = `(() => {
     }
   }, true);
 
+  globalThis.__ariaDetectorCommand = (anchor, id, action) => {
+    if (anchor !== "field") return null;
+    const field = current || lastField;
+    if (!field || idOf(field) !== id) return null;
+    switch (action) {
+      case "toggleReveal":
+        if (revealedFields.has(field)) {
+          restorePasswordType(field);
+        } else if (isPassword(field)) {
+          field.type = "text";
+          revealedFields.add(field);
+        }
+        break;
+      case "clear":
+        setValue(field, "");
+        break;
+      default:
+        return null;
+    }
+    const snapshot = fieldSnapshot(field, kind);
+    return { state: snapshot.state, actions: snapshot.actions };
+  };
   globalThis.__ariaAutofill = Object.freeze({
     update(next) { settings = next; request++; hide(true); },
     hidden() { count = 0; selected = -1; },
@@ -239,10 +321,10 @@ const PAGE_SCRIPT = `(() => {
 
 export default defineAddon({
   name: "AutofillDetector",
-  version: "1.0.0",
+  version: "1.1.0",
   title: "Autofill Page Detector",
   icon: "key",
-  summary: "Detects sign-in/sign-up fields in web pages and registers the 'field' page anchor.",
+  summary: "Detects sign-in/sign-up fields in web pages, publishes non-secret field state and controls via page targets, and registers the 'field' page anchor.",
   provides: {
     autofillDetector: "1.0.0",
   },

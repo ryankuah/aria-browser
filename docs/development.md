@@ -32,6 +32,8 @@ ARIA_SERVICES_ONLY=1 scripts/test-platform.sh
 scripts/test-platform.sh
 ```
 
+Run `ARIA_FULLSCREEN_ONLY=1 scripts/test-platform.sh` separately to test fullscreen playback and return to the original pane. The probe briefly takes over the display for a video element and then for its player container.
+
 To check a built bundle, run `node scripts/check-core.mjs --app=build/local/Build/Products/Debug/Aria.app` after `scripts/run-local.sh --build-only`. Replace the path with the Release app to check its resources.
 
 To reuse an existing Debug build, set `ARIA_TEST_PRODUCTS` to its absolute `Build/Products/Debug` directory. The probe needs `ENABLE_TESTABILITY=YES` and Xcode's debug dylib.

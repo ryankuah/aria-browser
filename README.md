@@ -21,7 +21,16 @@ Aria 3.0 uses a new profile directory (`Aria3`); data from earlier versions stay
 
 ## Choose features and a layout
 
-The first time you open a profile, Aria asks which features to install, then offers a layout from the signed catalog. **Sidebar** and **Top Bar** place the same browser services in different layouts. **Workbench** puts a toolbar above the page and a flexible rail on the right. The shell and chosen features download together. To change either choice later, choose **Features & Layout…** in **Settings → Layout**. To install, update or remove one feature, use **Settings → Add-ons**.
+Choose a starting point before installing add-ons.
+
+- **Start from scratch** begins with only the native address field and page. No preset or add-ons are required. Pick systems individually, then choose **Open Layout Editor** to arrange their controls or **Finish Setup** to start browsing.
+- **Sidebar** puts vertical tabs and a bookmark grid in a panel at the left edge. **Top Bar** keeps the tab strip, toolbar and bookmarks above the page. Both presets start with the recommended options for tabs, the address bar, bookmarks, history and sessions, downloads, passwords and passkeys, and profiles.
+
+On the add-ons screen, click **Install** beside a system and **Options** to adjust it. **All Systems** returns to the list. You can turn off any preset system or change its options. Enabling Space Templates also enables Spaces. Developer Tools starts with the console. Connecting an agent is a separate choice.
+
+Each option shows what it adds and how to use it, including any keyboard shortcuts. Tips update as you change your selection. With **Standard tabs** and **Split View** enabled, drop a web tab on the center of another tab to view both pages side by side. Drop between tabs to reorder them.
+
+**Starting Point** lets you switch between drafts before finishing. **Skip Setup** or **Cancel** leaves the active layout unchanged and keeps files already downloaded. Reopen **Features & Layout…** from **Settings → Add-ons** or **Settings → Layout** to manage the current layout or choose **Change Layout**.
 
 Each catalog layout automatically includes **Web Pages** for its page surface and common shortcuts. **Tabs**, **History**, **Bookmarks** and **Session** can be chosen separately. **Notes** supplies an offline application, a shared document service and a clip button. Press **⌥⌘N** to open it or place it in a panel.
 
@@ -50,10 +59,10 @@ Saved logins and passkeys are on their own page, **browser://passwords**, where 
 
 ## Try the optional add-ons
 
-- Enable **Page Layouts** and press **⌥⌘K** to switch between single page, split view, a comparison grid, link follower, link peek and a draggable page canvas. **⌥⌘A** keeps a reference page beside the others. **⌘-click** opens a link in a new background tab even without a Tabs package.
+- In **Tabs & Workspaces**, choose layouts such as Split View, Comparison Grid, Link Follower, Link Peek and Page Canvas. Press **⌥⌘K** to switch between them. Enable **Reference page** in **Productivity** to keep a page beside the others with **⌥⌘A**. **⌘-click** opens a link in a new background tab even without a Tabs package.
 - Enable **Spaces** and press **⌥⌘X** to group open pages. **Space Templates** adds suggested names. Choose a provider in **Settings → Add-ons → Service Contracts**. See [public services](docs/services.md) for a replacement that keeps your data.
-- Enable **Page Stacks** in Workbench. Type a group name in the right rail and choose **Add current page**. **Page Tree** opens with **⌥⌘T**.
-- Enable **Address Suggestions** and **Calculator and Units**. Type `6 * 7` or `10 ft to m`, highlight the answer and press Return to copy it. Tab inserts a calculation result.
+- Enable **Page Stacks** and add its panel in **Settings → Layout**. Type a group name and choose **Add current page**. **Page Tree** opens with **⌥⌘T**.
+- In **Address Bar**, enable **Calculator** and **Unit conversions** independently. Type `6 * 7` or `10 ft to m`, highlight the answer and press Return to copy it. Tab inserts a calculation result.
 - **⌥⌘P** opens the profile switcher and **⌥⌘R** opens the reading list when their features are installed. With Address Suggestions, try `@read` for the reading list or enable Search Closed Pages and try `@closed`.
 
 The [composition guide](docs/composition.md) covers shell slots, editable row templates, services, permissions and current limits.
@@ -88,9 +97,13 @@ export default defineComponent({
 
 Password components request native operations. Ordinary component state contains login metadata. Only the browser can authorize a fill or a passkey operation. [Typed API](Browser/Resources/PanelDefaults/aria.d.ts) · [Catalog add-ons](Addons) · [Add-on architecture](docs/addon-architecture.md)
 
-## Connect Claude Code
+## Connect MCP clients
 
-Choose the **Claude Code** feature in setup or **Settings → Add-ons**, then open **browser://claude-code** and click **Copy Command**. Paste it in Terminal, and Claude Code can list and open tabs, read pages, click and type, run scripts and take screenshots in your browser. The whole MCP server is an add-on, [`ClaudeCode.js`](Addons/ClaudeCode.js), built on the kernel’s `kernel.http` and `kernel.browser`, so you (or Claude) can add your own tools. Only this Mac can connect, with your profile’s token, and Aria’s own pages such as saved passwords stay out of reach.
+Enable **Developer Tools → MCP Server** in setup or **Settings → Add-ons**. Open **browser://mcp**, choose **Set Up** beside a client and click **Create Token**. Copy the configuration for Codex, Claude Code, Cursor or VS Code. For T3 Code and other Streamable HTTP clients, copy the server URL and the value for the `Authorization` header separately.
+
+Each client can run alongside the others. **Manage** lets you replace or revoke a token independently. Clients configured before this update can continue using the existing shared token. Move each to its own token before revoking the shared one.
+
+The server listens on this Mac at `http://127.0.0.1:47823/mcp`. Anyone with a valid token on this Mac can read and control web pages, run scripts and take screenshots. Keep copied configurations out of shared files and source control. Aria’s internal pages stay private.
 
 ## Give each profile a different setup
 

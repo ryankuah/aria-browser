@@ -1,442 +1,609 @@
 import SwiftUI
 
-/// What setup applies: the features to install and the layout style to place them in.
 struct FeatureSetupChoice: Equatable, Sendable {
     var features: [String]
     var styleID: String
+    var providers: [String: String]
+    var openEditor: Bool
 }
 
-/// Sets a profile up in two steps: choose features, then a layout style that places them.
+/// Downloads are per system. The profile's live components and window change only on Apply.
 struct BrowserOnboardingView: View {
     let profile: BrowserProfile
     let isSwitchingExisting: Bool
-    let features: [AddonCatalog.Feature]
+    let catalog: AddonCatalog?
     let styles: [LayoutStyle]
-    let initialFeatures: Set<String>?
-    let initialStyleID: String?
     let onApply: (FeatureSetupChoice) async throws -> Void
     let onStartBlank: () -> Void
     let onDismiss: (() -> Void)?
 
-    private enum Step { case features, layout }
-
-    @State private var step: Step = .features
-    @State private var selectedFeatures: Set<String> = []
-    @State private var selectedStyleID: String?
-    @State private var styleWasChosen = false
-    @State private var hoveredStyleID: String?
+    @State private var draft: SetupSelection
+    @State private var detail: AddonCatalog.System?
+    @State private var choosingStart: Bool
+    @State private var selectedStyleID: String
+    @State private var savedDrafts: [String: SetupSelection] = [:]
+    @State private var busy: String?
     @State private var errorMessage: String?
-    @State private var isApplying = false
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var notice: String?
+    @State private var scrollID: String?
+    @State private var available: Set<String> = []
 
     init(
-        profile: BrowserProfile,
-        isSwitchingExisting: Bool,
-        features: [AddonCatalog.Feature],
-        styles: [LayoutStyle],
-        initialFeatures: Set<String>? = nil,
-        initialStyleID: String? = nil,
+        profile: BrowserProfile, isSwitchingExisting: Bool, catalog: AddonCatalog?, styles: [LayoutStyle],
+        initialFeatures: Set<String>? = nil, initialStyleID: String? = nil,
         onApply: @escaping (FeatureSetupChoice) async throws -> Void,
-        onStartBlank: @escaping () -> Void,
-        onDismiss: (() -> Void)?
+        onStartBlank: @escaping () -> Void, onDismiss: (() -> Void)?
     ) {
         self.profile = profile
         self.isSwitchingExisting = isSwitchingExisting
-        self.features = features
+        self.catalog = catalog
         self.styles = styles
-        self.initialFeatures = initialFeatures
-        self.initialStyleID = initialStyleID
         self.onApply = onApply
         self.onStartBlank = onStartBlank
         self.onDismiss = onDismiss
-        let preselected = initialFeatures ?? Set(features.filter { $0.recommended ?? false }.map(\.id))
-        _selectedFeatures = State(initialValue: preselected)
-        _selectedStyleID = State(initialValue: initialStyleID)
-        _styleWasChosen = State(initialValue: initialStyleID != nil)
+        _draft = State(initialValue: SetupSelection(catalog: catalog, initial: initialFeatures ?? [],
+                                                    providers: AddonRuntime.shared.stateFile.preferredProviders))
+        _selectedStyleID = State(initialValue: initialStyleID ?? LayoutStyle.recovery.id)
+        _choosingStart = State(initialValue: !isSwitchingExisting)
     }
 
-    private var accentColor: Color {
+    private var accent: Color {
         Color(nsColor: NSColor(hexString: profile.accentHex) ?? .controlAccentColor)
     }
 
-    private var recommendedStyle: LayoutStyle? {
-        LayoutStyle.recommended(in: styles, for: selectedFeatures)
+    private var chosenStyle: LayoutStyle? {
+        styles.first { $0.id == selectedStyleID }
     }
 
-    private var chosenStyle: LayoutStyle? {
-        styles.first { $0.id == selectedStyleID } ?? recommendedStyle
+    private var startingPoints: [LayoutStyle] {
+        // A retired catalog shell may still back an existing profile. Its saved
+        // layout stays editable, but it isn't offered as a new preset.
+        styles.filter { style in
+            style.layout.isEmpty || catalog?.file(named: style.layout) != nil ||
+                AddonRuntime.shared.stateFile.catalogInstalls[style.layout] == nil
+        }
+    }
+
+    private var isScratch: Bool { selectedStyleID == LayoutStyle.recovery.id }
+
+    private func startingFeatures(for styleID: String) -> Set<String> {
+        savedDrafts[styleID]?.selected ?? catalog?.starterFeatureIDs(for: styleID) ?? []
+    }
+
+    private var needsStarter: Bool {
+        savedDrafts[selectedStyleID] == nil && !startingFeatures(for: selectedStyleID).isEmpty
+    }
+
+    private var selectionSummary: String {
+        switch draft.enabled.count {
+        case 0: "Basic browsing is included."
+        case 1: "1 system selected"
+        default: "\(draft.enabled.count) systems selected"
+        }
     }
 
     var body: some View {
-        ZStack {
-            // An explicit opaque base: the window behind can be clear glass, which would show through.
-            backdropBase
-                .ignoresSafeArea()
-            LinearGradient(
-                colors: [.clear, accentColor.opacity(0.10), .clear],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            // Scrolls when the window is too short for the cards; otherwise stays centered.
-            GeometryReader { proxy in
-                ScrollView(.vertical) {
-                    VStack(spacing: 26) {
-                        header
-                        switch step {
-                        case .features: featureGrid
-                        case .layout: styleCards
-                        }
-                        if let errorMessage {
-                            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
-                        }
-                        actions
-                    }
-                    .padding(.horizontal, 36)
-                    .padding(.top, 44)
-                    .padding(.bottom, 28)
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
-                }
-                .scrollBounceBehavior(.basedOnSize)
+        VStack(spacing: 0) {
+            if choosingStart {
+                startingPoint
+            } else if let detail {
+                options(detail)
+            } else {
+                overview
             }
-            .overlay(alignment: .topTrailing) {
-                if let onDismiss {
-                    Button {
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.cancelAction)
-                    .help("Close")
-                    .disabled(isApplying)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 16)
-                }
+            if detail == nil || busy != nil || errorMessage != nil || notice != nil {
+                Divider()
+                footer
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeInOut(duration: 0.18), value: step)
-    }
-
-    // MARK: Header
-
-    private var header: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: profile.icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(accentColor)
-                Text(profile.name)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text(step == .features ? "Step 1 of 2" : "Step 2 of 2")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(Capsule().fill(Color.primary.opacity(0.06)))
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-
-            Text(step == .features ? (isSwitchingExisting ? "Choose Your Features" : "Welcome to Aria") : "Choose a Layout")
-                .font(.system(size: 30, weight: .bold, design: .rounded))
-                .tracking(-0.4)
-
-            Text(step == .features
-                 ? "Pick what this browser should do. Aria downloads each feature’s add-ons from its catalog on GitHub. You can add or remove features later in Settings → Add-ons."
-                 : "Choose where your features go. Afterwards you can move or restyle any part of the window in Settings → Layout.")
-                .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 540)
+        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+        .tint(accent)
+        .disabled(busy != nil)
+        .interactiveDismissDisabled(busy != nil)
+        .onAppear {
+            AddonCatalogStore.shared.rescan(LayoutStore.shared.addonsURL)
+            updateAvailability()
         }
     }
 
-    // MARK: Step 1: features
-
-    private var featureGrid: some View {
-        VStack(spacing: 14) {
-            if features.isEmpty {
-                Label("Aria couldn’t load its feature catalog. You can still choose a layout, and add features later in Settings → Add-ons.",
-                      systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: 560)
-            } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                    ForEach(features.filter { $0.requiredForSetup != true }) { feature in
-                        featureCard(feature)
+    private var startingPoint: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Label(profile.name, systemImage: profile.icon).foregroundStyle(.secondary)
+                    Text("Choose a starting point")
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 198), spacing: 12)], spacing: 12) {
+                        ForEach(startingPoints) { style in
+                            styleCard(style)
+                        }
+                    }
+                    if let style = chosenStyle, needsStarter {
+                        let starters = startingFeatures(for: style.id)
+                        let names = draft.systems.filter { system in
+                            draft.members(system).contains { starters.contains($0.id) }
+                        }.map(\.title)
+                        Text("Includes " + names.formatted(.list(type: .and)) + ". Customize on the next screen.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if isScratch && savedDrafts[selectedStyleID] == nil {
+                        Text("No add-ons selected. Choose systems on the next screen.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Continue with your previous choices.").font(.callout).foregroundStyle(.secondary)
                     }
                 }
-                .frame(maxWidth: 680)
+                .frame(maxWidth: 820, alignment: .leading)
+                .padding(.horizontal, 30).padding(.vertical, 40)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
             }
-            Label("Always included: address bar, back and forward, find in page, zoom, notifications and settings.",
-                  systemImage: "checkmark.seal")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
         }
     }
 
-    private func featureCard(_ feature: AddonCatalog.Feature) -> some View {
-        let catalog = AddonCatalogStore.shared
-        let needed = catalog.packageIDs(for: Array(selectedFeatures.subtracting([feature.id]))).contains(feature.id)
-        let isOn = selectedFeatures.contains(feature.id) || needed
-        let dependencies = feature.dependencies.compactMap { id in
-            features.first { $0.id == id && $0.requiredForSetup != true }?.title
+    private var overview: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Button {
+                        savedDrafts[selectedStyleID] = draft
+                        errorMessage = nil
+                        choosingStart = true
+                    } label: {
+                        Label(isSwitchingExisting ? "Change Layout" : "Starting Point", systemImage: "chevron.left")
+                    }
+                    Spacer()
+                    Label(profile.name, systemImage: profile.icon).foregroundStyle(.secondary)
+                }
+                Text("Choose add-ons").font(.system(size: 24, weight: .bold, design: .rounded))
+                if draft.systems.isEmpty {
+                    Text("The catalog is unavailable. You can add systems later in Settings → Add-ons.")
+                } else {
+                    if isScratch {
+                        Text("Custom layout · Place installed controls in the layout editor.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else if let chosenStyle {
+                        Text(chosenStyle.title + " · " + chosenStyle.summary)
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 10) {
+                        ForEach(draft.systems) { system in
+                            systemCard(system).id(system.id)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+            }
+            .frame(maxWidth: 820)
+            .padding(.horizontal, 30)
+            .padding(.top, 38)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity)
         }
+        .scrollPosition(id: $scrollID)
+    }
+
+    private func systemCard(_ system: AddonCatalog.System) -> some View {
+        let enabled = draft.enabled.contains(system.id)
+        let count = draft.members(system).filter { draft.selected.contains($0.id) }.count
+        let installed = available.contains(system.id)
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                if isOn { selectedFeatures.remove(feature.id) } else { selectedFeatures.insert(feature.id) }
+            if enabled {
+                errorMessage = nil
+                notice = nil
+                detail = system
+            } else {
+                var next = draft
+                next.toggle(system)
+                change(to: next, id: system.id)
             }
         } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: feature.icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(isOn ? accentColor : .secondary)
-                    .frame(width: 30, height: 30)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill((isOn ? accentColor : Color.secondary).opacity(0.12)))
+            HStack(spacing: 10) {
+                Image(systemName: system.icon).font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(enabled ? accent : .secondary)
+                    .frame(width: 33, height: 33)
+                    .background((enabled ? accent : Color.secondary).opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(feature.title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    if needed { Text("Included with your selection").font(.caption).foregroundStyle(accentColor) }
-                    if !dependencies.isEmpty { Text("Includes " + dependencies.joined(separator: ", ")).font(.caption) }
-                    Text(feature.summary)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                    Text(system.title).font(.system(size: 13, weight: .semibold))
+                    Text(system.summary).font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
                 }
-                Spacer(minLength: 4)
-                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(isOn ? accentColor : Color.secondary.opacity(0.45))
+                Spacer(minLength: 0)
+                if busy == system.id {
+                    ProgressView().controlSize(.small)
+                } else if enabled {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text("Options")
+                            Image(systemName: "chevron.right").font(.caption2.bold())
+                        }.foregroundStyle(accent)
+                        Text("\(count) on").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(installed ? "Enable" : "Install").foregroundStyle(accent)
+                        .padding(.horizontal, 11).padding(.vertical, 5)
+                        .background(accent.opacity(0.1), in: Capsule())
+                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(isOn ? 0.95 : 0.72))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isOn ? accentColor : Color.primary.opacity(0.10), lineWidth: isOn ? 2 : 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .font(.callout.weight(.medium))
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 13).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 67, alignment: .leading)
+            .background(cardBackground(selected: enabled))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(needed)
-        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityHint(enabled ? "Open options" : installed ? "Enable this system" : "Install this system")
     }
 
-    // MARK: Step 2: layout
-
-    private var styleCards: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 20)], spacing: 20) {
-            ForEach(styles) { style in
-                styleCard(style)
+    private func options(_ system: AddonCatalog.System) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { back() } label: { Label("All Systems", systemImage: "chevron.left") }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                if draft.enabled.contains(system.id) {
+                    Button("Turn Off System") {
+                        var next = draft
+                        next.toggle(system)
+                        change(to: next, id: system.id)
+                        back()
+                    }
+                }
+            }
+            .padding(.top, 36).padding(.bottom, 16)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Label(system.title, systemImage: system.icon).font(.title2.bold())
+                    let members = draft.members(system)
+                    VStack(spacing: 0) {
+                        ForEach(members) { feature in
+                            if feature.id != members.first?.id { Divider() }
+                            optionRow(feature, system: system)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .background(cardBackground(selected: false))
+                }
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .frame(maxWidth: 760)
+        .frame(maxWidth: 700)
+        .padding(.horizontal, 30)
+    }
+
+    private func optionRow(_ feature: AddonCatalog.Feature, system: AddonCatalog.System) -> some View {
+        let on = draft.selected.contains(feature.id)
+        let dependencies = draft.features.filter { $0.system != nil && feature.dependencies.contains($0.id) }
+        let nested = dependencies.contains { $0.system == system.id }
+        let dependents = draft.dependents(of: [feature.id])
+        let affected = draft.features.filter { dependents.contains($0.id) && $0.system != system.id }.map(\.title)
+        let added = dependencies.filter { $0.system != system.id && !draft.selected.contains($0.id) }.map(\.title)
+        return Toggle(isOn: Binding(get: { on }, set: { _ in
+            var next = draft
+            next.toggle(feature)
+            change(to: next, id: feature.id)
+        })) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: feature.icon).frame(width: 20).foregroundStyle(on ? accent : .secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(feature.title).fontWeight(.medium)
+                    Text(feature.summary).foregroundStyle(.secondary).font(.callout)
+                    FeatureUsage(feature: feature, selection: draft.selected)
+                    if !on && !added.isEmpty {
+                        Text("Also turns on " + added.joined(separator: ", ")).font(.caption).foregroundStyle(accent)
+                    } else if on && !affected.isEmpty {
+                        Text("Turning off also disables " + affected.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if busy == feature.id { ProgressView().controlSize(.small) }
+            }
+        }
+        .toggleStyle(.switch).controlSize(.small)
+        .accessibilityElement(children: .combine)
+        .padding(.leading, nested ? 28 : 0).padding(.vertical, 13)
     }
 
     private func styleCard(_ style: LayoutStyle) -> some View {
-        let isSelected = chosenStyle?.id == style.id
-        let isHovered = hoveredStyleID == style.id
-        let isRecommended = recommendedStyle?.id == style.id && styles.count > 1
-
+        let selected = style.id == chosenStyle?.id
         return Button {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                selectedStyleID = style.id
-                styleWasChosen = true
-            }
+            selectedStyleID = style.id
         } label: {
-            VStack(alignment: .leading, spacing: 14) {
-                miniature(for: style)
-                    .frame(height: 164)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-
-                HStack(alignment: .center, spacing: 8) {
-                    Text(style.title)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    if isRecommended {
-                        Text("Recommended")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(accentColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(accentColor.opacity(0.14)))
-                    }
-                    Spacer()
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(isSelected ? accentColor : Color.secondary.opacity(0.45))
+            VStack(alignment: .leading, spacing: 12) {
+                let features = startingFeatures(for: style.id)
+                LayoutIllustration(style: style, features: features, accent: accent)
+                    .frame(height: 134).accessibilityHidden(true)
+                HStack {
+                    Text(style.title).font(.headline)
+                    Spacer(minLength: 4)
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? accent : .secondary)
                 }
-
-                Text(style.summary)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-
-                Divider().opacity(0.45)
-
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(style.highlights, id: \.text) { highlight in
-                        HStack(spacing: 8) {
-                            Image(systemName: highlight.icon)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isSelected ? accentColor : .secondary)
-                                .frame(width: 15)
-                            Text(highlight.text)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
+                Text(style.summary).font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading).lineLimit(3, reservesSpace: true)
             }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(isSelected ? 0.95 : 0.72))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
-                        lineWidth: isSelected ? 2 : 1
-                    )
-            )
-            .shadow(
-                color: isSelected ? accentColor.opacity(0.18) : Color.black.opacity(0.08),
-                radius: isSelected ? 16 : 8,
-                y: isSelected ? 6 : 3
-            )
-            .scaleEffect(isSelected ? 1.01 : (isHovered ? 1.004 : 1.0))
+            .padding(12)
+            .background(cardBackground(selected: selected))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.15)) {
-                hoveredStyleID = hovering ? style.id : (hoveredStyleID == style.id ? nil : hoveredStyleID)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel(style.title)
+        .accessibilityHint(style.summary)
+    }
+
+    private func cardBackground(selected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+            .fill(Color(nsColor: .controlBackgroundColor))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(selected ? accent.opacity(0.75) : Color.primary.opacity(0.1), lineWidth: selected ? 1.5 : 1))
+    }
+
+    private var footer: some View {
+        VStack(spacing: 10) {
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange).lineLimit(3).help(errorMessage)
             }
-        }
-    }
-
-    @ViewBuilder
-    private func miniature(for style: LayoutStyle) -> some View {
-        ZStack {
-            accentColor.opacity(0.14)
-            Image(systemName: style.icon)
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(accentColor)
-        }
-    }
-
-    // MARK: Actions
-
-    private var actions: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                if step == .layout {
-                    Button {
-                        step = .features
-                    } label: {
-                        Label("Back", systemImage: "chevron.left")
-                            .padding(.vertical, 10)
-                            .padding(.horizontal, 12)
-                    }
-                    .controlSize(.large)
-                    .disabled(isApplying)
-                }
-                Button {
-                    if step == .features {
-                        if !styleWasChosen { selectedStyleID = recommendedStyle?.id }
-                        step = .layout
+            HStack(spacing: 14) {
+                if detail == nil {
+                    if let onDismiss {
+                        Button("Cancel", action: onDismiss).keyboardShortcut(.cancelAction)
                     } else {
-                        applySelected()
+                        Button("Skip Setup", action: onStartBlank)
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        if isApplying {
-                            ProgressView().controlSize(.small)
-                            Text("Downloading Add-ons…")
-                                .font(.system(size: 14, weight: .semibold))
-                        } else {
-                            Text(step == .features ? "Continue" : "Set Up with \(chosenStyle?.title ?? "This Layout")")
-                                .font(.system(size: 14, weight: .semibold))
-                            Image(systemName: "arrow.right")
-                                .font(.system(size: 12.5, weight: .semibold))
+                }
+                if busy != nil {
+                    ProgressView().controlSize(.small)
+                    Text(busy == "apply" ? "Applying setup…" : "Installing…")
+                } else if errorMessage == nil && !choosingStart {
+                    Text(notice ?? selectionSummary)
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer()
+                if detail == nil, let style = chosenStyle {
+                    if choosingStart {
+                        Button(needsStarter ? "Install & Continue" : "Continue") { begin(style) }
+                            .controlSize(.large).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    } else {
+                        if isScratch && !isSwitchingExisting {
+                            Button("Open Layout Editor") { apply(style, openEditor: true) }
                         }
+                        Button(isSwitchingExisting ? "Apply Changes" : "Finish Setup") { apply(style) }
+                            .controlSize(.large).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     }
-                    .frame(minWidth: 240)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 20)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(accentColor)
-                .controlSize(.large)
-                .disabled(isApplying || (step == .layout && chosenStyle == nil))
-                .keyboardShortcut(.defaultAction)
-            }
-
-            HStack(spacing: 16) {
-                if !isSwitchingExisting {
-                    Button("Skip Setup") {
-                        onStartBlank()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .disabled(isApplying)
-                } else if let onDismiss {
-                    Button("Cancel") {
-                        onDismiss()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .disabled(isApplying)
                 }
             }
         }
+        .frame(maxWidth: 820)
+        .padding(.horizontal, 30).padding(.vertical, 14)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
     }
 
-    private var backdropBase: Color {
-        colorScheme == .dark ? Color(white: 0.12) : Color(white: 0.96)
+    private func begin(_ style: LayoutStyle) {
+        let next = savedDrafts[style.id] ?? SetupSelection(
+            catalog: catalog, initial: startingFeatures(for: style.id),
+            providers: AddonRuntime.shared.stateFile.preferredProviders
+        )
+        change(to: next, id: "starter", starting: true)
     }
 
-    private func applySelected() {
-        guard let style = chosenStyle else { return }
-        // Keep the catalog's order so the saved list is stable.
-        let ordered = features.map(\.id).filter(selectedFeatures.contains)
-            + selectedFeatures.subtracting(features.map(\.id)).sorted()
-        isApplying = true
+    private func back() {
+        detail = nil
+        notice = nil
         errorMessage = nil
-        Task { @MainActor in
-            do {
-                try await onApply(FeatureSetupChoice(features: ordered, styleID: style.id))
-            } catch is CancellationError {
-                // The profile changed while downloading; that profile's own setup takes over.
-            } catch {
-                errorMessage = error.localizedDescription
+    }
+
+    private func updateAvailability() {
+        let store = AddonCatalogStore.shared
+        available = Set(draft.systems.compactMap { system in
+            var next = draft
+            guard !draft.enabled.contains(system.id) else { return nil }
+            next.toggle(system)
+            let files = store.files(for: Array(next.selected.subtracting(draft.selected)))
+            return !files.isEmpty && files.allSatisfy { store.localHashes[$0.name] != nil } ? system.id : nil
+        })
+    }
+
+    private func change(to next: SetupSelection, id: String, starting: Bool = false) {
+        let new = starting ? (needsStarter ? next.selected : []) : next.selected.subtracting(draft.selected)
+        errorMessage = nil
+        notice = nil
+        func accept() {
+            if let detail {
+                let added = next.features.filter { $0.system != nil && $0.system != detail.id && new.contains($0.id) }
+                if !added.isEmpty { notice = "Also enabled " + added.map(\.title).joined(separator: ", ") }
             }
-            isApplying = false
+            draft = next
+            if starting { choosingStart = false }
+            updateAvailability()
         }
+        guard !new.isEmpty, let catalog else { accept(); return }
+        busy = id
+        let directory = LayoutStore.shared.addonsURL
+        Task { @MainActor in
+            defer { busy = nil }
+            do {
+                let source = AddonCatalogStore.shared
+                let files = try source.resolvedFiles(for: new.sorted(), in: catalog)
+                let failures = await source.install(files, into: directory)
+                guard directory == LayoutStore.shared.addonsURL else { return }
+                if failures.isEmpty { accept() }
+                else { errorMessage = failures.values.sorted().first }
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func apply(_ style: LayoutStyle, openEditor: Bool = false) {
+        busy = "apply"
+        errorMessage = nil
+        let choice = FeatureSetupChoice(features: draft.selected.sorted(), styleID: style.id, providers: draft.providerChanges, openEditor: openEditor)
+        Task { @MainActor in
+            defer { busy = nil }
+            do { try await onApply(choice) }
+            catch is CancellationError {}
+            catch { errorMessage = error.localizedDescription }
+        }
+    }
+}
+
+/// Setup uses the draft selection. Settings uses the active profile. The same
+/// signed hints are available before downloading or running any component.
+struct FeatureUsage: View {
+    let feature: AddonCatalog.Feature
+    let selection: Set<String>
+    @ObservedObject private var keybinds = KeybindStore.shared
+    @ObservedObject private var layout = LayoutStore.shared
+
+    var body: some View {
+        let bindings = keybinds.componentBindings(in: layout.userComponents.filter { component in
+            guard let file = component.source?.lastPathComponent else { return false }
+            return feature.files.contains(file)
+        })
+        let tips = feature.usage(for: selection)
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(tips.indices, id: \.self) { index in
+                let tip = tips[index]
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    if let keys = tip.keys {
+                        Text(Self.shortcutLabel(keys, bindings: bindings))
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                    } else {
+                        Image(systemName: tip.icon ?? "lightbulb")
+                            .frame(width: 15).foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                    Text(tip.text).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .font(.caption)
+        .padding(.top, 2)
+    }
+
+    static func shortcutLabel(_ keys: [String], bindings: [ComponentShortcutRow]) -> String {
+        let declared = keys.compactMap(KeyShortcut.init)
+        let mapped = declared.map { key in bindings.first { $0.original == key }?.shortcut ?? key }
+        if mapped == declared, mapped.count > 3, let first = mapped.first, let last = mapped.last,
+           mapped.enumerated().allSatisfy({ index, key in
+               var expected = first
+               expected.key = String(index + 1)
+               return key == expected
+           }) {
+            return first.display + "–" + last.display
+        }
+        return mapped.map(\.display).joined(separator: "  ")
+    }
+}
+
+/// A catalog-driven schematic. No shell code runs before the user applies a layout.
+private struct LayoutIllustration: View {
+    let style: LayoutStyle
+    let features: Set<String>
+    let accent: Color
+
+    private func has(_ id: String?) -> Bool { id.map(features.contains) ?? false }
+
+    var body: some View {
+        if let preview = style.preview {
+            VStack(spacing: 0) {
+                if preview.position == .top && has(preview.tabs) {
+                    HStack(spacing: 3) {
+                        pageLabel("Atlas", color: accent)
+                        pageLabel("Inbox", color: .orange)
+                        Spacer()
+                        Image(systemName: "plus")
+                    }.padding(4)
+                }
+                if preview.position != .leading { address(preview) }
+                if preview.position == .top && has(preview.bookmarks) {
+                    HStack(spacing: 6) {
+                        Label("News", systemImage: "bookmark.fill")
+                        Label("Music", systemImage: "music.note")
+                        Spacer()
+                    }.padding(.horizontal, 7).padding(.bottom, 4)
+                }
+                HStack(spacing: 0) {
+                    if preview.position == .leading { rail(preview) }
+                    page
+                    if preview.position == .trailing {
+                        rail(preview)
+                    }
+                }
+            }
+            .font(.system(size: 7, weight: .medium))
+            .background(accent.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.09)))
+        } else if style.id == LayoutStyle.recovery.id {
+            VStack(spacing: 0) {
+                Capsule().fill(.background).frame(height: 11).padding(5)
+                Rectangle().fill(.background)
+            }
+            .background(accent.opacity(0.1))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.09)))
+        } else {
+            Image(systemName: style.icon).font(.largeTitle).foregroundStyle(accent)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func address(_ preview: LayoutStyle.Preview) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "chevron.left")
+            Image(systemName: "chevron.right")
+            Capsule().fill(.background).frame(height: 11)
+            if has(preview.downloads) { Image(systemName: "arrow.down.circle") }
+        }.padding(5)
+    }
+
+    private func rail(_ preview: LayoutStyle.Preview) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if preview.position == .leading { address(preview) }
+            if has(preview.bookmarks) {
+                HStack {
+                    Image(systemName: "bookmark.fill")
+                    Image(systemName: "music.note")
+                    Image(systemName: "star.fill")
+                }.padding(3)
+            }
+            if has(preview.tabs) {
+                pageLabel("Atlas", color: accent)
+                pageLabel("Inbox", color: .orange)
+            }
+            Spacer(minLength: 0)
+        }.frame(width: 53).padding(4)
+    }
+
+    private func pageLabel(_ title: String, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 5, height: 5)
+            Text(title)
+        }.padding(.vertical, 3).padding(.horizontal, 5)
+            .background(.background.opacity(0.85), in: RoundedRectangle(cornerRadius: 4))
+    }
+
+    private var page: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Image(systemName: "globe").foregroundStyle(accent)
+                Text("Atlas").font(.system(size: 9, weight: .bold))
+                Spacer()
+                Image(systemName: "line.3.horizontal")
+            }
+            RoundedRectangle(cornerRadius: 4).fill(accent.opacity(0.15))
+                .overlay(Image(systemName: "mountain.2.fill").resizable().scaledToFit()
+                    .foregroundStyle(accent.opacity(0.7)).frame(maxHeight: 15).padding(2))
+            Capsule().fill(.secondary.opacity(0.25)).frame(height: 3)
+            Capsule().fill(.secondary.opacity(0.18)).frame(width: 54, height: 3)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
     }
 }

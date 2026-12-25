@@ -79,6 +79,31 @@ interface PageFailure {
   readonly isCertificateError: boolean;
 }
 
+/** An action advertised by a page detector add-on for a live detected target. */
+interface PageTargetAction {
+  readonly id: string;
+  readonly title?: string;
+  readonly icon?: string;
+  readonly value?: string;
+  readonly active?: boolean;
+  readonly enabled: boolean;
+  readonly arg?: JSONData;
+}
+
+/** A detected interactive element published by a page detector add-on, keyed by its anchor id. */
+interface PageTarget {
+  readonly anchor: string;
+  readonly id: string;
+  readonly detector: string;
+  readonly placement: "corner" | "below";
+  /** The element's rectangle in the tab's page CSS pixels. */
+  readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  /** Detector-published state (for example speed/muted/paused for a video, or non-secret field metadata). */
+  readonly state: Readonly<Record<string, JSONData>>;
+  /** Controls advertised by the detector that UI components can invoke via `page.targetAction(...)`. */
+  readonly actions: readonly PageTargetAction[];
+}
+
 interface PageState {
   /** 1 is actual size. */
   readonly zoom: number;
@@ -99,6 +124,8 @@ interface PageState {
   readonly failed: boolean;
   /** Failure details when `failed` is true; otherwise null. */
   readonly failure: PageFailure | null;
+  /** Live page targets reported by active detector add-ons on the focused page, keyed by anchor id. */
+  readonly targets: Readonly<Record<string, PageTarget>>;
 }
 
 /** Shared state for address editing across address fields and suggestions. */
@@ -298,7 +325,7 @@ interface PagesState {
   readonly channels: Readonly<Record<string, Readonly<Record<string, JSONData>>>>;
   readonly focused: string | null;
   readonly workspace: string | null;
-  readonly workspaces: readonly { name: string; title: string; icon: string }[];
+  readonly workspaces: readonly { name: string; title: string; icon: string; commands: readonly string[] }[];
   /** Scoped to this component and restored with the page. Up to 16 KiB per page and 256 KiB per component. */
   readonly metadata: Readonly<Record<string, JSONData>>;
 }
@@ -398,7 +425,7 @@ type Command =
   | `${string}.${string}`
   | "useWorkspace" | "openPage" | "pageMetadata" | "closePage" | "focusPage" | "requestService"
   | "back" | "forward" | "reload" | "stop" | "retry" | "zoomIn" | "zoomOut" | "resetZoom" | "copyLink" | "copy"
-  | "togglePermission" | "find" | "findNext" | "findPrevious" | "clearFind" | "evalPage"
+  | "togglePermission" | "find" | "findNext" | "findPrevious" | "clearFind" | "evalPage" | "pageTargetAction"
   | "newPage" | "closePage" | "reopenPage" | "restorePage" | "movePage" | "navigatePage"
   | "mutePage" | "saveBookmark"
   | "switchProfile" | "openProfiles" | "openKeybinds" | "resetLayout"
@@ -488,6 +515,8 @@ interface PageAPI<R> {
   editAddress(): R;
   /** Evaluates JavaScript in the active tab (or `pageId`). Interactive actions only. */
   eval(code: string | (() => void), pageId?: string): R;
+  /** Invokes an action advertised by a page detector on its live target for `anchor`. Direct click only. */
+  targetAction(anchor: string, action: string, arg?: JSONData): R;
 }
 
 interface ProfilesAPI<R> {
@@ -996,6 +1025,8 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
   workspace?(pages: PagesState, local: Local, props: ResolvedProps<Props>): WorkspacePlan | undefined;
   /** The component's name. Starts with a capital letter; letters and digits only. */
   name: string;
+  /** File version used by the signed add-on catalog. Defaults to 1.0.0. */
+  version?: string;
   /** The name shown in the layout editor. Defaults to `name`. */
   title?: string;
   /** An SF Symbol name. */
@@ -1113,8 +1144,8 @@ interface ComponentSpec<Props extends Record<string, PropDeclaration<JSONValue>>
    *  `item.action` holds the button's `id` (or `"dismiss"`). */
   select?(aria: Aria, state: BrowserState, local: Local, item: ListItem, props: ResolvedProps<Props>,
           input: Readonly<Record<string, string>>): void;
-  /** Dropped plain text, and the next row id (null at the end). */
-  drop?(aria: Aria, state: BrowserState, local: Local, event: { text: string; before: string | null }): void;
+  /** A gap supplies the next row id (null at the end). A center drop supplies onto instead. */
+  drop?(aria: Aria, state: BrowserState, local: Local, event: { text: string; before: string | null; onto?: string }): void;
   /** A key the list doesn't use itself, like "tab", from a Field steering it. */
   key?(aria: Aria, state: BrowserState, local: Local, key: string, props: ResolvedProps<Props>,
        input: Readonly<Record<string, string>>, item: ListItem | null): void;
@@ -1183,6 +1214,8 @@ interface ListItem {
   readonly keys?: readonly string[];
   readonly menu?: readonly ({ id: string; label: string; icon?: string; destructive?: boolean; enabled?: boolean } | { divider: true })[];
   readonly drag?: string;
+  /** Allow a drop onto this row as well as insertion between rows. */
+  readonly acceptsDrop?: boolean;
   readonly iconAction?: string;
   readonly closeOnHover?: boolean;
   readonly score?: number;
@@ -1578,7 +1611,7 @@ interface AddonSpec {
   readonly requires?: Readonly<Record<string, string>>;
   /** Optional contracts injected as `null` when unavailable. */
   readonly optionalRequires?: Readonly<Record<string, string>>;
-  /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"browser"`, `"serve:<port>"`, `"events"`, or `"net:<host-pattern>"`. */
+  /** Kernel capabilities requested: `"sqlite"`, `"fs"`, `"secrets"`, `"browser"`, `"serve:<port>"`, `"events"`, `"site-script:<contract>"`, or `"net:<host-pattern>"`. */
   /** read:browser.history, read:browser.bookmarks, read:browser.downloads, read:browser.settings
    * and read:browser.profiles grant the named section without granting page automation. */
   readonly permissions?: readonly string[];

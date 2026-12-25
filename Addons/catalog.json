@@ -10,8 +10,57 @@
       "icon": "globe",
       "id": "pages",
       "requiredForSetup": true,
-      "summary": "Place live pages, navigate, search, zoom and open links in the background.",
+      "summary": "Browse web pages, follow links and navigate with the keyboard.",
       "title": "Web Pages",
+      "usage": [
+        {
+          "keys": [
+            "cmd+t",
+            "cmd+w"
+          ],
+          "text": "New tab · Close tab"
+        },
+        {
+          "keys": [
+            "cmd+l",
+            "cmd+r"
+          ],
+          "text": "Edit address · Reload"
+        },
+        {
+          "keys": [
+            "cmd+[",
+            "cmd+]"
+          ],
+          "text": "Back · Forward"
+        },
+        {
+          "keys": [
+            "cmd+f",
+            "cmd+g",
+            "cmd+shift+g"
+          ],
+          "text": "Find · Next match · Previous match"
+        },
+        {
+          "keys": [
+            "cmd+=",
+            "cmd+shift+plus"
+          ],
+          "text": "Zoom in"
+        },
+        {
+          "keys": [
+            "cmd+-",
+            "cmd+0"
+          ],
+          "text": "Zoom out · Reset zoom"
+        },
+        {
+          "icon": "hand.draw",
+          "text": "⌘-click a link to open it in the background. Add Shift to switch to it."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -25,8 +74,60 @@
       "icon": "square.on.square",
       "id": "tabs",
       "recommended": true,
-      "summary": "Organize open pages with draggable, editable tab rows and number shortcuts.",
-      "title": "Tabs",
+      "summary": "Switch, close, mute and reorder tabs.",
+      "system": "organize",
+      "title": "Standard tabs",
+      "usage": [
+        {
+          "keys": [
+            "cmd+1",
+            "cmd+2",
+            "cmd+3",
+            "cmd+4",
+            "cmd+5",
+            "cmd+6",
+            "cmd+7",
+            "cmd+8",
+            "cmd+9"
+          ],
+          "text": "Select by position, counting bookmarks first."
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Drag between tabs to reorder them."
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Drag a web tab onto the center of another tab to open both in Split View.",
+          "when": "split"
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Drag a tab onto the bookmarks bar or grid to save it.",
+          "when": "bookmarks"
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "PageStacks.js"
+      ],
+      "icon": "square.stack",
+      "id": "stacks",
+      "recommended": false,
+      "summary": "Group open pages by name.",
+      "system": "organize",
+      "title": "Page Stacks",
+      "usage": [
+        {
+          "icon": "rectangle.3.group",
+          "text": "Place Page Stacks in Settings → Layout. Type a name and choose Add current page."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -34,13 +135,273 @@
         "pages"
       ],
       "files": [
-        "Session.js"
+        "PageTree.js"
       ],
-      "icon": "clock.arrow.circlepath",
-      "id": "session",
-      "recommended": true,
-      "summary": "Set startup focus and reopen closed pages with ⇧⌘T.",
-      "title": "Session controls",
+      "icon": "list.bullet.indent",
+      "id": "pageTree",
+      "recommended": false,
+      "summary": "See which pages opened other pages.",
+      "system": "organize",
+      "title": "Page Tree",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+t"
+          ],
+          "text": "Open the tree and filter by title or address."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "Spaces.js",
+        "SpaceSwitcher.js"
+      ],
+      "icon": "square.grid.2x2",
+      "id": "spaces",
+      "recommended": false,
+      "summary": "Organize open pages into named collections.",
+      "system": "organize",
+      "title": "Spaces",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+x"
+          ],
+          "text": "Open Spaces, choose a space and add the current page."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "spaces"
+      ],
+      "files": [
+        "SpaceTemplates.js"
+      ],
+      "icon": "text.badge.plus",
+      "id": "spaceTemplates",
+      "recommended": false,
+      "summary": "Suggest space names and remove extra spaces from names.",
+      "system": "organize",
+      "title": "Space Templates",
+      "usage": [
+        {
+          "text": "Choose Research, Work or Personal in the Spaces panel."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "WorkspacePicker.js"
+      ],
+      "icon": "rectangle.3.group",
+      "id": "workspaces",
+      "recommended": false,
+      "summary": "Switch between the page layouts you enable below.",
+      "system": "organize",
+      "title": "Page layout picker",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+k"
+          ],
+          "text": "Open the layout picker or return to Single page."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "workspaces"
+      ],
+      "files": [
+        "SplitView.js"
+      ],
+      "icon": "rectangle.split.2x1",
+      "id": "split",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Show two live pages side by side.",
+      "system": "organize",
+      "title": "Split View",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+s"
+          ],
+          "text": "Toggle Split View with two or more web pages open."
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Drag a web tab onto the center of another tab to open both in Split View.",
+          "when": "tabs"
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Option-click a link to open it in the other pane."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "workspaces"
+      ],
+      "files": [
+        "CompareGrid.js"
+      ],
+      "icon": "square.grid.2x2",
+      "id": "grid",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Compare up to four pages in tab order.",
+      "system": "organize",
+      "title": "Comparison Grid",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+g"
+          ],
+          "text": "Toggle the grid. Click any pane to focus it."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "workspaces"
+      ],
+      "files": [
+        "PageCanvas.js"
+      ],
+      "icon": "rectangle.3.group",
+      "id": "canvas",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Arrange up to six live pages on a canvas.",
+      "system": "organize",
+      "title": "Page Canvas",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+b"
+          ],
+          "text": "Toggle the canvas. Drag page titles to move them."
+        },
+        {
+          "keys": [
+            "cmd+opt+z"
+          ],
+          "text": "Expand the focused page or return to the canvas."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "workspaces"
+      ],
+      "files": [
+        "LinkPeek.js"
+      ],
+      "icon": "macwindow.on.rectangle",
+      "id": "peek",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Preview a link over its original page.",
+      "system": "organize",
+      "title": "Link Peek",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+e"
+          ],
+          "text": "Toggle Link Peek. Option-click a link to preview it."
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Click the page behind the preview to return."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "workspaces"
+      ],
+      "files": [
+        "Follower.js"
+      ],
+      "icon": "arrow.right.square",
+      "id": "follow",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Keep a list of results visible while you browse links.",
+      "system": "organize",
+      "title": "Link Follower",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+f"
+          ],
+          "text": "Toggle Link Follower. Click links on the left to open them on the right."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "AdaptivePair.js"
+      ],
+      "icon": "rectangle.split.2x1",
+      "id": "adaptive",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Arrange two pages side by side or stack them in a tall space.",
+      "system": "organize",
+      "title": "Adaptive panes",
+      "usage": [
+        {
+          "icon": "rectangle.3.group",
+          "text": "Place Adaptive panes in Settings → Layout and resize the panel to change its orientation."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "ActivityFeed.js",
+        "SoundCards.js",
+        "DuplicateCards.js"
+      ],
+      "icon": "bell",
+      "id": "activity",
+      "recommended": false,
+      "summary": "Show audio controls, duplicate pages and add-on messages.",
+      "system": "organize",
+      "title": "Activity Cards",
+      "usage": [
+        {
+          "icon": "rectangle.3.group",
+          "text": "Place the Activity panel in Settings → Layout."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -49,16 +410,151 @@
       ],
       "files": [
         "Suggestions.js",
-        "Omnibox.js",
-        "HistoryMatches.js",
-        "BookmarkMatches.js",
-        "TabMatches.js"
+        "Omnibox.js"
       ],
       "icon": "text.magnifyingglass",
       "id": "suggestions",
       "recommended": true,
-      "summary": "Suggests open tabs, bookmarks and history as you type an address, and fills in the one you arrow to.",
+      "summary": "Show matching pages and search results below the address field.",
+      "system": "address",
       "title": "Address Suggestions",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Use ↑ and ↓ to preview a result. Press Return to open it."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "suggestions"
+      ],
+      "files": [
+        "TabMatches.js"
+      ],
+      "icon": "square.on.square",
+      "id": "openMatches",
+      "recommended": true,
+      "splitFrom": "suggestions",
+      "summary": "Find open pages by title or address.",
+      "system": "address",
+      "title": "Open pages",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "In a new tab, choose Switch to Tab to focus the existing page."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "suggestions"
+      ],
+      "files": [
+        "BookmarkMatches.js"
+      ],
+      "icon": "bookmark",
+      "id": "bookmarkMatches",
+      "recommended": true,
+      "splitFrom": "suggestions",
+      "summary": "Show saved sites in address suggestions.",
+      "system": "address",
+      "title": "Bookmark suggestions",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Type part of a saved site’s name or address. Press Tab to complete a matching domain."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "suggestions"
+      ],
+      "files": [
+        "HistoryMatches.js"
+      ],
+      "icon": "clock",
+      "id": "historyMatches",
+      "recommended": true,
+      "splitFrom": "suggestions",
+      "summary": "Include previous visits in address suggestions.",
+      "system": "address",
+      "title": "History suggestions",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Type part of a page title or address and select a past visit."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "suggestions"
+      ],
+      "files": [
+        "Calculator.js"
+      ],
+      "icon": "function",
+      "id": "instantAnswers",
+      "recommended": false,
+      "summary": "Calculate expressions in the address field.",
+      "system": "address",
+      "title": "Calculator",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Try 6 * 7. Press Tab to use the result or Return to copy it."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "suggestions"
+      ],
+      "files": [
+        "UnitMatches.js"
+      ],
+      "icon": "ruler",
+      "id": "units",
+      "recommended": false,
+      "splitFrom": "instantAnswers",
+      "summary": "Convert measurements in the address field.",
+      "system": "address",
+      "title": "Unit conversions",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Try 10 ft to m or 100 °C in °F. Press Return to copy the answer."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "suggestions",
+        "session"
+      ],
+      "files": [
+        "ClosedMatches.js"
+      ],
+      "icon": "clock.arrow.circlepath",
+      "id": "recentSearch",
+      "recommended": false,
+      "summary": "Find and reopen a recently closed page.",
+      "system": "address",
+      "title": "Search Closed Pages",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Type @closed followed by a title or address, then choose a result."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -72,8 +568,47 @@
       "icon": "bookmark",
       "id": "bookmarks",
       "recommended": true,
-      "summary": "Save pages to a bookmark bar or grid.",
+      "summary": "Save sites to the bookmarks bar or sidebar grid.",
+      "system": "saved",
       "title": "Bookmarks",
+      "usage": [
+        {
+          "keys": [
+            "cmd+d"
+          ],
+          "text": "Pin the current site or release its tab."
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Drag a tab onto the bookmarks bar or grid to save it.",
+          "when": "tabs"
+        },
+        {
+          "icon": "hand.draw",
+          "text": "Right-click a bookmark to edit its URL or remove it."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "bookmarks"
+      ],
+      "files": [
+        "AlphabeticalBookmarks.js"
+      ],
+      "icon": "textformat.abc",
+      "id": "bookmarkOrder",
+      "providerFor": "browser.bookmarks",
+      "recommended": false,
+      "summary": "Sort saved sites alphabetically in this profile.",
+      "system": "saved",
+      "title": "Sort bookmarks alphabetically",
+      "usage": [
+        {
+          "text": "Choose the bookmark provider in Settings → Add-ons → Service Contracts."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -87,8 +622,92 @@
       "icon": "clock.arrow.circlepath",
       "id": "history",
       "recommended": true,
-      "summary": "Browse previous visits and navigation journeys.",
-      "title": "History",
+      "summary": "Record visits and group related pages into journeys.",
+      "system": "visits",
+      "title": "Browsing history",
+      "usage": [
+        {
+          "keys": [
+            "cmd+y"
+          ],
+          "text": "Open browser://history to search visits and journeys."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "Session.js"
+      ],
+      "icon": "clock.arrow.circlepath",
+      "id": "session",
+      "recommended": true,
+      "summary": "Remember recently closed pages.",
+      "system": "visits",
+      "title": "Reopen closed pages",
+      "usage": [
+        {
+          "keys": [
+            "cmd+shift+t"
+          ],
+          "text": "Reopen the last page you closed."
+        },
+        {
+          "icon": "keyboard",
+          "text": "Use @closed in the address field to find an older page.",
+          "when": "recentSearch"
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "RestoreSession.js"
+      ],
+      "icon": "arrow.counterclockwise",
+      "id": "restore",
+      "recommended": true,
+      "splitAt": "1.1.0",
+      "splitFrom": "session",
+      "summary": "Restore open pages when Aria starts.",
+      "system": "visits",
+      "title": "Restore previous session",
+      "usage": [
+        {
+          "text": "Leave the pages open when you quit Aria to bring them back next time."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "session",
+        "restore"
+      ],
+      "files": [
+        "TemporaryPages.js",
+        "TemporaryCards.js"
+      ],
+      "icon": "clock.badge.xmark",
+      "id": "temporary",
+      "recommended": false,
+      "summary": "Exclude a page from session restore and recently closed pages. History and cookies stay unchanged.",
+      "system": "visits",
+      "title": "Temporary Pages",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+u"
+          ],
+          "text": "Mark the current page as temporary or include it again."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -101,8 +720,15 @@
       "icon": "arrow.down.circle",
       "id": "downloads",
       "recommended": true,
-      "summary": "A Downloads panel that shows progress, retries and finished files.",
+      "summary": "Track transfers, cancel downloads and retry failures.",
+      "system": "files",
       "title": "Downloads",
+      "usage": [
+        {
+          "icon": "hand.draw",
+          "text": "Right-click a download to copy its path or reveal it in Finder."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -117,8 +743,58 @@
       "icon": "key",
       "id": "passwords",
       "recommended": true,
-      "summary": "Fill and save sign-ins, use passkeys, and manage logins at browser://passwords.",
+      "summary": "Save and fill sign-ins, use passkeys and manage logins at browser://passwords.",
+      "system": "signins",
       "title": "Passwords & Passkeys",
+      "usage": [
+        {
+          "keys": [
+            "cmd+shift+p"
+          ],
+          "text": "Open the quick password panel."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [],
+      "files": [
+        "ProfilePicker.js",
+        "ProfileList.js"
+      ],
+      "icon": "person.crop.circle",
+      "id": "profiles",
+      "recommended": true,
+      "summary": "Switch all windows to a different profile.",
+      "system": "identity",
+      "title": "Profile Switcher",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+p"
+          ],
+          "text": "Open the profile switcher or manage profiles."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [],
+      "files": [
+        "QuickSettings.js"
+      ],
+      "icon": "gearshape",
+      "id": "quickSettings",
+      "recommended": true,
+      "summary": "Change appearance, profile and site permissions from a panel.",
+      "system": "identity",
+      "title": "Quick Settings Panel",
+      "usage": [
+        {
+          "icon": "rectangle.3.group",
+          "text": "Place Quick settings in Settings → Layout."
+        }
+      ],
       "version": "1.0.0"
     },
     {
@@ -132,139 +808,16 @@
       "icon": "play.rectangle",
       "id": "video",
       "recommended": false,
-      "summary": "Playback speed, skip and Picture in Picture controls over videos.",
+      "summary": "Control playback speed, skip ahead and use Picture in Picture.",
+      "system": "media",
       "title": "Video Controls",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [],
-      "files": [
-        "Storage.js"
+      "usage": [
+        {
+          "icon": "hand.draw",
+          "text": "Move the pointer over a video to show its controls."
+        }
       ],
-      "icon": "externaldrive",
-      "id": "storage",
-      "recommended": false,
-      "summary": "Local document storage for extensions such as the reading shelf.",
-      "title": "Add-on storage",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "PageFailure.js"
-      ],
-      "icon": "exclamationmark.triangle",
-      "id": "errorPages",
-      "recommended": true,
-      "summary": "Explains why a page couldn’t load and offers to try again.",
-      "title": "Error Pages",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "Console.js"
-      ],
-      "icon": "terminal",
-      "id": "console",
-      "recommended": false,
-      "summary": "Shows each page’s console messages in an overlay (⌥⌘J).",
-      "title": "Developer Console",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "ClaudeCode.js",
-        "ClaudeCodePage.js"
-      ],
-      "icon": "terminal",
-      "id": "claudeCode",
-      "recommended": false,
-      "summary": "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots. Connect it at browser://claude-code.",
-      "title": "Claude Code",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [],
-      "files": [
-        "QuickSettings.js"
-      ],
-      "icon": "gearshape",
-      "id": "quickSettings",
-      "recommended": true,
-      "summary": "Add a reusable panel with profile, site permission and appearance controls.",
-      "title": "Quick Settings Panel",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "WorkspacePicker.js",
-        "SplitView.js",
-        "CompareGrid.js",
-        "PageCanvas.js",
-        "LinkPeek.js",
-        "Follower.js",
-        "ReferenceDesk.js",
-        "AdaptivePair.js"
-      ],
-      "icon": "rectangle.3.group",
-      "id": "workspaces",
-      "recommended": false,
-      "summary": "Choose a layout with ⌥⌘K, keep a reference beside other pages with ⌥⌘A or place an adaptive pair in the editor.",
-      "title": "Page Layouts",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [],
-      "files": [
-        "ProfilePicker.js",
-        "ProfileList.js"
-      ],
-      "icon": "person.crop.circle",
-      "id": "profiles",
-      "recommended": true,
-      "summary": "Switch all windows to another profile or manage profiles with ⌥⌘P.",
-      "title": "Profile Switcher",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "PageTree.js"
-      ],
-      "icon": "list.bullet.indent",
-      "id": "pageTree",
-      "recommended": false,
-      "summary": "Trace open pages back to the links that opened them with ⌥⌘T.",
-      "title": "Page Tree",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "suggestions"
-      ],
-      "files": [
-        "Calculator.js",
-        "UnitMatches.js"
-      ],
-      "icon": "function",
-      "id": "instantAnswers",
-      "recommended": false,
-      "summary": "Add calculations and unit conversions to Address Suggestions. Return copies the answer.",
-      "title": "Calculator and Units",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "dependencies": [
@@ -278,110 +831,22 @@
       "icon": "books.vertical",
       "id": "readingShelf",
       "recommended": false,
-      "summary": "Save pages with ⌥⌘R. Type @read in Address Suggestions to search them.",
+      "summary": "Keep a list of pages to read later.",
+      "system": "research",
       "title": "Reading List",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+r"
+          ],
+          "text": "Open Reading List and choose Save page."
+        },
+        {
+          "icon": "keyboard",
+          "text": "Type @read in the address field to search saved pages.",
+          "when": "suggestions"
+        }
       ],
-      "files": [
-        "PageStacks.js"
-      ],
-      "icon": "square.stack",
-      "id": "stacks",
-      "recommended": false,
-      "summary": "Group open pages by name in Workbench or drag the Page Stacks panel into another layout.",
-      "title": "Page Stacks",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "ActivityFeed.js",
-        "SoundCards.js",
-        "DuplicateCards.js"
-      ],
-      "icon": "bell",
-      "id": "activity",
-      "recommended": true,
-      "summary": "See playing audio, duplicate pages and add-on messages in Workbench or an Activity panel you place.",
-      "title": "Activity Cards",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "suggestions"
-      ],
-      "files": [
-        "ClosedMatches.js"
-      ],
-      "icon": "clock.arrow.circlepath",
-      "id": "recentSearch",
-      "recommended": false,
-      "summary": "Type @closed and a title or URL in Address Suggestions. Press Return to reopen a result.",
-      "title": "Search Closed Pages",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "session"
-      ],
-      "files": [
-        "TemporaryPages.js",
-        "TemporaryCards.js"
-      ],
-      "icon": "clock.badge.xmark",
-      "id": "temporary",
-      "recommended": false,
-      "summary": "Toggle ⌥⌘U to exclude a page from the session and recently closed. Activity Cards show temporary pages. History and cookies are unchanged.",
-      "title": "Temporary Pages",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "pages"
-      ],
-      "files": [
-        "Spaces.js",
-        "SpaceSwitcher.js"
-      ],
-      "icon": "square.grid.2x2",
-      "id": "spaces",
-      "recommended": false,
-      "summary": "Create named spaces and assign open pages with ⌥⌘X.",
-      "title": "Spaces",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "spaces"
-      ],
-      "files": [
-        "SpaceTemplates.js"
-      ],
-      "icon": "text.badge.plus",
-      "id": "spaceTemplates",
-      "recommended": false,
-      "summary": "Add suggested names and tidy spacing when creating or renaming spaces.",
-      "title": "Space Templates",
-      "version": "1.0.0"
-    },
-    {
-      "dependencies": [
-        "bookmarks"
-      ],
-      "files": [
-        "AlphabeticalBookmarks.js"
-      ],
-      "icon": "textformat.abc",
-      "id": "bookmarkOrder",
-      "recommended": false,
-      "summary": "Add an alphabetical provider to Service Contracts. Select it for browser.bookmarks to change the order.",
-      "title": "Alphabetical Bookmarks",
       "version": "1.0.0"
     },
     {
@@ -394,8 +859,127 @@
       "icon": "note.text",
       "id": "notes",
       "recommended": false,
-      "summary": "Write offline in a page or panel. Press ⌥⌘N to open. Clip a page using the toolbar button.",
+      "summary": "Write offline notes in a page or panel.",
+      "system": "research",
       "title": "Notes",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+n"
+          ],
+          "text": "Open browser://notes."
+        },
+        {
+          "icon": "rectangle.3.group",
+          "text": "Place Clip page to notes in Settings → Layout to append the current page."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "ReferenceDesk.js"
+      ],
+      "icon": "pin.square",
+      "id": "reference",
+      "recommended": false,
+      "splitFrom": "workspaces",
+      "summary": "Keep one page on the right as you browse on the left.",
+      "system": "research",
+      "title": "Reference page",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+a"
+          ],
+          "text": "Pin the focused page. Press again on that page to release it."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "Console.js"
+      ],
+      "icon": "terminal",
+      "id": "console",
+      "recommended": false,
+      "summary": "Inspect console messages for the current page.",
+      "system": "dev",
+      "title": "Developer Console",
+      "usage": [
+        {
+          "keys": [
+            "cmd+opt+j"
+          ],
+          "text": "Show or hide the console overlay."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "ClaudeCode.js",
+        "ClaudeCodePage.js"
+      ],
+      "icon": "terminal",
+      "id": "claudeCode",
+      "recommended": false,
+      "summary": "Let local MCP clients read and control pages.",
+      "system": "dev",
+      "title": "MCP Server",
+      "usage": [
+        {
+          "icon": "keyboard",
+          "text": "Open browser://mcp to set up Codex, Claude Code, Cursor, VS Code, T3 Code or another client."
+        }
+      ],
+      "version": "1.1.0"
+    },
+    {
+      "dependencies": [
+        "pages"
+      ],
+      "files": [
+        "PageFailure.js"
+      ],
+      "icon": "exclamationmark.triangle",
+      "id": "errorPages",
+      "recommended": true,
+      "summary": "Show recovery controls when a page fails to load.",
+      "system": "organize",
+      "title": "Page load errors",
+      "usage": [
+        {
+          "text": "Choose Try Again, Go Back, Copy URL or Details on the error page."
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [],
+      "files": [
+        "Storage.js"
+      ],
+      "icon": "externaldrive",
+      "id": "storage",
+      "recommended": false,
+      "summary": "Give add-ons local document and SQLite storage.",
+      "title": "Add-on storage",
+      "usage": [
+        {
+          "text": "Other add-ons use this service in the background. It adds no visible controls."
+        }
+      ],
       "version": "1.0.0"
     }
   ],
@@ -461,10 +1045,10 @@
         "autofillDetector": "1.0.0"
       },
       "requires": {},
-      "sha256": "49bb2c3cf734a199bb6a3c806a0b1b66a08b2a5d3e567e24a8c93f5e976b2aa4",
-      "size": 11492,
+      "sha256": "1146ce0edb1ad74fdc06b9d7f0ea30e494472de01b4dd775eeeafb5f5ee64343",
+      "size": 14134,
       "title": "Autofill Page Detector",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "addonName": "BookmarkMatches",
@@ -528,13 +1112,13 @@
         "sqlite"
       ],
       "provides": {
-        "agentConnection": "1.0.0"
+        "agentConnection": "1.1.0"
       },
       "requires": {},
-      "sha256": "6295e51085cfcf20e50b778cd21d8bebfe1b246ddda0b7dba7794012c0fd8a26",
-      "size": 28819,
-      "title": "Claude Code",
-      "version": "1.0.0"
+      "sha256": "bf6650471201e69ed72292f937fc9a1af9f17b5f887db367cc1ec1cf9e6a8bce",
+      "size": 30516,
+      "title": "MCP Server",
+      "version": "1.1.0"
     },
     {
       "addonName": "ClaudeCodePage",
@@ -545,12 +1129,12 @@
       "permissions": [],
       "provides": {},
       "requires": {
-        "agentConnection": "^1"
+        "agentConnection": "^1.1"
       },
-      "sha256": "9ea4df640e4737b5f13736096fe3dce42b9ae3467a4f13515898a8e603eeede7",
-      "size": 5265,
-      "title": "Claude Code",
-      "version": "1.0.0"
+      "sha256": "bc121d6a18e7cac95da0eb97f31cfbdf670d68dbc26dee353426aa57b83d2228",
+      "size": 7423,
+      "title": "MCP Server",
+      "version": "1.1.0"
     },
     {
       "addonName": "ClosedMatches",
@@ -883,10 +1467,10 @@
       ],
       "provides": {},
       "requires": {},
-      "sha256": "6d41d920499979cee07fccf0e46e703507fdeff99f116f8a2182e3d5100f4fef",
-      "size": 3037,
+      "sha256": "ac29b787c9af185c644d98dcd7b5839224cb576748cd7ef412fb243a6d04f3bc",
+      "size": 3536,
       "title": "Tabs",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "addonName": "PageTree",
@@ -1001,6 +1585,23 @@
       "version": "1.0.0"
     },
     {
+      "addonName": "RestoreSession",
+      "kind": "component",
+      "minAppVersion": "3.0.0",
+      "name": "RestoreSession.js",
+      "optionalRequires": {},
+      "permissions": [
+        "ui:session",
+        "ui:pages"
+      ],
+      "provides": {},
+      "requires": {},
+      "sha256": "6aa923a515ffedf68ac1379e9c21fdb60b6a7d17d793d1b88637744aa003bf10",
+      "size": 410,
+      "title": "Restore open pages",
+      "version": "1.0.0"
+    },
+    {
       "addonName": "SavedSites",
       "kind": "component",
       "minAppVersion": "3.0.0",
@@ -1029,10 +1630,10 @@
       ],
       "provides": {},
       "requires": {},
-      "sha256": "356fc69f9340607e826dfb14816632fb8d0e3a352a9a52b4671161202a59f4d0",
-      "size": 669,
-      "title": "Restore open pages",
-      "version": "1.0.0"
+      "sha256": "81881b85dc56c285b37afb9957ddde9390161ee1737842cf14ac21556b98762f",
+      "size": 545,
+      "title": "Reopen closed pages",
+      "version": "1.1.0"
     },
     {
       "addonName": "ShelfMatches",
@@ -1075,13 +1676,15 @@
       "minAppVersion": "3.0.0",
       "name": "SidebarShell.js",
       "optionalRequires": {},
-      "permissions": [],
+      "permissions": [
+        "ui:bookmarks"
+      ],
       "provides": {},
       "requires": {},
-      "sha256": "4afdc35a4a399c47b38fba049dcfb3f74571f6e490fc98444827ff95c2671b7f",
-      "size": 33618,
+      "sha256": "a2c1bbabb9985d235f44f653ba7522cc402b4331f64de55d41f08f327592731f",
+      "size": 34896,
       "title": "Sidebar",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "addonName": "SoundCards",
@@ -1160,10 +1763,10 @@
       ],
       "provides": {},
       "requires": {},
-      "sha256": "cfab3c27c7e34a6c4cbc01fd73cdb410103c825b92be2ba796777d0047649b62",
-      "size": 958,
+      "sha256": "c49d4339ebd271b7761dd80ad40ddc3a48ec71ea7888229ae86174e2dce9339e",
+      "size": 1956,
       "title": "Split view",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "addonName": "Storage",
@@ -1310,10 +1913,10 @@
         "videoDetector": "1.0.0"
       },
       "requires": {},
-      "sha256": "d8a506eaba6c4bd22157f0ffddb664f3406635d4d097027d1e67da19b5976e6f",
-      "size": 10300,
+      "sha256": "91545364a4e00582e058c132f5873037d5b255c941c5750d6752b88eaf1fba7e",
+      "size": 12947,
       "title": "Video Page Detector",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "addonName": "VisitList",
@@ -1347,20 +1950,6 @@
       "sha256": "a8318810998e205d24e79d6ff45fdf444ecd2dcda9b1119c924657001f8ffa33",
       "size": 969,
       "title": "Web page",
-      "version": "1.0.0"
-    },
-    {
-      "addonName": "WorkbenchShell",
-      "kind": "component",
-      "minAppVersion": "3.0.0",
-      "name": "WorkbenchShell.js",
-      "optionalRequires": {},
-      "permissions": [],
-      "provides": {},
-      "requires": {},
-      "sha256": "86b6387ca1958a50e4e71b116f7df3dd7718a9a18c255720fc7126cc9379da85",
-      "size": 2411,
-      "title": "Workbench",
       "version": "1.0.0"
     },
     {
@@ -1401,7 +1990,13 @@
       "icon": "sidebar.left",
       "id": "sidebar",
       "layout": "SidebarShell.js",
-      "summary": "A sidebar that slides in from the left edge, with vertical tabs, a bookmark grid and an edge-to-edge page.",
+      "preview": {
+        "bookmarks": "bookmarks",
+        "downloads": "downloads",
+        "position": "leading",
+        "tabs": "tabs"
+      },
+      "summary": "Reveal vertical tabs and a bookmark grid from the left edge.",
       "title": "Sidebar"
     },
     {
@@ -1423,30 +2018,86 @@
       "icon": "rectangle.topthird.inset.filled",
       "id": "topbar",
       "layout": "TopbarShell.js",
-      "recommendedWhen": [
-        "tabs",
-        "bookmarks"
-      ],
-      "summary": "A tab strip, toolbar and bookmarks bar above the page that are always visible.",
+      "preview": {
+        "bookmarks": "bookmarks",
+        "downloads": "downloads",
+        "position": "top",
+        "tabs": "tabs"
+      },
+      "summary": "Keep tabs, the address bar and bookmarks above the page.",
       "title": "Top Bar"
+    }
+  ],
+  "systems": [
+    {
+      "icon": "square.on.square",
+      "id": "organize",
+      "summary": "Group open pages and view them side by side.",
+      "title": "Tabs & Workspaces"
     },
     {
-      "features": {},
-      "highlights": [
-        {
-          "icon": "square.stack",
-          "text": "Arrange groups in the right rail"
-        },
-        {
-          "icon": "rectangle.3.group",
-          "text": "Combine with split view or the canvas"
-        }
+      "icon": "text.magnifyingglass",
+      "id": "address",
+      "summary": "Choose what appears as you type.",
+      "title": "Address Bar"
+    },
+    {
+      "icon": "bookmark",
+      "id": "saved",
+      "summary": "Save sites and choose their order.",
+      "title": "Bookmarks"
+    },
+    {
+      "icon": "clock.arrow.circlepath",
+      "id": "visits",
+      "summary": "Keep past visits and reopen pages.",
+      "title": "History & Sessions"
+    },
+    {
+      "icon": "arrow.down.circle",
+      "id": "files",
+      "summary": "Track transfers and retry failed downloads.",
+      "title": "Downloads"
+    },
+    {
+      "icon": "key",
+      "id": "signins",
+      "summary": "Save and fill sign-ins.",
+      "title": "Passwords & Passkeys"
+    },
+    {
+      "icon": "person.crop.circle",
+      "id": "identity",
+      "summary": "Switch profiles and access quick settings.",
+      "title": "Profiles"
+    },
+    {
+      "icon": "play.rectangle",
+      "id": "media",
+      "starter": [
+        "video"
       ],
-      "icon": "sidebar.right",
-      "id": "workbench",
-      "layout": "WorkbenchShell.js",
-      "summary": "A flexible toolbar and a right-hand page list. Enable Page Stacks to group pages by name.",
-      "title": "Workbench"
+      "summary": "Control playback on websites.",
+      "title": "Media"
+    },
+    {
+      "icon": "note.text",
+      "id": "research",
+      "starter": [
+        "readingShelf",
+        "notes"
+      ],
+      "summary": "Save reading, take notes and pin references.",
+      "title": "Productivity"
+    },
+    {
+      "icon": "terminal",
+      "id": "dev",
+      "starter": [
+        "console"
+      ],
+      "summary": "Inspect pages or connect local MCP clients.",
+      "title": "Developer Tools"
     }
   ]
 }

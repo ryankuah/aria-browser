@@ -33,7 +33,7 @@ final class AriaSDK {
         }
 
         /// Commands that require an explicit pointer click (never keyboard, input change, or lifecycle).
-        static let pointerOnlyCommands: Set<String> = ["openDownload", "respondNotice", "autofillChoose", "videoControl"]
+        static let pointerOnlyCommands: Set<String> = ["openDownload", "respondNotice", "autofillChoose", "videoControl", "pageTargetAction"]
 
         /// Commands that interact with Finder / OS settings / modal prompts, credentials, or arbitrary page JS,
         /// rejecting automatic lifecycle, input-change, or page-event triggers.
@@ -97,6 +97,7 @@ final class AriaSDK {
             if ["useWorkspace", "openPage", "movePage", "navigatePage", "mutePage", "pageMetadata", "focusPage", "closePage"].contains(command) { return "pages" }
             if command == "restorePage" { return "session" }
             if ["saveBookmark", "removeBookmark", "openBookmark", "editBookmark", "copyBookmark"].contains(command) { return "bookmarks" }
+            if command == "pageTargetAction" { return "page" }
             if databaseCommands.contains(command) { return "db" }
             if passwordCommands.contains(command) { return "passwords" }
             return nil
@@ -562,6 +563,11 @@ final class AriaSDK {
                     "isCertificateError": AnyJSON(failure.isCertificateError),
                 ]
             } ?? .null
+            let targets: [String: AnyJSON] = tab.map { active in
+                browser.pageTargets.reduce(into: [:]) { result, entry in
+                    if entry.value.pageID == active.id { result[entry.key] = entry.value.json }
+                }
+            } ?? [:]
             return [
                 "zoom": AnyJSON(Double(tab?.pageZoom ?? 1)),
                 "zoomText": AnyJSON(tab?.pageZoomPercentText ?? "100%"),
@@ -576,6 +582,7 @@ final class AriaSDK {
                          "focus": AnyJSON(browser.findFocus)],
                 "failed": AnyJSON(tab?.pageFailure != nil),
                 "failure": failureJSON,
+                "targets": .object(targets),
             ]
         }
 
@@ -608,6 +615,10 @@ final class AriaSDK {
                 let code = arg?["code"]?.string ?? text
                 let pageID = arg?["pageId"]?.string.flatMap(UUID.init(uuidString:))
                 browser.evaluatePageJavaScript(code, pageID: pageID)
+            case "pageTargetAction":
+                if let anchor = arg?["anchor"]?.string, let action = arg?["action"]?.string {
+                    browser.pageTargetAction(anchor: anchor, action: action, arg: arg?["arg"])
+                }
             default:
                 return false
             }

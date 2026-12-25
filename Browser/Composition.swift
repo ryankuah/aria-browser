@@ -449,13 +449,13 @@ struct WindowSurfaces {
     var standalone: WorkspacePlan?
 
     init(document: LayoutDocument, frames: WindowFrames, hidden: Set<String>, bounds: CGRect,
-         pages: PageRegistry, workspace: WorkspacePlan?, fullscreen: Bool, internalPage: Bool) {
+         pages: PageRegistry, workspace: WorkspacePlan?, layoutEditorActive: Bool, internalPage: Bool) {
         guard let focused = pages.focused else { return }
         let available = document.webViews.filter { node in
             !hidden.contains(node.id) && !document.ancestors(of: node.id).contains(where: { hidden.contains($0.id) })
                 && frames.frames[node.id]?.isEmpty == false
         }
-        if fullscreen || (internalPage && available.isEmpty) {
+        if layoutEditorActive || (internalPage && available.isEmpty) {
             standalone = .single(focused)
             visible = [focused]
             focusedFrame = bounds

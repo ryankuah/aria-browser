@@ -131,7 +131,7 @@ final class LayoutStore: ObservableObject {
                                           features: shell.features ?? [:], rules: shell.rules))
             }
         }
-        return styles.isEmpty ? [.recovery] : styles
+        return [.recovery] + styles
     }
     private let defaults: URL?
     var configURL: URL { directory.appendingPathComponent("ui-config.json") }
@@ -308,6 +308,9 @@ final class LayoutStore: ObservableObject {
                 node = expanded
             }
         }
+        if style.id == LayoutStyle.recovery.id, !chosen.isEmpty, let web = base.webView {
+            base.update(web.id) { $0.slot = "page.overlays" }
+        }
         let rejected = base.place(chosen, style: style.id)
         if !rejected.isEmpty { layoutNotice = "Skipped invalid layout defaults for " + rejected.joined(separator: ", ") }
         var composed = LayoutComposer.compose(base, style: style, features: features)
@@ -344,21 +347,37 @@ final class LayoutStore: ObservableObject {
     /// Sets the profile up with `features` in `styleID`'s layout and saves it, backing up the old one.
     /// Failed downloads abort setup before it changes the live layout.
     @discardableResult
-    func applyFeatureSetup(features: [String], styleID: String, keepingPagePanelsFrom current: LayoutDocument? = nil)
+    func applyFeatureSetup(features: [String], styleID: String, providers: [String: String] = [:], keepingPagePanelsFrom current: LayoutDocument? = nil)
         async throws -> [String: String] {
         guard !AddonRuntime.shared.safeMode else { throw CocoaError(.fileWriteNoPermission) }
         guard let requested = styles.first(where: { $0.id == styleID }) else { throw CocoaError(.fileNoSuchFile) }
         let previousFeatures = Set(currentFeatures)
-        let sameStyle = AddonRuntime.shared.stateFile.layoutStyle == styleID
+        let sameStyle = (currentStyleID ?? LayoutStyle.recovery.id) == styleID
         let previous = sameStyle ? try? layout(style: requested, features: previousFeatures) : nil
         let directory = directory
         let catalog = AddonCatalogStore.shared
-        await catalog.refreshIfStale()
+        if styleID != LayoutStyle.recovery.id || !features.isEmpty { await catalog.refreshIfStale() }
         guard self.directory == directory else { throw CancellationError() }
         var files = try catalog.catalog.map { try catalog.resolvedFiles(for: features, in: $0, styleID: styleID) } ?? []
         let chosen = Set(catalog.catalog?.features.filter { package in
             files.contains { package.files.contains($0.name) }
         }.map(\.id) ?? features)
+        // An installed older parent can still implement the option the user just
+        // turned off. Never replace that file or silently ignore their choice.
+        if let inventory = catalog.catalog {
+            for part in inventory.features where !chosen.contains(part.id) {
+                guard let splitAt = part.splitAt.flatMap(AddonSemver.init),
+                      let parentID = part.splitFrom, chosen.contains(parentID),
+                      let parent = inventory.feature(parentID) else { continue }
+                for file in parent.files.compactMap(inventory.file(named:)) {
+                    guard let old = AddonRuntime.shared.stateFile.catalogInstalls[file.name],
+                          let previous = AddonSemver(old.version), previous < splitAt, FileManager.default.fileExists(atPath: addonsURL.appendingPathComponent(file.name).path)
+                    else { continue }
+                    throw NSError(domain: "Aria.Install", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                        "Update \(parent.title) in Settings → Add-ons before turning off \(part.title) separately."])
+                }
+            }
+        }
         if let shell = catalog.catalog?.file(named: requested.layout), !files.contains(shell) { files.append(shell) }
         let failures = await catalog.install(files, into: addonsURL)
         guard self.directory == directory else { throw CancellationError() }
@@ -394,7 +413,7 @@ final class LayoutStore: ObservableObject {
             edited.installTemplates(definitions)
             try edited.validate()
             layout = edited
-        } else if let current, let web = layout.webView, !current.pagePanels.isEmpty {
+        } else if styleID != LayoutStyle.recovery.id, let current, let web = layout.webView, !current.pagePanels.isEmpty {
             // Keep the current overlays (they may be customized), minus unchosen features' ones, and add
             // the template's overlays for newly chosen features unless one showing the same thing is kept.
             let inactive = Set(current.placements.compactMap { key, id in layout.placements[key] == nil ? id : nil })
@@ -415,6 +434,8 @@ final class LayoutStore: ObservableObject {
         try save(layout, allowOverwriteAfterBackup: true)
         AddonRuntime.shared.updateState { state in
             state.selectedFeatures = chosen.sorted()
+            state.hasSeparateChoices = true
+            state.preferredProviders.merge(providers) { _, new in new }
             state.layoutStyle = style.id
             state.featureSetupPending = false
         }
@@ -826,7 +847,7 @@ final class LayoutStore: ObservableObject {
     /// Whether something in the layout answers a command that only components answer: a component
     /// that handles it, or a field or list Aria opens for it.
     var recoveryBindings: [KeybindEntry] {
-        guard AddonRuntime.shared.safeMode || document == .recovery else { return [] }
+        guard AddonRuntime.shared.safeMode || document == .recovery || currentStyleID == LayoutStyle.recovery.id else { return [] }
         return [KeybindEntry(keys: "cmd+l", command: "editAddress"), KeybindEntry(keys: "cmd+w", command: "closePage"),
                 KeybindEntry(keys: "cmd+t", command: "newPage"), KeybindEntry(keys: "cmd+r", command: "reload")]
     }
@@ -983,29 +1004,91 @@ final class LayoutStore: ObservableObject {
 /// Runs component files away from both the UI thread and the browsing session.
 /// Each job gets its own disposable worker, including when it never returns.
 @MainActor
-final class ScriptSandbox {
+final class ScriptSandbox: NSObject, WKNavigationDelegate {
     static let shared = ScriptSandbox()
-    private let engine: WKWebView
-    private let ready: Task<Void, Error>
+    private static let sandboxHTML = """
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; worker-src blob:; script-src 'unsafe-eval'">
+    """
+
+    let engine: WKWebView
+    private var engineEpoch = 0
+    private var loadTask: Task<Void, Error>?
+    private var loadContinuation: CheckedContinuation<Void, Error>?
     private var didSendWorkerCode = false
 
-    init() {
+    override init() {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: .zero, configuration: config)
         engine = view
-        ready = Task {
-            let html = """
-            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; worker-src blob:; script-src 'unsafe-eval'">
-            """
-            guard view.loadHTMLString(html, baseURL: nil) != nil else { throw URLError(.cannotLoadFromNetwork) }
-            while view.isLoading { try await Task.sleep(for: .milliseconds(10)) }
+        super.init()
+        view.navigationDelegate = self
+        resetEngine()
+    }
+
+    /// Reloads the sandbox host document and forces `workerCode` to be re-sent on the next call.
+    /// When `ifEpoch` is given, skips reloading if another caller or WebKit already reset the engine.
+    func resetEngine(ifEpoch expected: Int? = nil) {
+        if let expected, expected != engineEpoch { return }
+        engineEpoch &+= 1
+        didSendWorkerCode = false
+        let existing = loadContinuation
+        loadContinuation = nil
+        existing?.resume(throwing: CancellationError())
+        loadTask?.cancel()
+        loadTask = Task { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                self.loadContinuation = continuation
+                if self.engine.loadHTMLString(Self.sandboxHTML, baseURL: nil) == nil {
+                    self.loadContinuation = nil
+                    continuation.resume(throwing: URLError(.cannotLoadFromNetwork))
+                }
+            }
         }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let continuation = loadContinuation else { return }
+        loadContinuation = nil
+        continuation.resume()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard let continuation = loadContinuation else { return }
+        loadContinuation = nil
+        continuation.resume(throwing: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard let continuation = loadContinuation else { return }
+        loadContinuation = nil
+        continuation.resume(throwing: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        resetEngine()
+    }
+
+    private func execute(packedJobs: [[String: Any]], uniqueSources: [String]) async throws -> [[String: String]] {
+        let epoch = engineEpoch
+        if let loadTask { try await loadTask.value }
+        guard engineEpoch == epoch else { throw CancellationError() }
+
+        let codeArg = didSendWorkerCode ? "" : Self.workerCode
+        let result = try await engine.callAsyncJavaScript(
+            Self.evaluate,
+            arguments: ["jobs": packedJobs, "sources": uniqueSources, "workerCode": codeArg],
+            in: nil,
+            contentWorld: .defaultClient
+        )
+        if engineEpoch == epoch { didSendWorkerCode = true }
+        guard let rows = result as? [[String: String]] else { throw CocoaError(.coderInvalidValue) }
+        return rows
     }
 
     /// Runs each job and returns its rows: `{id, value}` or `{id, error}`.
     func run(_ jobs: [[String: Any]]) async throws -> [[String: String]] {
-        try await ready.value
         guard !jobs.isEmpty else { return [] }
 
         // Deduplicate component source strings across jobs in this batch (e.g. 20 Button instances share 1 string).
@@ -1029,16 +1112,15 @@ final class ScriptSandbox {
             packedJobs.append(job)
         }
 
-        let codeArg = didSendWorkerCode ? "" : Self.workerCode
-        let result = try await engine.callAsyncJavaScript(
-            Self.evaluate,
-            arguments: ["jobs": packedJobs, "sources": uniqueSources, "workerCode": codeArg],
-            in: nil,
-            contentWorld: .defaultClient
-        )
-        didSendWorkerCode = true
-        guard let rows = result as? [[String: String]] else { throw CocoaError(.coderInvalidValue) }
-        return rows
+        let epoch = engineEpoch
+        do {
+            return try await execute(packedJobs: packedJobs, uniqueSources: uniqueSources)
+        } catch {
+            // WebKit can terminate or reset an offscreen WebContent process under memory
+            // pressure or sleep/wake. Reload the sandbox host once and retry the batch.
+            resetEngine(ifEpoch: epoch)
+            return try await execute(packedJobs: packedJobs, uniqueSources: uniqueSources)
+        }
     }
 
     /// Evaluates component files and returns each one's description as JSON.
@@ -1082,18 +1164,24 @@ final class ScriptSandbox {
       clearTimeout(entry.timer);
       entry.worker.terminate();
       if (pool.workers.get(key) === entry) pool.workers.delete(key);
-      // The job that broke the worker fails; jobs waiting behind it get a fresh one.
-      if (entry.current) entry.current.resolve({ error });
       const waiting = entry.queue;
-      entry.current = null;
       entry.queue = [];
-      for (const task of waiting) enqueue(key, task);
+      if (entry.current) {
+        // The job that broke the worker fails; jobs waiting behind it get a fresh one.
+        const current = entry.current;
+        entry.current = null;
+        current.resolve({ error });
+        for (const task of waiting) enqueue(key, task);
+      } else {
+        // The worker failed before becoming ready; never loop forever re-enqueuing.
+        for (const task of waiting) task.resolve({ error: error || "Component worker failed to start." });
+      }
     }
     function pump(key, entry) {
       if (entry.dead || !entry.ready || entry.current || entry.queue.length === 0) return;
       const task = entry.current = entry.queue.shift();
       task.seq = ++pool.seq;
-      entry.timer = setTimeout(() => retire(key, entry, "Script timed out."), 1000);
+      entry.timer = setTimeout(() => retire(key, entry, "Script timed out."), 3000);
       entry.worker.postMessage({ ...task.job, seq: task.seq });
     }
     function workerFor(key) {
@@ -1256,11 +1344,15 @@ final class ComponentRuntime: ObservableObject {
         for key in ready { key.perform() }
     }
 
-    private var generation = 0
+    @Published private(set) var generation = 0
     func reset() {
         generation &+= 1
         cancelListKeys()
         requests.removeAll()
+        retryTask?.cancel()
+        retryTask = nil
+        retried.removeAll()
+        engineRetries = 0
         latest = nil
         errors = [:]
         settled = false
@@ -1278,9 +1370,28 @@ final class ComponentRuntime: ObservableObject {
     private var latest: RenderInput?
     /// What each component last rendered from. It renders again only when this changes.
     private var rendered: [String: Inputs] = [:]
+    /// Inputs already retried once after a transient worker timeout or startup failure.
+    private var retried: [String: Inputs] = [:]
+    private var engineRetries = 0
+    private var retryTask: Task<Void, Never>?
     private var loop: Task<Void, Never>?
     private var dirty = false
     private let decoder = JSONDecoder()
+
+    private static func isTransientWorkerError(_ message: String) -> Bool {
+        message == "Script timed out." || message == "Component worker failed to start."
+    }
+
+    private func scheduleRetry(after delay: Duration) {
+        retryTask?.cancel()
+        let started = generation
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.generation == started else { return }
+            self.retryTask = nil
+            self.schedule()
+        }
+    }
 
     private struct Inputs: Equatable {
         var source: String
@@ -1301,6 +1412,7 @@ final class ComponentRuntime: ObservableObject {
     /// Renders whatever the new input changes. Updates arriving meanwhile are coalesced.
     func update(_ input: RenderInput) async {
         latest = input
+        engineRetries = 0
         schedule()
     }
 
@@ -1373,7 +1485,7 @@ final class ComponentRuntime: ObservableObject {
         var workspaces = self.workspaces
         var nextLayouts = self.arrangements
         var trees = self.trees, conditions = self.conditions, errors = self.errors, items = self.items
-        for (owner, old) in rendered where changed[owner] != nil || gone.contains(owner) {
+        for (owner, old) in rendered where gone.contains(owner) {
             for panel in old.input["$containers"]?.array ?? [] {
                 if let id = panel["id"]?.string { nextLayouts[id] = nil }
             }
@@ -1383,31 +1495,42 @@ final class ComponentRuntime: ObservableObject {
             close(name)
             resetLocal(name)
             holds = holds.filter { $0.value != name }
+            retried[name] = nil
             trees[name] = nil; conditions[name] = nil; errors[name] = nil; rendered[name] = nil; items[name] = nil
         }
         // Native controls draw in Swift; only component files go to the sandbox.
         for (name, next) in changed where NativeControls.isNativeSource(next.source) {
             let type = String(next.source.dropFirst(NativeControls.sourcePrefix.count))
             rendered[name] = next
+            retried[name] = nil
             trees[name] = NativeControls.render(type, props: next.props, state: next.state)
             conditions[name] = false
             errors[name] = nil
             items[name] = nil
         }
         let scripted = changed.filter { !NativeControls.isNativeSource($0.value.source) }
+        var retryDelay: Duration?
         do {
             let rows = scripted.isEmpty ? [] : try await ScriptSandbox.shared.run(scripted.map { job($0.key, $0.value, mode: "render") })
             guard started == generation else { return }
             errors["engine"] = nil
+            engineRetries = 0
             for row in rows {
                 guard let name = row["id"] else { continue }
-                workspaces[name] = nil
-                rendered[name] = changed[name]
-                trees[name] = nil
-                conditions[name] = nil
-                errors[name] = nil
-                items[name] = nil
+                let clearContainers = {
+                    for panel in self.rendered[name]?.input["$containers"]?.array ?? [] {
+                        if let id = panel["id"]?.string { nextLayouts[id] = nil }
+                    }
+                }
                 if let value = row["value"] {
+                    clearContainers()
+                    workspaces[name] = nil
+                    rendered[name] = changed[name]
+                    retried[name] = nil
+                    trees[name] = nil
+                    conditions[name] = nil
+                    errors[name] = nil
+                    items[name] = nil
                     do {
                         let result = try decoder.decode(Rendered.self, from: Data(value.utf8))
                         trees[name] = result.tree ?? Piece(kind: "column")
@@ -1423,11 +1546,28 @@ final class ComponentRuntime: ObservableObject {
                         errors[name] = "render returned pieces Aria doesn’t understand."
                     }
                 } else {
-                    errors[name] = row["error"] ?? "Failed."
+                    let message = row["error"] ?? "Failed."
+                    // Keep the previous items visible and retry once on transient worker timeouts or startup glitches.
+                    if Self.isTransientWorkerError(message), let next = changed[name], retried[name] != next {
+                        retried[name] = next
+                        retryDelay = .milliseconds(150)
+                        continue
+                    }
+                    clearContainers()
+                    workspaces[name] = nil
+                    rendered[name] = changed[name]
+                    trees[name] = nil
+                    conditions[name] = nil
+                    items[name] = nil
+                    errors[name] = message
                 }
             }
         } catch {
             errors["engine"] = error.localizedDescription
+            if engineRetries < 2 {
+                engineRetries += 1
+                retryDelay = .milliseconds(350)
+            }
         }
         guard started == generation else { return }
         if self.arrangements != nextLayouts { self.arrangements = nextLayouts }
@@ -1437,6 +1577,7 @@ final class ComponentRuntime: ObservableObject {
         if self.errors != errors { self.errors = errors }
         if self.items != items { self.items = items }
         settled = true
+        if let retryDelay { scheduleRetry(after: retryDelay) }
     }
 
     /// Runs a function from a component file and returns what it asked for. `action` is the

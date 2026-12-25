@@ -59,7 +59,9 @@ function probe(source, fileName) {
     const permissions = (spec.uses || []).map(section => "ui:" + section);
     if (spec.pageScripts?.length) permissions.push("site-scripts");
     if (spec.application) permissions.push("offline-app");
-    return { kind: "component", name: spec.name, version: spec.version || "1.0.0", title: spec.title,
+    return { kind: "component", name: spec.name,
+             shortcuts: [...Object.keys(spec.keys ?? {}), ...spec.activate.filter(a => a.kind === "shortcut").map(a => a.keys)],
+             version: spec.version || "1.0.0", title: spec.title,
              provides: {}, requires: spec.services || {}, optionalRequires: {}, permissions };
   }
   const body = source.replace(/^\s*export\s+default\s+/m, "return ");
@@ -152,10 +154,12 @@ function build() {
   const files = jsFiles(addonsDir);
   const provided = new Map();
   const requirements = [];
+  const shortcuts = new Map();
   const entries = files.map((file) => {
     if (!FILE_NAME.test(file)) fail(`${file}: invalid file name`);
     const data = fs.readFileSync(path.join(addonsDir, file));
     const manifest = probe(data.toString("utf8"), file);
+    shortcuts.set(file, manifest.shortcuts ?? []);
     for (const contract of Object.keys(manifest.provides)) {
       // Multiple candidates are legitimate. Only the profile can select a provider.
       provided.set(contract, file);
@@ -198,10 +202,40 @@ function build() {
     resolved.add(id);
   }
   for (const id of ids) visit(id, []);
+  const systems = new Set();
+  for (const system of features.systems) {
+    const members = features.features.filter(f => f.system === system.id);
+    const defaults = system.starter ?? members.filter(f => f.recommended).map(f => f.id);
+    if (!system.id || !system.title || !system.icon || !system.summary || systems.has(system.id) ||
+        !defaults.length || defaults.some(id => !members.some(f => f.id === id))) fail("Invalid system " + system.id);
+    systems.add(system.id);
+  }
+  for (const feature of features.features) {
+    if (!Array.isArray(feature.usage) || !feature.usage.length) fail("Missing usage for " + feature.id);
+    const declared = new Set(feature.files.flatMap(file => shortcuts.get(file)));
+    for (const tip of feature.usage) {
+      if (!tip.text || (tip.when && (!ids.has(tip.when) || tip.when === feature.id))) fail("Invalid tip for " + feature.id);
+      for (const key of tip.keys ?? []) {
+        if (!declared.delete(key)) fail("Unknown or repeated shortcut " + key + " for " + feature.id);
+      }
+    }
+    if (declared.size) fail("Undocumented shortcuts for " + feature.id + ": " + [...declared].join(", "));
+    if (feature.system && (!systems.has(feature.system) || feature.requiredForSetup)) fail("Invalid system for " + feature.id);
+    if (feature.splitFrom && !ids.has(feature.splitFrom)) fail("Unknown original package for " + feature.id);
+    if (feature.providerFor && !entries.some(file => feature.files.includes(file.name) && file.provides[feature.providerFor])) {
+      fail("Missing provider for " + feature.providerFor);
+    }
+  }
   const styleIds = new Set();
   for (const style of features.styles ?? []) {
     if (!style.id || style.id === "minimal" || styleIds.has(style.id)) fail("Invalid or duplicate shell id");
     if (!entries.some((item) => item.name === style.layout && item.kind === "component")) fail("Missing shell " + style.layout);
+    if (style.preview) {
+      const { position, ...slots } = style.preview;
+      if (!["top", "leading", "trailing"].includes(position) || Object.values(slots).some(id => !ids.has(id))) {
+        fail("Invalid preview for " + style.id);
+      }
+    }
     styleIds.add(style.id);
     if (listed.has(style.layout)) fail("More than one owner for " + style.layout);
     listed.add(style.layout);
@@ -215,7 +249,7 @@ function build() {
     fail("Unowned file " + file);
   }
 
-  const text = stableStringify({ schema: 3, features: features.features, styles: features.styles, files: entries }) + "\n";
+  const text = stableStringify({ schema: 3, systems: features.systems, features: features.features, styles: features.styles, files: entries }) + "\n";
   const signature = crypto.sign(null, Buffer.from(text), loadPrivateKey()).toString("base64") + "\n";
   for (const [file, contents] of [[catalogPath, text], [signaturePath, signature], [snapshotPath, text], [snapshotSignaturePath, signature]]) {
     fs.writeFileSync(file, contents);
@@ -236,6 +270,10 @@ function verify() {
     fail("the app’s catalog snapshot differs from Addons/catalog.json. Run `node scripts/addon-catalog.mjs build`.");
   }
   const catalog = readJSON(catalogPath);
+  const source = readJSON(featuresPath);
+  for (const key of ["systems", "features", "styles"]) {
+    if (stableStringify(source[key]) !== stableStringify(catalog[key])) fail("Rebuild the catalog after editing " + key);
+  }
   for (const entry of catalog.files) {
     const file = path.join(addonsDir, entry.name);
     if (!fs.existsSync(file) || sha256(fs.readFileSync(file)) !== entry.sha256) {

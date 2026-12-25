@@ -6,6 +6,7 @@ struct PageContentOverlayLayer: View {
     let document: LayoutDocument
     let autofill: AutofillOverlay?
     let video: VideoOverlay?
+    let targets: [String: PageTargetOverlay]
     /// The tab showing in the window. Overlays from other tabs stay hidden.
     let pageID: BrowserPage.ID?
     /// The web view's frame in the window.
@@ -19,12 +20,18 @@ struct PageContentOverlayLayer: View {
 
     var body: some View {
         let videoPlaced = videoPlacement
+        let autofillPlaced = autofillPlacement
+        let targetPlaced = targetPlacements(skipField: autofillPlaced != nil, skipVideo: videoPlaced != nil)
         ZStack(alignment: .topLeading) {
             Color.clear.allowsHitTesting(false)
             ForEach(pageOverlayPlacements, id: \.panel.id) { placed in
                 panel(placed)
             }
-            if let placed = autofillPlacement {
+            ForEach(targetPlaced, id: \.panel.id) { placed in
+                panel(placed)
+                    .transition(.opacity)
+            }
+            if let placed = autofillPlaced {
                 panel(placed)
             }
             if let placed = videoPlaced {
@@ -38,6 +45,21 @@ struct PageContentOverlayLayer: View {
             PieceDropdownLayer(dropdowns: dropdowns, environment: environment)
         }
         .animation(.easeOut(duration: 0.14), value: videoPlaced != nil)
+        .animation(.easeOut(duration: 0.14), value: targetPlaced.map(\.panel.id))
+    }
+
+    private func targetPlacements(skipField: Bool, skipVideo: Bool) -> [PageContentLayout.Placed] {
+        guard let pageID else { return [] }
+        return targets.keys.sorted().compactMap { anchorID in
+            if skipField && anchorID == PanelSettings.PageAnchor.field.rawValue { return nil }
+            if skipVideo && anchorID == PanelSettings.PageAnchor.video.rawValue { return nil }
+            guard let target = targets[anchorID], target.pageID == pageID else { return nil }
+            let rect = window(target.rect)
+            guard rect.intersects(webRect) else { return nil }
+            return PageContentLayout.target(document, anchor: PanelSettings.PageAnchor(rawValue: anchorID),
+                                            target: rect, placement: target.placement, page: webRect,
+                                            window: size, natural: natural)
+        }
     }
 
     private var pageOverlayPlacements: [PageContentLayout.Placed] {

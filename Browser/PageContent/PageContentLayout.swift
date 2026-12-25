@@ -80,6 +80,38 @@ enum PageContentLayout {
         return place(panel, in: document, at: placed, window: window, natural: natural)
     }
 
+    /// Places any custom or detector-anchored panel relative to its live detected element rectangle.
+    static func target(_ document: LayoutDocument, anchor: PanelSettings.PageAnchor, target: CGRect,
+                       placement: PageTargetOverlay.Placement, page: CGRect, window: CGSize,
+                       natural: (LayoutNode) -> CGSize) -> Placed? {
+        let design = WindowFrames(document, in: CGRect(origin: .zero, size: canvasSize), natural: natural)
+        guard let panel = document.root.first(where: { $0.isPanel && Self.anchor(of: $0) == anchor }),
+              let rect = design.frames[panel.id],
+              page.width > 40, page.height > 40 else { return nil }
+        switch placement {
+        case .below:
+            var size = rect.size
+            size.width = min(max(size.width, target.width), page.width - 16)
+            size.height = min(size.height, page.height - 8)
+            let above = rect.maxY <= Self.field.minY
+            let gap = above ? Self.field.minY - rect.maxY : rect.minY - Self.field.maxY
+            var y = above ? target.minY - gap - size.height : target.maxY + gap
+            if y < page.minY + 4 || y + size.height > page.maxY - 4 {
+                let other = above ? target.maxY + max(4, gap) : target.minY - max(4, gap) - size.height
+                if other >= page.minY + 4 && other + size.height <= page.maxY - 4 { y = other }
+            }
+            y = min(max(y, page.minY + 4), page.maxY - size.height - 4)
+            let x = min(max(target.minX + rect.minX - Self.field.minX, page.minX + 8), page.maxX - size.width - 8)
+            return place(panel, in: document, at: CGRect(x: x, y: y, width: size.width, height: size.height),
+                         window: window, natural: natural)
+        case .corner:
+            guard rect.width + 8 <= target.width, rect.height + 8 <= target.height else { return nil }
+            let placed = videoFrame(rect, from: Self.video, in: target)
+            guard page.insetBy(dx: -1, dy: -1).contains(placed) else { return nil }
+            return place(panel, in: document, at: placed, window: window, natural: natural)
+        }
+    }
+
     /// Custom panels anchored directly to the web page (`.page`), positioned inside `page`.
     static func pageOverlays(_ document: LayoutDocument, page: CGRect, window: CGSize,
                              natural: (LayoutNode) -> CGSize) -> [Placed] {

@@ -7,6 +7,16 @@ import Foundation
 struct AddonCatalog: Codable, Equatable, Sendable {
     static let supportedSchema = 3
 
+    struct System: Codable, Equatable, Identifiable, Sendable {
+        var id: String
+        var title: String
+        var icon: String
+        var summary: String
+        var starter: [String]?
+    }
+
+    var systems: [System]
+
     /// A package offered as a choice or included automatically with a catalog layout.
     struct Feature: Codable, Equatable, Identifiable, Sendable {
         var id: String
@@ -18,6 +28,22 @@ struct AddonCatalog: Codable, Equatable, Sendable {
         var dependencies: [String]
         var recommended: Bool?
         var requiredForSetup: Bool?
+        var system: String?
+        var splitFrom: String?
+        var splitAt: String?
+        var providerFor: String?
+        var usage: [Usage]?
+
+        struct Usage: Codable, Equatable, Sendable {
+            var text: String
+            var keys: [String]?
+            var icon: String?
+            var when: String?
+        }
+
+        func usage(for selection: Set<String>) -> [Usage] {
+            (usage ?? []).filter { $0.when.map(selection.contains) ?? true }
+        }
     }
 
     /// One downloadable add-on or component file.
@@ -47,6 +73,12 @@ struct AddonCatalog: Codable, Equatable, Sendable {
     func requiredFeatureIDs(for styleID: String?) -> Set<String> {
         guard let styleID, styles?.contains(where: { $0.id == styleID }) == true else { return [] }
         return Set(features.filter { $0.requiredForSetup == true }.map(\.id))
+    }
+
+    /// Catalog presets share the same editable defaults. Scratch and local shells start empty.
+    func starterFeatureIDs(for styleID: String) -> Set<String> {
+        guard styles?.contains(where: { $0.id == styleID }) == true else { return [] }
+        return Set(features.filter { $0.system != nil && $0.recommended == true }.map(\.id))
     }
 
     func resolve(_ requested: [String]) throws -> [Feature] {
@@ -210,6 +242,10 @@ final class AddonCatalogStore: ObservableObject {
                 !$0.files.isEmpty && AddonSemver($0.version) != nil &&
                 $0.id.range(of: #"^[a-zA-Z][a-zA-Z0-9.-]*$"#, options: .regularExpression) != nil
               }) else { throw AddonCatalogError.invalidName("Invalid package inventory") }
+        let systems = Set(decoded.systems.map(\.id))
+        guard systems.count == decoded.systems.count, packages.allSatisfy({ feature in
+            feature.system.map { systems.contains($0) && feature.requiredForSetup != true } ?? true
+        }) else { throw AddonCatalogError.invalidName("Invalid feature systems") }
         _ = try decoded.resolve(packages.map(\.id))
         var ids = Set<String>()
         for style in decoded.styles ?? [] {
@@ -307,6 +343,7 @@ final class AddonCatalogStore: ObservableObject {
     /// Returns the files that couldn't be installed, with why.
     @discardableResult
     func install(_ files: [AddonCatalog.File], into directory: URL, replacingExisting: Bool = false) async -> [String: String] {
+        guard !files.isEmpty else { return [:] }
         guard let baseURL else {
             return Dictionary(uniqueKeysWithValues: files.map { ($0.name, AddonCatalogError.notConfigured.localizedDescription) })
         }
@@ -452,5 +489,94 @@ private final class HTTPSOnlyRedirects: NSObject, URLSessionTaskDelegate, Sendab
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
         request.url?.scheme == "https" ? request : nil
+    }
+}
+
+/// Setup works on a draft. Only the final layout action can change a profile.
+struct SetupSelection {
+    private let catalog: AddonCatalog?
+    private var saved: [String: Set<String>] = [:]
+    private var initialProviders: [String: String] = [:]
+    private var original: Set<String> = []
+    var enabled: Set<String> { Set(visibleChoices.compactMap(\.system)) }
+    private(set) var selected: Set<String> = []
+
+    init(catalog: AddonCatalog?, initial: Set<String> = [], providers: [String: String] = [:]) {
+        self.catalog = catalog
+        guard let catalog else { return }
+        initialProviders = providers
+        include(initial.intersection(catalog.features.map(\.id)))
+        // A provider may be installed without being the one serving this profile.
+        for feature in catalog.features {
+            if let (contract, id) = provider(feature), providers[contract] != id { selected.remove(feature.id) }
+        }
+        original = selected
+    }
+
+    private func provider(_ feature: AddonCatalog.Feature) -> (String, String)? {
+        guard let catalog, let contract = feature.providerFor,
+              let file = feature.files.compactMap(catalog.file(named:)).first(where: { $0.provides[contract] != nil }),
+              let name = file.addonName, let owner = catalog.owner(of: file.name) else { return nil }
+        return (contract, owner.id + ":" + name)
+    }
+
+    var providerChanges: [String: String] {
+        var changes: [String: String] = [:]
+        for feature in features where original.contains(feature.id) != selected.contains(feature.id) {
+            guard let (contract, id) = provider(feature) else { continue }
+            if selected.contains(feature.id) { changes[contract] = id }
+            else if initialProviders[contract] == id && changes[contract] == nil { changes[contract] = ServiceContract.native }
+        }
+        return changes
+    }
+
+    var systems: [AddonCatalog.System] { catalog?.systems ?? [] }
+    var features: [AddonCatalog.Feature] { catalog?.features ?? [] }
+    private var visibleChoices: [AddonCatalog.Feature] { features.filter { $0.system != nil && selected.contains($0.id) } }
+
+    func members(_ system: AddonCatalog.System) -> [AddonCatalog.Feature] {
+        features.filter { $0.system == system.id }
+    }
+
+    func dependents(of ids: Set<String>) -> Set<String> {
+        var removed = ids
+        for feature in ((try? catalog?.resolve(Array(selected))) ?? []) where !removed.isDisjoint(with: feature.dependencies) {
+            removed.insert(feature.id)
+        }
+        return removed.subtracting(ids)
+    }
+
+    private mutating func include(_ ids: Set<String>) {
+        let resolved = (try? catalog?.resolve(Array(ids))) ?? []
+        selected.formUnion(resolved.map(\.id))
+    }
+
+    private mutating func remove(_ ids: Set<String>) {
+        let removed = ids.union(dependents(of: ids))
+        // Recompute hidden dependencies from the choices that remain. Presets
+        // add their own required packages when applied, scratch does not.
+        let remaining = Set(visibleChoices.map(\.id)).subtracting(removed)
+        selected.removeAll()
+        include(remaining)
+    }
+
+    mutating func toggle(_ system: AddonCatalog.System) {
+        let group = members(system)
+        if enabled.contains(system.id) {
+            let active = selected.intersection(group.map(\.id))
+            if !active.isEmpty { saved[system.id] = active }
+            remove(active)
+        } else {
+            let defaults = system.starter ?? group.filter { $0.recommended == true }.map(\.id)
+            include(saved[system.id] ?? Set(defaults))
+        }
+    }
+
+    mutating func toggle(_ feature: AddonCatalog.Feature) {
+        if selected.contains(feature.id) {
+            remove([feature.id])
+        } else {
+            include([feature.id])
+        }
     }
 }

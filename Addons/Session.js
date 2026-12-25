@@ -9,15 +9,13 @@ const reopen = (aria, state) => {
 
 export default defineComponent({
   name: "Session",
-  title: "Restore open pages",
+  title: "Reopen closed pages",
+  version: "1.1.0",
   group: "Session",
   icon: "clock.arrow.circlepath",
   opensAs: "none",
   uses: ["session", "pages"],
   hooks: [
-    { hook: "session.capture", value: "allow" },
-    { hook: "session.restore", value: "allow" },
-    { hook: "session.focus", value: "saved" },
     { hook: "page.remember", value: "allow" },
   ],
   keys: { "cmd+shift+t": reopen },

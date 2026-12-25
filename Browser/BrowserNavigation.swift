@@ -14,6 +14,11 @@ enum BrowserNavigation {
     ]
 
     static func url(from address: String, searchEngine: BrowserSearchEngine) -> URL? {
+        resolve(address, searchEngine: searchEngine)?.url
+    }
+
+    /// Keep the user's intent separate from the URL produced by the search engine.
+    static func resolve(_ address: String, searchEngine: BrowserSearchEngine) -> (url: URL, isSearch: Bool)? {
         let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmed.isEmpty else {
@@ -21,15 +26,15 @@ enum BrowserNavigation {
         }
 
         if trimmed.lowercased().hasPrefix("\(BrowserInternalPage.scheme)://") {
-            return BrowserInternalPage.url(from: trimmed)
+            return BrowserInternalPage.url(from: trimmed).map { ($0, false) }
         }
 
         if let internalURL = BrowserInternalPage.url(from: trimmed) {
-            return internalURL
+            return (internalURL, false)
         }
 
         if trimmed.contains("://"), let url = URL(string: trimmed) {
-            return isAllowedNavigationURL(url) ? url : nil
+            return isAllowedNavigationURL(url) ? (url, false) : nil
         }
 
         if !trimmed.contains(where: \.isWhitespace),
@@ -38,10 +43,10 @@ enum BrowserNavigation {
            host.contains(".") || isLocalHost(host),
            let url = urlForSchemlessAddress(trimmed, host: host),
            isAllowedNavigationURL(url) {
-            return url
+            return (url, false)
         }
 
-        return searchEngine.searchURL(for: trimmed)
+        return searchEngine.searchURL(for: trimmed).map { ($0, true) }
     }
 
     static func bookmarkURL(from address: String) -> URL? {

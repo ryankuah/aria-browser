@@ -1,12 +1,34 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
+const columns = 3, cellHeight = 48, gap = 10;
+const inset = 10, top = 4, separation = 12, tabHeight = 34;
+
 export default defineComponent({
   name: "SidebarShell",
+  version: "1.1.0",
   title: "Sidebar",
   group: "Window layouts",
   icon: "sidebar.left",
   opensAs: "none",
+  uses: ["bookmarks"],
+  arrange(children, _props, state, _local, area) {
+    // Leave custom body contents to the user's own layout.
+    if (children.some(child => child.id !== "bookmarks" && child.id !== "tabs")) return [];
+    const hasGrid = children.some(child => child.id === "bookmarks");
+    const hasTabs = children.some(child => child.id === "tabs");
+    const { width, height } = area;
+    if (width <= 2 * inset || height <= top + (hasTabs ? separation + tabHeight : 0)) return [];
+    const rows = Math.max(1, Math.ceil(state.bookmarks.length / columns));
+    const available = height - top - (hasTabs ? separation + tabHeight : 0);
+    const gridHeight = Math.min(available, rows * (cellHeight + gap) - gap);
+    const tabsTop = hasGrid ? top + gridHeight + separation : top;
+    return children.map(({ id }) => ({
+      id, x: inset / width, width: (width - 2 * inset) / width,
+      y: (id === "bookmarks" ? top : tabsTop) / height,
+      height: (id === "bookmarks" ? gridHeight : height - tabsTop) / height,
+    }));
+  },
   summary: "A sidebar that slides in from the left edge, with vertical tabs, a bookmark grid and an edge-to-edge page.",
   shell: {
     "id": "sidebar",
@@ -93,17 +115,17 @@ export default defineComponent({
           {
             "id": "sidebar-body", "type": "Panel", "slot": "sidebar.body",
             "layout": {"left": 0, "right": 0, "top": 94, "bottom": 52},
-            "panel": {"title": "Body", "alwaysShowing": true, "animation": "none", "background": "none", "border": "none", "cornerRadius": 0},
+            "panel": {"title": "Body", "layoutProvider": "SidebarShell", "alwaysShowing": true, "animation": "none", "background": "none", "border": "none", "cornerRadius": 0},
             "children": [
               {
                 "id": "bookmarks",
                 "type": "ItemList",
                 "title": "Bookmarks",
-                "layout": {"left": 10, "top": 4, "right": 10, "height": 106},
+                "layout": {"left": inset, "top": top, "right": inset, "height": cellHeight},
                 "list": {
                   "source": "component",
                   "grow": "down",
-                  "columns": 3,
+                  "columns": columns,
                   "animation": "slide",
                   "background": "none",
                   "border": "none",
@@ -111,14 +133,14 @@ export default defineComponent({
                   "limit": 200,
                   "newestFirst": true,
                   "padding": 0,
-                  "spacing": 10,
+                  "spacing": gap,
                   "provider": "SavedSites",
                 },
                 "children": [
                   {
                     "id": "bookmarks-empty",
                     "type": "Section",
-                    "section": {"height": 48, "show": "empty", "position": "below"},
+                    "section": {"height": cellHeight, "show": "empty", "position": "below"},
                     "children": [
                       {
                         "id": "bookmarks-empty-text",
@@ -131,7 +153,7 @@ export default defineComponent({
                   {
                     "id": "bookmarks-bookmark",
                     "type": "Item",
-                    "item": {"height": 48, "kind": "bookmark", "background": "subtle", "border": "none", "cornerRadius": 8},
+                    "item": {"height": cellHeight, "kind": "bookmark", "background": "subtle", "border": "none", "cornerRadius": 8},
                     "children": [{"id": "bookmarks-bookmark-favicon", "type": "ItemFavicon", "layout": {"width": 20, "height": 20}}],
                   },
                 ],
@@ -140,7 +162,7 @@ export default defineComponent({
                 "id": "tabs",
                 "type": "ItemList",
                 "title": "Tabs",
-                "layout": {"left": 10, "top": 122, "right": 10, "bottom": 0},
+                "layout": {"left": inset, "top": top + cellHeight + separation, "right": inset, "bottom": 0},
                 "list": {
                   "source": "component",
                   "grow": "down",
@@ -158,7 +180,7 @@ export default defineComponent({
                   {
                     "id": "tabs-tab",
                     "type": "Item",
-                    "item": {"height": 34, "kind": "tab", "background": "none", "border": "none", "cornerRadius": 8},
+                    "item": {"height": tabHeight, "kind": "tab", "background": "none", "border": "none", "cornerRadius": 8},
                     "children": [
                       {"id": "tabs-tab-favicon", "type": "ItemFavicon", "layout": {"left": 8, "width": 16, "height": 16}},
                       {"id": "tabs-tab-title", "type": "ItemTitle", "layout": {"left": 32, "right": 52, "height": 16}},

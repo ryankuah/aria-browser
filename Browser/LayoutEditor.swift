@@ -303,7 +303,7 @@ struct LayoutEditor: View {
             BrowserOnboardingView(
                 profile: profile,
                 isSwitchingExisting: true,
-                features: AddonCatalogStore.shared.catalog?.features ?? [],
+                catalog: AddonCatalogStore.shared.catalog,
                 styles: store.styles,
                 initialFeatures: Set(store.currentFeatures),
                 initialStyleID: store.currentStyleID,
@@ -3087,7 +3087,7 @@ struct LayoutEditor: View {
     /// Re-runs setup over the current layout, keeping its page overlays, as one undoable change.
     private func applySetup(_ choice: FeatureSetupChoice) async throws {
         try await store.applyFeatureSetup(
-            features: choice.features, styleID: choice.styleID, keepingPagePanelsFrom: draft
+            features: choice.features, styleID: choice.styleID, providers: choice.providers, keepingPagePanelsFrom: draft
         )
         saveError = nil
         draft = store.document

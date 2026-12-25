@@ -64,6 +64,9 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
     /// under the pointer. Their layout is `LayoutStore.pageContent`.
     @Published var autofillOverlay: AutofillOverlay?
     @Published var videoOverlay: VideoOverlay?
+    /// Live targets published by page detector add-ons, keyed by page anchor ID.
+    @Published var pageTargets: [String: PageTargetOverlay] = [:]
+    private var registeredDetectorWorlds: Set<String> = [PageContentScripts.Detector.field.rawValue, PageContentScripts.Detector.video.rawValue]
     @Published private var mountRequestedPageIDs: Set<BrowserPage.ID> = []
     @Published private var tabStateRevision = 0
     @Published private var mediaPermissionDecisionsByOrigin: [String: [BrowserMediaDeviceKind: Bool]] = [:]
@@ -409,6 +412,7 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         pageContentRuntime.cancelAll()
         autofillOverlay = nil
         videoOverlay = nil
+        pageTargets = [:]
         pageContentSettings = PageContentSettings()
         passkeys = []
         neverSaveOrigins = []
@@ -663,15 +667,15 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
         persistSession()
     }
 
-    func navigateAddress(_ address: String) -> Bool {
-        guard let url = BrowserNavigation.url(from: address, searchEngine: searchEngine) else {
+    func navigateAddress(_ address: String, openSearchInNewPage: Bool = false) -> Bool {
+        guard let destination = BrowserNavigation.resolve(address, searchEngine: searchEngine) else {
             return false
         }
 
-        if let focusedPage {
-            load(url, in: focusedPage)
+        if let focusedPage, !(openSearchInNewPage && destination.isSearch) {
+            load(destination.url, in: focusedPage)
         } else {
-            newPage(url: url)
+            newPage(url: destination.url)
         }
 
         return true
@@ -868,14 +872,6 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     private func clearSelection(_ list: String?) {
         if let list { selectListRow(list, nil) }
-    }
-
-    func submitAddress(_ text: String?) {
-        let typed = (text ?? address.shown).trimmingCharacters(in: .whitespacesAndNewlines)
-        let mode = address.mode
-        endAddress()
-        guard !typed.isEmpty else { return }
-        if mode == .newPage || focusedPage == nil { _ = openNewPage(from: typed) } else { _ = navigateAddress(typed) }
     }
 
     /// Gives the keyboard back to the page showing.
@@ -2450,7 +2446,13 @@ final class BrowserState: NSObject, ObservableObject, WKUIDelegate, WKDownloadDe
 
     func applyPageScriptsToOpenPages(removing previous: Set<String> = []) {
         let builtIn = PageContentScripts.userScripts(for: pageContentSettings)
+        let previousDetectors = registeredDetectorWorlds
+        let activeDetectors = Set(PageContentScripts.Detector.activeWorlds.map(\.rawValue))
+        registeredDetectorWorlds = activeDetectors
         for tab in pages.open {
+            BrowserWebView.configureDetectorWorlds(tab.webView.configuration.userContentController,
+                                                   handler: PageContentMessageHandler(browser: self),
+                                                   previous: previousDetectors)
             BrowserWebView.configureWorlds(tab.webView.configuration.userContentController, scripts: componentPageScripts,
                                            handler: BrowserPageEventScriptMessageHandler(browser: self), previous: previous)
             BrowserWebView.replaceConfiguredScripts(

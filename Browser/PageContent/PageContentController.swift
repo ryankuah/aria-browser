@@ -34,6 +34,9 @@ final class PageContentRuntime {
     fileprivate var cachedOriginLogins: (origin: String, logins: [StoredLoginCredential])?
     fileprivate var autofillHide: Task<Void, Never>?
     fileprivate var videoHide: Task<Void, Never>?
+    fileprivate var targetHides: [String: Task<Void, Never>] = [:]
+    fileprivate var hoveredTargets: Set<String> = []
+    fileprivate var targetLingers: [String: TimeInterval] = [:]
     fileprivate var isPointerOverAutofill = false
     fileprivate var isPointerOverVideo = false
     /// The field lost focus while the pointer was on the list; hide it once the pointer leaves.
@@ -76,6 +79,66 @@ final class PageContentRuntime {
         frames = [:]
         autofillHide?.cancel()
         videoHide?.cancel()
+        targetHides.values.forEach { $0.cancel() }
+        targetHides = [:]
+        hoveredTargets = []
+        targetLingers = [:]
+    }
+}
+
+/// A detected interactive element published by any page detector add-on (`target` message).
+/// `rect` is in the tab's page CSS pixels. `state` and `actions` are open JSON advertised by the detector.
+struct PageTargetOverlay: Equatable {
+    struct Action: Equatable {
+        var id: String
+        var title: String?
+        var icon: String?
+        var value: String?
+        var active: Bool?
+        var enabled: Bool
+        var arg: AnyJSON?
+
+        var json: AnyJSON {
+            var object: [String: AnyJSON] = ["id": AnyJSON(id), "enabled": AnyJSON(enabled)]
+            if let title { object["title"] = AnyJSON(title) }
+            if let icon { object["icon"] = AnyJSON(icon) }
+            if let value { object["value"] = AnyJSON(value) }
+            if let active { object["active"] = AnyJSON(active) }
+            if let arg { object["arg"] = arg }
+            return .object(object)
+        }
+    }
+
+    enum Placement: String, Equatable {
+        case corner
+        case below
+    }
+
+    let pageID: BrowserPage.ID
+    let detector: PageContentScripts.Detector
+    let anchor: String
+    let token: String
+    let targetID: String
+    var rect: CGRect
+    var placement: Placement
+    var state: [String: AnyJSON]
+    var actions: [Action]
+
+    var json: AnyJSON {
+        [
+            "anchor": AnyJSON(anchor),
+            "id": AnyJSON(targetID),
+            "detector": AnyJSON(detector.rawValue),
+            "placement": AnyJSON(placement.rawValue),
+            "rect": [
+                "x": AnyJSON(Double(rect.minX)),
+                "y": AnyJSON(Double(rect.minY)),
+                "width": AnyJSON(Double(rect.width)),
+                "height": AnyJSON(Double(rect.height)),
+            ],
+            "state": .object(state),
+            "actions": .array(actions.map(\.json)),
+        ]
     }
 }
 
@@ -140,9 +203,9 @@ final class PageContentMessageHandler: NSObject, WKScriptMessageHandlerWithReply
         }
         if message.name == PageContentScripts.passkeyHandlerName {
             browser.handlePasskeyMessage(type, body, frame: message.frameInfo, tab: tab, reply: replyHandler)
-        } else if let detector = PageContentScripts.Detector.allCases.first(where: { $0.world.name == message.world.name }),
+        } else if let detector = PageContentScripts.Detector.activeWorlds.first(where: { $0.world.name == message.world.name }),
                   detector.installed, detector.accepts(type) {
-            browser.handlePageContentMessage(type, body, frame: message.frameInfo, tab: tab, reply: replyHandler)
+            browser.handlePageContentMessage(type, body, detector: detector, frame: message.frameInfo, tab: tab, reply: replyHandler)
         } else {
             replyHandler(nil, nil)
         }
@@ -183,7 +246,7 @@ extension BrowserState {
         }
         let update = PageContentScripts.liveUpdate(settings)
         for tab in pages.open {
-            for detector in PageContentScripts.Detector.allCases where detector.installed {
+            for detector in PageContentScripts.Detector.installedDetectors {
                 tab.webView.evaluateJavaScript(update, in: nil, in: detector.world) { _ in }
             }
         }
@@ -221,6 +284,7 @@ extension BrowserState {
     func handlePageContentMessage(
         _ type: String,
         _ body: [String: Any],
+        detector: PageContentScripts.Detector = .field,
         frame: WKFrameInfo,
         tab: BrowserPage,
         reply: @escaping PageReply
@@ -291,12 +355,68 @@ extension BrowserState {
             reply(nil, nil)
             guard videoOverlay?.token == token else { return }
             scheduleVideoHide(after: 0.9)
+            if pageTargets["video"]?.token == token {
+                scheduleTargetHide(anchor: "video", after: 0.9)
+            }
+        case "target":
+            reply(nil, nil)
+            guard let token,
+                  let anchor = (body["anchor"] as? String).flatMap({ $0.isEmpty || $0.count > 64 ? nil : $0 }),
+                  AddonRuntime.shared.allowsAnchor(anchor, for: detector),
+                  let id = (body["id"] as? String).flatMap({ $0.isEmpty || $0.count > 128 ? nil : $0 }),
+                  let rect = Self.rect(body["rect"]),
+                  tab.id == focusedPageID else { return }
+            let defaultPlacement: PageTargetOverlay.Placement = anchor == "field" ? .below : .corner
+            let placement = (body["placement"] as? String).flatMap(PageTargetOverlay.Placement.init(rawValue:)) ?? defaultPlacement
+            let state = Self.targetState(body["state"])
+            let actions = Self.targetActions(body["actions"])
+            let overlay = PageTargetOverlay(
+                pageID: tab.id,
+                detector: detector,
+                anchor: anchor,
+                token: token,
+                targetID: id,
+                rect: rect,
+                placement: placement,
+                state: state,
+                actions: actions
+            )
+            if pageTargets[anchor] != overlay { pageTargets[anchor] = overlay }
+            if let linger = (body["linger"] as? NSNumber)?.doubleValue, linger.isFinite, linger > 0 {
+                let clamped = min(max(linger, 0.3), 10)
+                pageContentRuntime.targetLingers[anchor] = clamped
+                scheduleTargetHide(anchor: anchor, after: clamped)
+            } else {
+                pageContentRuntime.targetHides.removeValue(forKey: anchor)?.cancel()
+                pageContentRuntime.targetLingers.removeValue(forKey: anchor)
+            }
+        case "targetHide":
+            reply(nil, nil)
+            guard let token else { return }
+            let anchor = (body["anchor"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let targetID = body["id"] as? String
+            let linger = (body["linger"] as? NSNumber)?.doubleValue
+            let matching = pageTargets.filter { key, value in
+                value.detector == detector && value.token == token
+                    && (anchor == nil || key == anchor)
+                    && (targetID == nil || value.targetID == targetID)
+            }.map(\.key)
+            for key in matching {
+                if let linger, linger.isFinite, linger > 0 {
+                    scheduleTargetHide(anchor: key, after: min(max(linger, 0.1), 5))
+                } else {
+                    clearPageTarget(anchor: key)
+                }
+            }
         case "frameScrolled":
             reply(nil, nil)
             // A frame inside this one has moved with it; Aria can't follow, so it lets go.
             if let token {
                 if let overlay = autofillOverlay, overlay.token != token { hideAutofill() }
                 if let overlay = videoOverlay, overlay.token != token { videoOverlay = nil }
+                for (anchor, target) in pageTargets where target.token != token {
+                    clearPageTarget(anchor: anchor)
+                }
             }
         case "frameUnload":
             reply(nil, nil)
@@ -304,6 +424,9 @@ extension BrowserState {
                 pageContentRuntime.frames.removeValue(forKey: token)
                 if autofillOverlay?.token == token { hideAutofill() }
                 if videoOverlay?.token == token { videoOverlay = nil }
+                for (anchor, target) in pageTargets where target.token == token {
+                    clearPageTarget(anchor: anchor)
+                }
             }
         case "submitted":
             reply(nil, nil)
@@ -335,12 +458,58 @@ extension BrowserState {
         return CGRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])
     }
 
+    private static func targetState(_ value: Any?) -> [String: AnyJSON] {
+        guard let raw = value as? [String: Any] else { return [:] }
+        var result: [String: AnyJSON] = [:]
+        for (key, entry) in raw.prefix(48) where !key.isEmpty && key.count <= 64 {
+            result[key] = AnyJSON.fromFoundation(entry)
+        }
+        return result
+    }
+
+    private static func targetActions(_ value: Any?) -> [PageTargetOverlay.Action] {
+        guard let raw = value as? [[String: Any]] else { return [] }
+        var actions: [PageTargetOverlay.Action] = []
+        var seen: Set<String> = []
+        for entry in raw.prefix(32) {
+            guard let id = entry["id"] as? String, !id.isEmpty, id.count <= 128, seen.insert(id).inserted else { continue }
+            actions.append(PageTargetOverlay.Action(
+                id: id,
+                title: entry["title"] as? String,
+                icon: entry["icon"] as? String,
+                value: entry["value"] as? String,
+                active: entry["active"] as? Bool,
+                enabled: (entry["enabled"] as? Bool) ?? true,
+                arg: entry["arg"].map { AnyJSON.fromFoundation($0) }
+            ))
+        }
+        return actions
+    }
+
     // MARK: - Overlays
 
-    /// Hides the autofill list and video control a tab is showing, as its page goes away.
+    /// Hides the autofill list, video control and custom page targets a tab is showing, as its page goes away.
     func hidePageContentOverlays(pageID: BrowserPage.ID) {
         if autofillOverlay?.pageID == pageID { hideAutofill() }
         if videoOverlay?.pageID == pageID { videoOverlay = nil }
+        for (anchor, target) in pageTargets where target.pageID == pageID {
+            clearPageTarget(anchor: anchor)
+        }
+    }
+
+    private func clearPageTarget(anchor: String) {
+        pageContentRuntime.targetHides.removeValue(forKey: anchor)?.cancel()
+        pageContentRuntime.targetLingers.removeValue(forKey: anchor)
+        pageTargets.removeValue(forKey: anchor)
+    }
+
+    private func scheduleTargetHide(anchor: String, after delay: TimeInterval) {
+        pageContentRuntime.targetHides.removeValue(forKey: anchor)?.cancel()
+        pageContentRuntime.targetHides[anchor] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled, !self.pageContentRuntime.hoveredTargets.contains(anchor) else { return }
+            self.clearPageTarget(anchor: anchor)
+        }
     }
 
     /// Hides the autofill list and tells its page, so the arrow keys go back to the field.
@@ -349,6 +518,9 @@ extension BrowserState {
         pageContentRuntime.cachedOriginLogins = nil
         guard let overlay = autofillOverlay else { return }
         autofillOverlay = nil
+        if pageTargets["field"]?.token == overlay.token {
+            clearPageTarget(anchor: "field")
+        }
         callPageContent("globalThis.__ariaAutofill && __ariaAutofill.hidden()", [:], token: overlay.token, pageID: overlay.pageID)
     }
 
@@ -376,6 +548,15 @@ extension BrowserState {
 
     /// The pointer moved onto or off an overlay. Each stays while the pointer is over it.
     func pageContentOverlayHovered(_ anchor: PanelSettings.PageAnchor, _ isHovered: Bool) {
+        if isHovered {
+            pageContentRuntime.hoveredTargets.insert(anchor.rawValue)
+            pageContentRuntime.targetHides.removeValue(forKey: anchor.rawValue)?.cancel()
+        } else {
+            pageContentRuntime.hoveredTargets.remove(anchor.rawValue)
+            if pageTargets[anchor.rawValue] != nil, let linger = pageContentRuntime.targetLingers[anchor.rawValue] {
+                scheduleTargetHide(anchor: anchor.rawValue, after: min(linger, 0.9))
+            }
+        }
         if anchor == .video {
             pageContentRuntime.isPointerOverVideo = isHovered
             if isHovered { pageContentRuntime.videoHide?.cancel() } else if videoOverlay != nil { scheduleVideoHide(after: 0.9) }
@@ -426,6 +607,60 @@ extension BrowserState {
             guard let self, let state = result as? [String: Any], self.videoOverlay?.token == overlay.token,
                   self.videoOverlay?.videoID == overlay.videoID else { return }
             if let speed = state["speed"] as? Double { self.videoOverlay?.speed = speed }
+            self.applyTargetReply(state, anchor: "video", token: overlay.token, targetID: overlay.videoID)
+        }
+    }
+
+    /// Invokes an action advertised by any page detector add-on on its live target for `anchor`.
+    func pageTargetAction(anchor: String, action: String, arg: AnyJSON? = nil) {
+        guard let target = pageTargets[anchor],
+              target.pageID == focusedPageID,
+              !action.isEmpty, action.count <= 128 else { return }
+        if !target.actions.isEmpty {
+            guard target.actions.contains(where: { $0.id == action && $0.enabled }) else { return }
+        }
+        var arguments: [String: Any] = ["anchor": anchor, "id": target.targetID, "action": action]
+        if let arg { arguments["arg"] = arg.foundation }
+        let body = """
+        if (typeof globalThis.__ariaDetectorCommand === "function") {
+            return await globalThis.__ariaDetectorCommand(anchor, id, action, typeof arg === "undefined" ? undefined : arg);
+        }
+        if (anchor === "video" && globalThis.__ariaVideo && typeof globalThis.__ariaVideo.command === "function") {
+            return globalThis.__ariaVideo.command(id, action);
+        }
+        return null;
+        """
+        callPageContent(body, arguments, token: target.token, pageID: target.pageID, detector: target.detector) { [weak self] result in
+            guard let self, let reply = result as? [String: Any] else { return }
+            self.applyTargetReply(reply, anchor: anchor, token: target.token, targetID: target.targetID)
+        }
+    }
+
+    private func applyTargetReply(_ reply: [String: Any], anchor: String, token: String, targetID: String) {
+        if reply["hide"] as? Bool == true {
+            if pageTargets[anchor]?.token == token, pageTargets[anchor]?.targetID == targetID {
+                clearPageTarget(anchor: anchor)
+            }
+            return
+        }
+        guard var current = pageTargets[anchor], current.token == token, current.targetID == targetID else { return }
+        if let rawState = reply["state"] as? [String: Any] {
+            current.state = Self.targetState(rawState)
+        } else if let speed = reply["speed"] as? Double {
+            current.state["speed"] = AnyJSON(speed)
+        }
+        if let rawActions = reply["actions"] as? [[String: Any]] {
+            current.actions = Self.targetActions(rawActions)
+        }
+        if let rect = Self.rect(reply["rect"]) {
+            current.rect = rect
+        }
+        if current != pageTargets[anchor] {
+            pageTargets[anchor] = current
+        }
+        if anchor == "video", let speed = current.state["speed"]?.number,
+           videoOverlay?.token == token, videoOverlay?.videoID == targetID {
+            videoOverlay?.speed = speed
         }
     }
 

@@ -67,6 +67,34 @@ const PAGE_SCRIPT = `(() => {
   };
 
   let shown = null;
+  const targetSnapshot = video => {
+    const rate = speedOf(video);
+    const pipAllowed = !!settings.pip && canPictureInPicture(video);
+    const isPiP = video.webkitPresentationMode === "picture-in-picture" || document.pictureInPictureElement === video;
+    const state = {
+      speed: rate,
+      paused: !!video.paused,
+      muted: !!video.muted,
+      volume: Number.isFinite(video.volume) ? Math.round(video.volume * 100) / 100 : 1,
+      currentTime: Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 10) / 10 : 0,
+      duration: Number.isFinite(video.duration) ? Math.round(video.duration * 10) / 10 : null,
+      canPictureInPicture: pipAllowed,
+      isPictureInPicture: isPiP,
+    };
+    const actions = [
+      { id: "slower", title: "Slower", icon: "minus", enabled: rate > 0.25 },
+      { id: "toggle", title: "Toggle speed", value: rate.toFixed(2) + "×", active: rate !== 1, enabled: true },
+      { id: "faster", title: "Faster", icon: "plus", enabled: rate < 4 },
+      { id: "playPause", title: video.paused ? "Play" : "Pause", icon: video.paused ? "play.fill" : "pause.fill", active: !video.paused, enabled: true },
+      { id: "mute", title: video.muted ? "Unmute" : "Mute", icon: video.muted ? "speaker.slash.fill" : "speaker.wave.2.fill", active: !!video.muted, enabled: true },
+      { id: "back", title: "Back 10s", icon: "gobackward.10", enabled: true },
+      { id: "forward", title: "Forward 10s", icon: "goforward.10", enabled: true },
+    ];
+    if (pipAllowed) {
+      actions.push({ id: "pip", title: "Picture in Picture", icon: "pip", active: isPiP, enabled: true });
+    }
+    return { state, actions };
+  };
   const reveal = async (video, ms) => {
     if (!frameAPI || !settings.videoController || !video.isConnected) return;
     const box = video.getBoundingClientRect();
@@ -74,12 +102,17 @@ const PAGE_SCRIPT = `(() => {
     const rect = await frameAPI.place(box);
     if (!rect) return;
     shown = video;
-    send({ type: "video", id: videos.get(video), rect, speed: speedOf(video), pip: !!settings.pip && canPictureInPicture(video), linger: ms / 1000 });
+    const id = videos.get(video);
+    const snapshot = targetSnapshot(video);
+    const linger = ms / 1000;
+    send({ type: "video", id, rect, speed: snapshot.state.speed, pip: snapshot.state.canPictureInPicture, linger });
+    send({ type: "target", anchor: "video", id, rect, placement: "corner", state: snapshot.state, actions: snapshot.actions, linger });
   };
   const conceal = () => {
     if (!shown) return;
     shown = null;
     send({ type: "videoHide" });
+    send({ type: "targetHide", anchor: "video", linger: 0.9 });
   };
 
   const attach = video => {
@@ -205,6 +238,28 @@ const PAGE_SCRIPT = `(() => {
     }, 0);
   }, true);
 
+  const runCommand = (id, action, arg) => {
+    const video = [...videos.keys()].find(v => videos.get(v) === id);
+    if (!video) return null;
+    switch (action) {
+      case "slower": setSpeed(speedOf(video) - 0.25); break;
+      case "faster": setSpeed(speedOf(video) + 0.25); break;
+      case "toggle": toggleSpeed(video); break;
+      case "setSpeed": if (typeof arg === "number" && Number.isFinite(arg)) setSpeed(arg); break;
+      case "playPause": if (video.paused) video.play().catch(() => {}); else video.pause(); break;
+      case "mute": video.muted = !video.muted; break;
+      case "pip": togglePictureInPicture(video); break;
+      case "back": skip(video, -10); break;
+      case "forward": skip(video, 10); break;
+      case "seek": if (typeof arg === "number" && Number.isFinite(arg)) skip(video, arg); break;
+    }
+    const snapshot = targetSnapshot(video);
+    return { speed: snapshot.state.speed, state: snapshot.state, actions: snapshot.actions };
+  };
+  globalThis.__ariaDetectorCommand = (anchor, id, action, arg) => {
+    if (anchor !== "video") return null;
+    return runCommand(id, action, arg);
+  };
   globalThis.__ariaVideo = Object.freeze({
     update(next) {
       const startsAtNewSpeed = next.speed !== settings.speed;
@@ -215,28 +270,18 @@ const PAGE_SCRIPT = `(() => {
       }
       if (!settings.videoController) conceal(); else if (shown) reveal(shown, 1400);
     },
-    command(id, action) {
-      const video = [...videos.keys()].find(v => videos.get(v) === id);
-      if (!video) return null;
-      switch (action) {
-        case "slower": setSpeed(speedOf(video) - 0.25); break;
-        case "faster": setSpeed(speedOf(video) + 0.25); break;
-        case "toggle": toggleSpeed(video); break;
-        case "pip": togglePictureInPicture(video); break;
-        case "back": skip(video, -10); break;
-        case "forward": skip(video, 10); break;
-      }
-      return { speed: speedOf(video) };
+    command(id, action, arg) {
+      return runCommand(id, action, arg);
     },
   });
 })();`;
 
 export default defineAddon({
   name: "VideoDetector",
-  version: "1.0.0",
+  version: "1.1.0",
   title: "Video Page Detector",
   icon: "play.rectangle",
-  summary: "Detects HTML5 videos in web pages, handles speed/PiP/shortcuts, and registers the 'video' anchor.",
+  summary: "Detects HTML5 videos in web pages, publishes live playback state and controls via page targets, and registers the 'video' anchor.",
   provides: {
     videoDetector: "1.0.0",
   },

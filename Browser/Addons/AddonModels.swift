@@ -111,8 +111,13 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case "browser": self = .browser
         case "events": self = .events
         default:
-            if let detector = PageContentScripts.Detector.allCases.first(where: { $0.permission == trimmed }) {
-                self = .detector(detector)
+            if trimmed.hasPrefix("site-script:") {
+                let id = String(trimmed.dropFirst("site-script:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if PageContentScripts.Detector.isValid(id) {
+                    self = .detector(PageContentScripts.Detector(rawValue: id))
+                } else {
+                    self = .unknown(trimmed)
+                }
             } else if trimmed.hasPrefix("read:browser."), ServiceContract.vmReadable.contains(String(trimmed.dropFirst("read:browser.".count))) {
                 self = .read(String(trimmed.dropFirst("read:browser.".count)))
             } else if trimmed.hasPrefix("serve:") {
@@ -154,7 +159,10 @@ enum AddonPermission: Hashable, Sendable, CustomStringConvertible {
         case .fs: "Add-on folder files"
         case .secrets: "Sealed secrets & Touch ID"
         case .browser: "Control pages and read websites"
-        case .detector(let detector): detector == .field ? "Sign-in field script" : "Media script"
+        case .detector(let detector):
+            if detector == .field { "Sign-in field script" }
+            else if detector == .video { "Media script" }
+            else { "Page detector script (\(detector.rawValue))" }
         case .read(let section): "Read " + section
         case .serve(let port): port.map { "Local server (port \($0), this Mac only)" } ?? "Local server (any port, this Mac only)"
         case .net(let pattern): pattern == "*" ? "Network (any host)" : "Network (\(pattern))"
@@ -298,6 +306,7 @@ struct AddonStateFile: Codable, Equatable, Sendable {
     var catalogInstalls: [String: AddonCatalogInstall] = [:]
     /// Features chosen in setup. Nil until setup.
     var selectedFeatures: [String]?
+    var hasSeparateChoices: Bool? = true
     /// The layout style chosen in setup.
     var layoutStyle: String?
     /// A new profile shows the setup screen until a choice is made there.
@@ -308,12 +317,25 @@ struct AddonStateFile: Codable, Equatable, Sendable {
 
     init() {}
 
-    static func load(from directory: URL) -> AddonStateFile {
+    // A pre-split selection meant the whole bundle. Expand it once, without
+    // opting the profile into future add-ons or writing over edited files.
+    mutating func expandChoices(in catalog: AddonCatalog) {
+        guard hasSeparateChoices != true else { return }
+        if let selectedFeatures {
+            let original = Set(selectedFeatures)
+            let parts = catalog.features.filter { $0.splitFrom.map(original.contains) == true }
+            self.selectedFeatures = original.union(parts.map(\.id)).sorted()
+        }
+        hasSeparateChoices = true
+    }
+
+    @MainActor static func load(from directory: URL) -> AddonStateFile {
         let url = directory.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(AddonStateFile.self, from: data), decoded.version == 3 else {
+              var decoded = try? JSONDecoder().decode(AddonStateFile.self, from: data), decoded.version == 3 else {
             return AddonStateFile()
         }
+        if let catalog = AddonCatalogStore.shared.catalog { decoded.expandChoices(in: catalog) }
         return decoded
     }
 

@@ -380,7 +380,8 @@ struct BrowserWindowView: View {
         )
         if case .object(var pages)? = state.sections["pages"] {
             pages["workspaces"] = .array(layoutStore.activeComponents.filter { $0.isWorkspace }.map {
-                ["name": AnyJSON($0.type), "title": AnyJSON($0.title), "icon": AnyJSON($0.icon)]
+                ["name": AnyJSON($0.type), "title": AnyJSON($0.title), "icon": AnyJSON($0.icon),
+                 "commands": .array($0.handles.keys.sorted().map(AnyJSON.init))]
             })
             state.sections["pages"] = .object(pages)
         }
@@ -449,11 +450,20 @@ struct BrowserWindowView: View {
         }
         let providedListEntries = LayoutStore.providedLists(in: document, components: layoutStore.userComponents)
         for (list, provider) in providedListEntries {
+            let sourcesForList = Contributions.sources(for: provider, in: layoutStore.userComponents)
             let readsAddress = provider.provider.map { spec in
                 spec.inputs.contains { spec.input($0.name, in: list.listSettings) == "address" }
             } ?? false
-            if !document.ancestors(of: list.id).filter(\.isPanel).allSatisfy({ isOpen($0.name) }) && !(readsAddress && browser.address.isEditing) {
-                for source in Contributions.sources(for: provider, in: layoutStore.userComponents) {
+            // Keep lightweight chrome lists warm inside collapsible panels so opening a panel
+            // never shows an empty list, while skipping input-bound or on-demand providers when closed.
+            let hasInputs = !(provider.provider?.inputs.isEmpty ?? true)
+            let onDemand = hasInputs || sourcesForList.contains {
+                !$0.uses.isDisjoint(with: ["history", "db", "passwords"])
+                    || !$0.local.isEmpty || $0.onOpen != nil || $0.onClose != nil
+            }
+            if onDemand && !document.ancestors(of: list.id).filter(\.isPanel).allSatisfy({ isOpen($0.name) })
+                && !(readsAddress && browser.address.isEditing) {
+                for source in sourcesForList {
                     sources.removeValue(forKey: LayoutDocument.instanceName(source.type, list.id))
                 }
             }
@@ -655,7 +665,7 @@ struct BrowserWindowView: View {
     }
 
     private func pageLayer(_ plan: WorkspacePlan?, in area: CGRect, environment: LayoutEnvironment,
-                           settings: BrowserSettingsContext?, radius: CGFloat, fullscreen: Bool) -> some View {
+                           settings: BrowserSettingsContext?, radius: CGFloat) -> some View {
         let panes = plan?.panes ?? []
         let multiple = panes.count > 1
         return ZStack(alignment: .topLeading) {
@@ -669,7 +679,7 @@ struct BrowserWindowView: View {
                         tab: tab, browser: browser, layoutStore: layoutStore, layoutEnvironment: environment,
                         settingsContext: settings, shouldMountWebView: browser.shouldMountWebView(for: tab),
                         focused: focused, webCornerRadius: radius,
-                        occlusionRects: fullscreen ? [] : webViewOcclusionRects(
+                        occlusionRects: focused && browser.isElementFullscreenActive ? [] : webViewOcclusionRects(
                             rootRects: webViewOcclusionRootRects, webOrigin: rect.origin, webSize: rect.size),
                         onWebViewMounted: { browser.webViewDidMount(for: tab.id) }
                     )
@@ -722,15 +732,20 @@ struct BrowserWindowView: View {
             }
             guard let area = frames.frames[node.id], let plan = surfaces.hosts[node.id] else { return AnyView(Color.clear) }
             return AnyView(pageLayer(plan, in: area, environment: env, settings: settings,
-                                     radius: node.props?["cornerRadius"]?.number ?? radius, fullscreen: false))
+                                     radius: node.props?["cornerRadius"]?.number ?? radius))
         }
         return result
+    }
+
+    private struct RenderTrigger: Equatable {
+        let generation: Int
+        let input: RenderInput
     }
 
     private func windowCanvas(size: CGSize, state: RuntimeState, rows: [ListSource: [AnyJSON]],
                               provided: [String: [AnyJSON]], input: RenderInput) -> some View {
         let isElementFullscreenActive = browser.isElementFullscreenActive
-        let topInset = isElementFullscreenActive ? topChromeHeight : effectiveTopChromeHeight
+        let topInset = effectiveTopChromeHeight
         let bounds = CGRect(
             x: contentInset,
             y: topInset,
@@ -755,7 +770,7 @@ struct BrowserWindowView: View {
             layoutStore.definition(for: name)?.isWorkspace == true ? runtime.workspaces[name] : nil
         }
         let surfaces = WindowSurfaces(document: document, frames: frames, hidden: hidden, bounds: bounds,
-            pages: browser.pages, workspace: workspace, fullscreen: isElementFullscreenActive || isLayoutEditorActive,
+            pages: browser.pages, workspace: workspace, layoutEditorActive: isLayoutEditorActive,
             internalPage: isShowingInternalPage)
         let focusFrame = surfaces.focusedFrame
         let webRect = focusFrame
@@ -797,12 +812,12 @@ struct BrowserWindowView: View {
 
             if let plan = surfaces.standalone {
                 pageLayer(plan, in: bounds, environment: liveEnvironment, settings: settingsContext,
-                          radius: webRadius, fullscreen: isElementFullscreenActive)
+                          radius: webRadius)
                     .offset(x: bounds.minX, y: bounds.minY)
                     .zIndex(2)
             }
             Color.clear.allowsHitTesting(false)
-                .task(id: sizedInput) { await runtime.update(sizedInput) }
+                .task(id: RenderTrigger(generation: runtime.generation, input: sizedInput)) { await runtime.update(sizedInput) }
                 .onChange(of: surfaces.visible, initial: true) { _, ids in
                     if browser.pages.visible != ids { browser.pages.visible = ids }
                 }
@@ -810,6 +825,19 @@ struct BrowserWindowView: View {
                 .onChange(of: surfaces.adjacent, initial: true) { _, id in browser.pages.adjacent = id }
                 .onChange(of: rules, initial: true) { _, value in browser.pages.links = value }
                 .onChange(of: browser.profileGeneration) { _, _ in browser.pages.links = rules }
+
+            // WebKit moves the live view to its own fullscreen window. Keep its original
+            // host mounted so WebKit can put it back in the same pane on exit.
+            LayoutWindowView(
+                document: document,
+                frames: frames,
+                size: size,
+                environment: placingSurfaces(in: liveEnvironment, surfaces: surfaces, frames: frames,
+                                               settings: settingsContext, radius: webRadius),
+                hidden: hidden,
+                occludesWebView: true
+            )
+            .zIndex(1)
 
             if !isElementFullscreenActive {
                 let webViewOverlays = overlayComponents.filter { $0.overlayScope == "webview" }
@@ -833,24 +861,14 @@ struct BrowserWindowView: View {
                         .transition(.opacity)
                 }
 
-                LayoutWindowView(
-                    document: document,
-                    frames: frames,
-                    size: size,
-                    environment: placingSurfaces(in: liveEnvironment, surfaces: surfaces, frames: frames,
-                                                   settings: settingsContext, radius: webRadius),
-                    hidden: hidden,
-                    occludesWebView: true
-                )
-                .zIndex(1)
-
                 let hasPinnedPageOverlay = overlays.root.contains { PageContentLayout.anchor(of: $0) == .page }
                 if !isShowingInternalPage && webSize.width > 0 && webSize.height > 0
-                    && (browser.autofillOverlay != nil || browser.videoOverlay != nil || hasPinnedPageOverlay) {
+                    && (browser.autofillOverlay != nil || browser.videoOverlay != nil || !browser.pageTargets.isEmpty || hasPinnedPageOverlay) {
                     PageContentOverlayLayer(
                         document: overlays,
                         autofill: browser.autofillOverlay,
                         video: browser.videoOverlay,
+                        targets: browser.pageTargets,
                         pageID: browser.focusedPage?.id,
                         webRect: focusFrame,
                         zoom: browser.focusedPage?.pageZoom ?? 1,
@@ -881,13 +899,14 @@ struct BrowserWindowView: View {
                     BrowserOnboardingView(
                         profile: profileStore.activeProfile,
                         isSwitchingExisting: false,
-                        features: addonCatalog.catalog?.features ?? [],
+                        catalog: addonCatalog.catalog,
                         styles: layoutStore.styles,
                         onApply: { choice in
                             let profileID = profileStore.activeProfileID
-                            try await layoutStore.applyFeatureSetup(features: choice.features, styleID: choice.styleID)
+                            try await layoutStore.applyFeatureSetup(features: choice.features, styleID: choice.styleID, providers: choice.providers)
                             profileStore.setSkipEmptyOnboarding(false, for: profileID)
                             layoutHistory.clear(for: profileID)
+                            if choice.openEditor { openInternalPage(.settings(section: .layout)) }
                         },
                         onStartBlank: {
                             layoutStore.skipFeatureSetup()
@@ -895,6 +914,7 @@ struct BrowserWindowView: View {
                         },
                         onDismiss: nil
                     )
+                    .id(profileStore.activeProfileID)
 
                     WindowDragHandle()
                         .frame(width: size.width, height: nativeTitlebarChromeHeight)
@@ -1564,8 +1584,17 @@ struct BrowserWindowView: View {
             let name = LayoutDocument.instanceName(owner.type, shown.list.id)
             perform(action, in: name, host: name, origin: origin, event: AnyJSON(key), keyItem: item.map(Contributions.payload))
         case "submitAddress":
-            browser.submitAddress(arg?.string)
-            finishAddress(focusPage: true)
+            let address = browser.address
+            let text = arg?.string ?? address.shown
+            let inPanel = address.owner.map { !panelsOpening($0).isEmpty } ?? false
+            // Close the field and its list while we still know which panel owns them.
+            finishAddress(focusPage: false)
+            if address.mode == .newPage {
+                _ = browser.openNewPage(from: text)
+            } else {
+                _ = browser.navigateAddress(text, openSearchInNewPage: inPanel)
+            }
+            browser.focusActivePage()
         case "endAddress":
             finishAddress(focusPage: true)
         case "blurAddress":

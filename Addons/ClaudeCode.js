@@ -1,15 +1,15 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Claude Code: an MCP server for coding agents on this Mac.
+// Aria MCP server for local clients. Keep the original add-on identity for installed profiles.
 //
 // This add-on is the whole server. It listens on http://127.0.0.1:47823/mcp through
 // `kernel.http.serve`, speaks the Model Context Protocol (Streamable HTTP, JSON-RPC, JSON responses),
 // checks a bearer token, and runs the tools in TOOLS below on `kernel.browser`. Add, remove or change
 // tools here and save; agents see the new list the next time they connect.
 //
-// The token and server status are kept in the profile's add-on key/value store (namespace "claudeCode"),
-// which browser://claude-code (ClaudeCodePage.js) reads to show the `claude mcp add` command.
+// Keep existing connections under the original key until explicitly revoked. New
+// client tokens have separate keys and are returned only to the package's setup page.
 
 const PORT = 47823;
 const NAMESPACE = "claudeCode";
@@ -464,14 +464,14 @@ const toolResult = (value) => {
 
 export default defineAddon({
   name: "ClaudeCode",
-  version: "1.0.0",
-  title: "Claude Code",
+  version: "1.1.0",
+  title: "MCP Server",
   icon: "terminal",
-  summary: "An MCP server that lets Claude Code and other agents on this Mac open tabs, read and use pages, and take screenshots.",
-  provides: { agentConnection: "1.0.0" },
+  summary: "Let local MCP clients control pages and take screenshots. Manage client tokens at browser://mcp.",
+  provides: { agentConnection: "1.1.0" },
   contracts: { agentConnection: {
     schema: "agent-connection/1", initial: {}, actions: [],
-    packageQueries: ["configuration"], packageActions: ["rotateToken"],
+    packageQueries: ["configuration"], packageActions: ["createToken", "rotateToken", "revokeToken"],
   } },
   permissions: ["browser", `serve:${PORT}`, "sqlite"],
 
@@ -495,15 +495,38 @@ export default defineAddon({
         [NAMESPACE, key, JSON.stringify(value), kernel.now()]
       );
 
-    // browser://claude-code can replace the token, so read it for every request.
-    const token = async () => {
-      const current = await kvGet("token");
-      if (typeof current === "string" && current.length >= 32) return current;
-      const fresh = (kernel.uuid() + kernel.uuid()).replace(/-/g, "");
-      await kvSet("token", fresh);
-      return fresh;
+    const keys = new Map(["claude", "codex", "cursor", "vscode", "t3", "other"].map(id => [id, "token." + id]));
+    keys.set("shared", "token");
+    /** @param {string} client */
+    const tokenKey = (client) => {
+      const key = keys.get(client);
+      if (!key) throw Error("Unknown MCP client");
+      return key;
     };
-    await token();
+    const freshToken = () => (kernel.uuid() + kernel.uuid()).replace(/-/g, "");
+
+    // Query all slots at once on each request so revocations take effect immediately.
+    const readTokens = async () => {
+      const { rows } = await db.query(
+        `SELECT key, value FROM addon_kv WHERE namespace = ? AND key IN (${Array(keys.size).fill("?").join(",")})`,
+        [NAMESPACE, ...keys.values()], keys.size);
+      const stored = new Map(rows.map(row => [row.key, row.value]));
+      /** @type {Record<string, string>} */
+      const tokens = {};
+      for (const [client, key] of keys) {
+        const raw = stored.get(key);
+        if (typeof raw !== "string") continue;
+        try {
+          const value = JSON.parse(raw);
+          if (typeof value === "string" && value.length >= 32) tokens[client] = value;
+        } catch { /* An unreadable entry cannot authorize a request. */ }
+      }
+      return tokens;
+    };
+    const configuration = async () => {
+      const tokens = await readTokens();
+      return { server: await kvGet("server"), tokens, token: tokens.shared };
+    };
 
     /** Answers one JSON-RPC message, or returns null for a notification or a client's response. @param {any} message */
     const answer = async (message) => {
@@ -521,7 +544,7 @@ export default defineAddon({
               result: {
                 protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
                 capabilities: { tools: { listChanged: false } },
-                serverInfo: { name: "aria", title: "Aria Browser", version: "1.0.0" },
+                serverInfo: { name: "aria", title: "Aria Browser", version: "1.1.0" },
                 instructions: INSTRUCTIONS,
               },
             };
@@ -569,11 +592,13 @@ export default defineAddon({
       if (request.path !== "/mcp" && request.path !== "/mcp/") return { status: 404, body: "Not found" };
       // Web pages can reach localhost too; only accept requests from no origin (CLIs) or a local one.
       if (request.headers.origin && !isLoopbackOrigin(request.headers.origin)) return { status: 403, body: "Forbidden origin" };
-      if (!sameSecret(request.headers.authorization || "", `Bearer ${await token()}`)) {
+      const authorization = request.headers.authorization || "";
+      const tokens = await readTokens();
+      if (!Object.values(tokens).some(value => sameSecret(authorization, `Bearer ${value}`))) {
         return {
           status: 401,
           headers: { "WWW-Authenticate": "Bearer" },
-          body: "Missing or wrong token. Copy the setup command from browser://claude-code in Aria.",
+          body: "Missing or wrong token. Open browser://mcp in Aria to set up your client.",
         };
       }
       // No server-sent stream and no sessions, so only POST.
@@ -598,7 +623,7 @@ export default defineAddon({
     try {
       server = await kernel.http.serve({ port: PORT }, handle);
       await kvSet("server", { url, status: "listening", error: null, since: kernel.now() });
-      kernel.log.info(`MCP server listening at ${url}. Open browser://claude-code to connect Claude Code.`);
+      kernel.log.info(`MCP server listening at ${url}. Manage clients at browser://mcp.`);
     } catch (error) {
       const reason = String(error && error.message ? error.message : error);
       await kvSet("server", { url, status: "failed", error: reason, since: kernel.now() });
@@ -607,10 +632,22 @@ export default defineAddon({
 
     return {
       agentConnection: {
-        async configuration() { return { server: await kvGet("server"), token: await token() }; },
-        async rotateToken() {
-          await kvSet("token", (kernel.uuid() + kernel.uuid()).replace(/-/g, ""));
-          return { server: await kvGet("server"), token: await token() };
+        configuration,
+        async createToken(client) {
+          if (client === "shared") throw Error("Choose a client");
+          // A second open setup page must not replace an already issued token.
+          await db.exec("INSERT OR IGNORE INTO addon_kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
+            [NAMESPACE, tokenKey(client), JSON.stringify(freshToken()), kernel.now()]);
+          return configuration();
+        },
+        async rotateToken(client) {
+          // Older setup pages send null for the original shared token.
+          await kvSet(tokenKey(client ?? "shared"), freshToken());
+          return configuration();
+        },
+        async revokeToken(client) {
+          await db.exec("DELETE FROM addon_kv WHERE namespace = ? AND key = ?", [NAMESPACE, tokenKey(client)]);
+          return configuration();
         },
       },
       async teardown() {

@@ -20,7 +20,7 @@ The application targets **3.0.0, build 50**. The new root is `Aria3` under the b
 
 ## Default suite
 
-The [catalog definition](../Addons/features.json) contains **27 feature packages, 3 shells and 60 executable files**. Each layout includes Web Pages automatically. Setup offers 26 optional features with 11 preselected. Selecting one feature can enable its dependencies. Skip Setup installs no packages. The table lists the 12 packages installed by default.
+The [catalog definition](../Addons/features.json) contains **39 feature packages, 2 shells and 60 executable files**. Starting from scratch requires no packages. Both presets include Web Pages and start with recommended options from seven systems. The table describes common choices across the ten systems.
 
 | Selection | Package responsibilities |
 | --- | --- |
@@ -37,7 +37,7 @@ The [catalog definition](../Addons/features.json) contains **27 feature packages
 | Profile Switcher | Profile picker and list |
 | Activity Cards | Extensible list for notices, sound and duplicate-page cards |
 
-Sidebar, Top Bar and Workbench consume the public exports. The optional packages include six workspaces, Spaces and its extension, a tree, stacks, calculations, reading list, temporary pages, video controls, Notes and an agent integration. The [example service replacement](../examples/services/RecentSpaces.js) and [integration fixtures](../examples/extensions) are separate from the default catalog.
+Sidebar and Top Bar consume the public exports. The optional packages include six workspaces, Spaces and its extension, a tree, stacks, calculations, reading list, temporary pages, video controls, Notes and an agent integration. The [example service replacement](../examples/services/RecentSpaces.js) and [integration fixtures](../examples/extensions) are separate from the default catalog.
 
 ## Review record
 
@@ -63,7 +63,7 @@ The platform changed during implementation where the reviews exposed missing pri
 | JavaScript | TypeScript `--allowJs --checkJs` succeeded for the catalog and both example packages. [Worker and authoring checks](../scripts/test-addons.mjs) passed all 14 groups, including the in-memory agent transport, extension controls and fork generation. |
 | Native | Core-only, service and full runs passed. The full run logged 30 groups using the built app module, disposable profiles, AppKit events, WKWebView and local fixtures. |
 
-* [Platform probe](../tests/PlatformProbe.swift) covered an empty profile, unsupported formats, scoped local package discovery, recovery, link routing, pane focus, the 12 default packages and all three shells. Hosted windows exercised keyboard navigation, calculation completion, Escape, bookmarks, reopen, history, profile changes, canvas dragging, comparison panes, reference and follower behavior, downloads and retries, sign-up overlays and video controls.
+* [Platform probe](../tests/PlatformProbe.swift) covered an empty profile, unsupported formats, scoped local package discovery, recovery, link routing, pane focus, feature selection and the catalog shells. Hosted windows exercised keyboard navigation, calculation completion, Escape, bookmarks, reopen, history, profile changes, canvas dragging, comparison panes, reference and follower behavior, downloads and retries, sign-up overlays and video controls.
 * [Package probe](../tests/PackageProbe.swift) exercised failed setup, a dependency cycle and transitive selection, repeated video overlay removal and reinstallation while preserving an edited tab label, copied bindings, shared and local settings, setup round trips, wrong versions and unauthorized files. Notes opened simultaneously in a browser page and a panel. Edits propagated, navigation and unauthorized bridge calls were denied, and disabling then restoring its provider removed and remounted the views.
 * [Service probe](../tests/ServiceProbe.swift) covered an independent contract, a separate consumer, a third-party extension, selection, handoff, incompatible consumers, rejection, handback, persistence, private namespace isolation and external write conflicts. It also exercised a browser collection projection, a denied credential override, a filtered research replica and a vault presentation request against [loopback fixtures](../tests/fixtures.py).
 

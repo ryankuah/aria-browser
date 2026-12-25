@@ -120,6 +120,14 @@ const makeSDK = (emit) =>
           "evalPage",
           pageId == null ? { code: codeString(code) } : { code: codeString(code), pageId: String(pageId) }
         ),
+      targetAction: (anchor, action, arg) =>
+        emit(
+          "command",
+          "pageTargetAction",
+          arg === undefined
+            ? { anchor: String(anchor), action: String(action) }
+            : { anchor: String(anchor), action: String(action), arg: json(arg) }
+        ),
     }),
     profiles: Object.freeze({
       switch: (id) => emit("command", "switchProfile", String(id)),

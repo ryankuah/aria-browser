@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -65,7 +65,29 @@ checkActions("PageTabs", row, { "": "focusPage", mute: "mutePage", dismiss: "clo
 assert.deepEqual(run("PageTabs", "drop", state, { text: row.drag, before: "b" })[0].arg, { id: "a", before: "b" });
 assert.deepEqual(run("PageTabs", "drop", state, { text: row.drag, before: null })[0].arg, { id: "a" });
 assert.deepEqual(run("SavedSites", "drop", state, { text: "tab:forged" }), []);
-assert.deepEqual(commands(run("SavedSites", "drop", state, { text: row.drag })), ["saveBookmark"]);
+for (const bookmarks of [[], state.bookmarks]) {
+  assert.deepEqual(run("SavedSites", "drop", { ...state, bookmarks }, { text: row.drag, before: null }),
+    [{ kind: "command", target: "saveBookmark", arg: tab.id }]);
+}
+const sidebarBody = worker("SidebarShell", "describe").shell.root.find(n => n.id === "sidebar")
+  .children.find(n => n.id === "sidebar-body");
+assert.equal(sidebarBody.panel.layoutProvider, "SidebarShell");
+function sidebarFrames(count, height = 600, children = sidebarBody.children) {
+  const area = { id: sidebarBody.id, width: 236, height, children };
+  const plan = render("SidebarShell", { bookmarks: Array(count).fill(site) }, { $containers: [area] }).arrangements[area.id];
+  return Object.fromEntries(plan.map(frame => [frame.id, {
+    top: Math.round(frame.y * height), height: Math.round(frame.height * height),
+  }]));
+}
+for (const [count, height] of [[0, 48], [1, 48], [3, 48], [4, 106], [6, 106], [7, 164], [10, 222], [2, 48]]) {
+  const frames = sidebarFrames(count);
+  assert.deepEqual(frames.bookmarks, { top: 4, height });
+  assert.deepEqual(frames.tabs, { top: height + 16, height: 600 - height - 16 });
+}
+assert.equal(sidebarFrames(200, 250).tabs.height, 34);
+assert.deepEqual(sidebarFrames(0, 600, [{id: "tabs"}]).tabs, { top: 4, height: 596 });
+assert.equal(sidebarFrames(200, 250, [{id: "bookmarks"}]).bookmarks.height, 246);
+console.log("✓ tab drops, bookmark grid growth and shrinking, short windows and optional lists");
 const bound = { ...state, pages: { ...state.pages, channels: { "pins@1": {a: site.id} }, metadata: {a: site.id} } };
 assert.equal(render("PageTabs", bound).items.length, 0);
 assert.equal(render("PageTabs", { ...bound, bookmarks: [] }).items.length, 1);
@@ -131,6 +153,40 @@ const makePages = (count, index, workspace) => {
   }));
   return { all, focused: all[index]?.id ?? null, metadata: {}, workspace, workspaces: [] };
 };
+// Only a workspace that supplies the pair command opts tab centers into drops.
+const pairPages = { ...makePages(5, 2, null), channels: {} };
+const pairState = { ...state, pages: pairPages };
+const centerDrop = { text: "tab:4", before: null, onto: "0" };
+assert.equal(render("PageTabs", pairState).items[0].acceptsDrop, false);
+assert.deepEqual(run("PageTabs", "drop", pairState, centerDrop), []);
+pairPages.workspaces = [{ name: "SplitView", commands: ["split.pair"] }];
+assert.equal(render("PageTabs", pairState).items[0].acceptsDrop, true);
+assert.deepEqual(run("PageTabs", "drop", pairState, { text: "tab:4", before: "0" })[0].arg, {id: "4", before: "0"});
+assert.deepEqual(run("PageTabs", "drop", pairState, { ...centerDrop, onto: "4" }), []);
+assert.deepEqual(run("PageTabs", "drop", pairState, { ...centerDrop, text: "tab:missing" }), []);
+pairPages.all[1].internal = true;
+assert.deepEqual(run("PageTabs", "drop", pairState, { ...centerDrop, onto: "1" }), []);
+const pairCommand = run("PageTabs", "drop", pairState, centerDrop)[0];
+assert.deepEqual(pairCommand, { kind: "command", target: "split.pair", arg: ["0", "4"] });
+const pairActions = run("SplitView", "handles/" + pairCommand.target, pairState, pairCommand.arg);
+assert.deepEqual(commands(pairActions), ["pair", "focusPage", "useWorkspace"]);
+assert.equal(pairActions[1].arg, "0");
+assert.deepEqual(pairActions[2].arg, { name: "SplitView", active: true });
+const paired = { local: { pair: pairActions[0].arg } };
+assert.deepEqual(run("SplitView", "on/workspaceChanged", pairState, { name: "SplitView" }, paired), []);
+assert.deepEqual(run("SplitView", "on/pageFocused", pairState, { pageId: "4" }, paired), []);
+assert.equal(run("SplitView", "on/pageFocused", pairState, { pageId: "2" }, paired)[0].arg, null);
+assert.equal(run("SplitView", "on/workspaceChanged", pairState, { name: null }, paired)[0].arg, null);
+pairPages.workspace = "SplitView";
+for (const focused of ["0", "4"]) {
+  pairPages.focused = focused;
+  for (const page of pairPages.all) page.focused = page.id === focused;
+  const plan = render("SplitView", pairState, {}, {}, { pair: pairActions[0].arg }).workspace;
+  assert.deepEqual(plan.panes.map(p => p.id), ["0", "4"]);
+}
+assert.deepEqual(run("SplitView", "handles/split.pair", pairState, ["0", "1"]), []);
+assert.deepEqual(run("SplitView", "handles/split.pair", pairState, ["0", "missing"]), []);
+console.log("✓ tab center drops pair the chosen web pages, edge drops still reorder");
 for (const name of workspaceNames) {
   const def = worker(name, "describe");
   assert.ok(def.hasWorkspace && def.uses.includes("pages"));
@@ -354,24 +410,84 @@ const agentSource = fs.readFileSync("Addons/ClaudeCode.js", "utf8").replace(/^\s
 const agent = vm.runInNewContext("(function() {" + agentSource + "})()", { defineAddon: spec => spec });
 const memory = new Map();
 let handler;
-const service = await agent.setup({ kernel: {
-  now: () => 12345, uuid: () => "a".repeat(32), browser: {},
+const agentKernel = {
+  now: () => 12345, uuid: randomUUID, browser: { pages: async () => [] },
   sqlite: { open: async () => ({
-    query: async (_sql, args) => ({ rows: [{ value: memory.get(args[1]) }] }),
-    exec: async (_sql, args) => memory.set(args[1], args[2]),
+    query: async (_sql, [, ...keys]) => ({ rows: keys.map(key => ({ key, value: memory.get(key) })) }),
+    exec: async (sql, [, key, value]) => {
+      if (sql.startsWith("DELETE")) memory.delete(key);
+      if (sql.startsWith("INSERT") && (!sql.includes("OR IGNORE") || !memory.has(key))) memory.set(key, value);
+    },
   }) },
   http: { serve: async (_settings, callback) => { handler = callback; return { close: () => { handler = null; } }; } },
   log: { info() {}, error(message) { throw Error(message); } },
-} });
-const replyToList = await handler({ method: "POST", path: "/mcp",
-  headers: { authorization: "Bearer " + JSON.parse(memory.get("token")) },
-  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
-assert.equal(replyToList.status, 200);
-assert.ok(replyToList.body.result.tools.length > 0);
+};
+const service = await agent.setup({ kernel: agentKernel });
+const connection = service.agentConnection;
+const requestMCP = (token, method = "tools/list", origin = "") => handler({
+  method: "POST", path: "/mcp", headers: { authorization: "Bearer " + token, origin },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { name: "list_tabs" } }),
+});
+assert.equal(Object.keys((await connection.configuration()).tokens).length, 0);
+assert.equal((await requestMCP("")).status, 401);
+await assert.rejects(connection.createToken("server"), /Unknown MCP client/);
+await assert.rejects(connection.createToken("shared"), /Choose a client/);
+const legacy = "fixture".repeat(9);
+memory.set("token", JSON.stringify(legacy));
+assert.equal((await requestMCP(legacy)).status, 200);
+const pageName = "ClaudeCodePage";
+const mcpPage = worker(pageName, "describe");
+assert.equal(mcpPage.route, "mcp");
+assert.equal(mcpPage.onOpen.arg.method, "configuration");
+const pagePress = (local, label) => {
+  const nodes = controls(pageName, {}, local);
+  const action = nodes.find(n => n.label === label)?.action;
+  assert.ok(action, label);
+  if (action.kind !== "fn") return [action];
+  return worker(pageName, "action", { state: {}, local, snapshot: { state: {}, local }, index: action.index });
+};
+for (const [id, label] of Object.entries({ claude: "Copy Command", codex: "Copy TOML", cursor: "Copy JSON",
+  vscode: "Copy JSON", t3: "Copy Header Value", other: "Copy Header Value" })) {
+  const local = { expanded: id, connection: await connection.configuration() };
+  const create = pagePress(local, "Create Token").find(a => a.target === "requestService");
+  assert.deepEqual(create.arg, { contract: "agentConnection", method: "createToken", payload: id, key: "connection" });
+  local.connection = await connection.createToken(id);
+  const { tokens, server: { url } } = local.connection;
+  const auth = "Bearer " + tokens[id];
+  assert.equal((await connection.createToken(id)).tokens[id], tokens[id]);
+  const visible = JSON.stringify(controls(pageName, {}, local));
+  assert.ok(Object.values(tokens).every(token => !visible.includes(token)));
+  const copied = pagePress(local, label).find(a => a.target === "copy").arg;
+  if (id === "codex") assert.equal(copied, `[mcp_servers.aria]\nurl = "${url}"\nhttp_headers = { Authorization = "${auth}" }\n`);
+  else if (id === "claude") assert.equal(copied, `claude mcp add --transport http --scope user aria ${url} --header "Authorization: ${auth}"`);
+  else if (id === "cursor") assert.deepEqual(JSON.parse(copied), { mcpServers: { aria: { url, headers: { Authorization: auth } } } });
+  else if (id === "vscode") assert.deepEqual(JSON.parse(copied), { servers: { aria: { type: "http", url, headers: { Authorization: auth } } } });
+  else assert.equal(copied, auth);
+}
+const { tokens } = await connection.configuration();
+assert.equal(new Set(Object.values(tokens)).size, 7);
+const replies = await Promise.all(Object.values(tokens).map(token => requestMCP(token)));
+assert.ok(replies.every(reply => reply.status === 200 && reply.body.result.tools.length > 0));
+assert.equal((await requestMCP(tokens.codex, "tools/call")).body.result.content[0].text, "No tabs are open.");
+assert.equal((await requestMCP(tokens.codex, "initialize", "https://example.org")).status, 403);
+const rotated = await connection.rotateToken("codex");
+assert.equal((await requestMCP(tokens.codex)).status, 401);
+assert.equal((await requestMCP(rotated.tokens.codex)).status, 200);
+const revoke = pagePress({ expanded: "claude", connection: rotated, confirm: "revoke" }, "Revoke Token");
+const command = revoke.find(a => a.target === "requestService").arg;
+assert.equal(command.method, "revokeToken");
+await connection.revokeToken(command.payload);
+assert.equal((await requestMCP(tokens.claude)).status, 401);
+assert.equal((await requestMCP(legacy)).status, 200);
+await connection.revokeToken("shared");
 await service.teardown();
 assert.equal(handler, null);
-assert.equal(worker("ClaudeCodePage", "describe").route, "claude-code");
-console.log("✓ agent service setup, tool listing and teardown with in-memory transport");
+const restarted = await agent.setup({ kernel: agentKernel });
+assert.equal((await requestMCP(legacy)).status, 401);
+assert.equal((await requestMCP(tokens.claude)).status, 401);
+assert.equal((await requestMCP(tokens.t3)).status, 200);
+await restarted.teardown();
+console.log("✓ MCP client setup, hidden tokens, simultaneous access, independent rotation, revocation and restart");
 
 // Both independent packages use the normal worker and requestService envelope.
 const extension = "../examples/extensions/";

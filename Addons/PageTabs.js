@@ -1,8 +1,11 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
-// Only hide a live page while another view presents its saved site.
+/** @param {PagesState} pages */
+const canPair = pages => pages.workspaces?.some(w => w.commands?.includes("split.pair")) ?? false;
+
 export default defineComponent({
   name: "PageTabs",
+  version: "1.1.0",
   title: "Tabs",
   group: "Tabs",
   icon: "rectangle.stack",
@@ -24,6 +27,7 @@ export default defineComponent({
     ] },
   },
   items: (_, state) => state.pages.all.filter(page => {
+    // Only hide a live page while another view presents its saved site.
     const pin = state.pages.channels["pins@1"]?.[page.id];
     return !pin || !state.bookmarks.some(site => site.id === pin);
   }).map((tab) => {
@@ -33,6 +37,7 @@ export default defineComponent({
       favicon: tab.favicon, url: tab.url, active: tab.focused, isLoading: tab.isLoading,
       help: [tab.title, tab.url].filter(Boolean).join("\n"),
       dismissible: true, closeOnHover: true, drag: "tab:" + tab.id,
+      acceptsDrop: !tab.internal && canPair(state.pages),
       ...(sound ? { icon: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", iconAction: "mute" } : {}),
       menu: [
         state.pages.channels["pins@1"]?.[tab.id] ? { id: "unpin", label: "Unpin", icon: "pin.slash" }
@@ -56,9 +61,18 @@ export default defineComponent({
       default: return aria.pages.focus(item.id);
     }
   },
-  drop(aria, state, _local, { text, before }) {
+  drop(aria, state, _local, { text, before, onto }) {
     if (!text.startsWith("tab:")) return;
     const id = text.slice(4);
-    if (state.pages.all.some((tab) => tab.id === id)) aria.pages.move(id, before ?? undefined);
+    const source = state.pages.all.find(tab => tab.id === id);
+    if (!source) return;
+    if (onto != null) {
+      if (id !== onto && !source.internal && canPair(state.pages) &&
+          state.pages.all.some(tab => tab.id === onto && !tab.internal)) {
+        aria.run("split.pair", [onto, id]);
+      }
+      return;
+    }
+    aria.pages.move(id, before ?? undefined);
   },
 });

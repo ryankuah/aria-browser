@@ -17,15 +17,15 @@ For an unpublished build, run [scripts/run-local.sh](../scripts/run-local.sh) wi
 | Feature | How to try it |
 | --- | --- |
 | Page Layouts | ⌥⌘K lists installed workspaces. Choose Single page to leave one. Each workspace shortcut also toggles its own layout. |
-| Split view | ⌥⌘S with two pages open. Click a pane to focus it. Option-click a link to navigate the opposite pane. |
+| Split view | ⌥⌘S with two web pages open. With Standard tabs, drag a tab onto another tab’s center to choose the pair, or between tabs to reorder. Click a pane to focus it. Option-click a link to navigate the opposite pane. |
 | Reference desk | ⌥⌘A keeps the current page on the right. Focus another page to change the left side. Press ⌥⌘A on the reference to release it. |
 | Adaptive panes | Drag the layout from the library into a panel. The wider axis determines whether its children sit side by side or stack. |
 | Comparison grid | ⌥⌘G shows up to four pages in page order. |
 | Link follower | ⌥⌘F, then follow a link. The first background child becomes the destination on the right. Following another link on the left reuses that page. |
 | Link peek | ⌥⌘E, then Option-click. A new child appears over its parent. Click the parent to return or close the child with ⌘W. |
 | Page canvas | ⌥⌘B, then drag page titles. ⌥⌘Z enlarges the focused page or returns to the arrangement. Option-click opens a background child. |
-| Page Stacks | In Workbench, type a group name and pick **Add current page**. Filter by group, URL or title. Right-click a page to remove its group. The panel can also be placed from the editor. |
-| Activity Cards | In Workbench, open two copies of a URL. Click the duplicate card to switch copies. Audio cards can mute or focus a page. The Activity panel is also available in the editor. |
+| Page Stacks | Place the Page Stacks panel in Settings → Layout, type a group name and pick **Add current page**. Filter by group, URL or title. Right-click a page to remove its group. |
+| Activity Cards | Place the Activity panel in Settings → Layout and open two copies of a URL. Click the duplicate card to switch copies. Audio cards can mute or focus a page. |
 | Page Tree | ⌥⌘T opens a searchable hierarchy of opener relationships. Right-click for copy and close actions. |
 | Profile Switcher | ⌥⌘P switches the browser’s active profile or opens profile management. |
 | Reading List | ⌥⌘R saves and reopens links. Each profile uses its own store. With Address Suggestions, type `@read` followed by a title or URL. |
@@ -39,7 +39,7 @@ For an unpublished build, run [scripts/run-local.sh](../scripts/run-local.sh) wi
 
 | Goal | Mechanism | Working example |
 | --- | --- | --- |
-| Own the window’s initial layout | A headless component exports a `shell` with a unique ID and editable nodes. It can contain zero, one or several WebView hosts. | [WorkbenchShell](../Addons/WorkbenchShell.js) |
+| Own the window’s initial layout | A headless component exports a `shell` with a unique ID and editable nodes. It can contain zero, one or several WebView hosts. | [TopbarShell](../Addons/TopbarShell.js) |
 | Supply a panel for another layout | A `blueprint` goes in the editor library. A `placement` inserts it automatically when the shell has the named slot. | [PageStacks](../Addons/PageStacks.js) |
 | Define a layout algorithm | A headless component exports `arrange`. Panels refer to the provider by name. | [AdaptivePair](../Addons/AdaptivePair.js) |
 | Change browser behavior | Declare a priority and matching hooks. Tag pages in a published channel to narrow the rule. | [TemporaryPages](../Addons/TemporaryPages.js), [TemporaryCards](../Addons/TemporaryCards.js) |
@@ -77,6 +77,8 @@ export default defineComponent({
 
 The field and host own selection, scrolling and fallback submission. Providers receive bound inputs and the state sections they declare. The renderer assigns a source, namespaces IDs and row kinds, and sends the original payload back to the owning provider for selection, highlight, dismissal, menu actions and eligible keys. The host explicitly opts into ranking, shared deduplication and best-match Tab completion. Ordinary lists keep independent result ordering. A provider can ship `templates` for individual kinds as [Calculator](../Addons/Calculator.js) does. A template becomes an editable Item when first placed.
 
+For drag and drop, return a `drag` string on the source row. The list provider’s `drop` callback receives `text` and the original ID of the next row in `before`, or `null` at the end. A row with `acceptsDrop: true` also accepts drops on its middle half. Those events include the row’s original ID in `onto` and set `before` to `null`. [PageTabs](../Addons/PageTabs.js) enables this only when a workspace advertises `split.pair` in its `commands`.
+
 ### Place a panel
 
 1. Give a Panel or WebView a unique `slot` name. Use `window` for a root placement. A contributed panel can expose further slots.
@@ -90,7 +92,7 @@ A custom layout provider receives the child IDs and preferred sizes, props, stat
 
 ### Present several pages
 
-Declare `opensAs: "none"` and `uses: ["pages"]`. The registry exposes the open pages in `pages.all`, including ones presented as saved sites. The workspace callback receives only external pages. The focused ID is nullable. Internal settings and browser pages use the native single-page path. Return normalized rectangles inside the content area. Each page ID must be open, appear once at most, and the plan must include the focused page. Invalid or stale plans fall back to a single page. Fullscreen also uses one page.
+Declare `opensAs: "none"` and `uses: ["pages"]`. The registry exposes the open pages in `pages.all`, including ones presented as saved sites. The workspace callback receives only external pages. The focused ID is nullable. Internal settings and browser pages use the native single-page path. Return normalized rectangles inside the content area. Each page ID must be open, appear once at most, and the plan must include the focused page. Invalid or stale plans fall back to a single page. WebKit shows the fullscreen element in a separate window and returns it to its original pane on exit. The workspace stays mounted throughout.
 
 Set `movable: true` and handle `paneMoved` to implement drag positioning. `aria.pages.metadata(id, value)` stores JSON for this component and page, up to 16 KiB per page and 256 KiB per component. Null clears the entry. The active workspace, opener relationships and annotations persist alongside the window session. Closing a page drops its annotations. Metadata is scoped for composition and should never hold secrets.
 

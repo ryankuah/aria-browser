@@ -8,29 +8,55 @@ import WebKit
 /// It runs in every frame, and Aria accepts requests from frames with the page's own origin.
 @MainActor
 enum PageContentScripts {
-    // Native endpoint types are a trust boundary. Only the selected provider
-    // receives a bridge, and the video world can never issue credential requests.
-    enum Detector: String, CaseIterable {
-        case field = "autofillDetector"
-        case video = "videoDetector"
+    // Native endpoint types are a trust boundary. Each detector runs in its own isolated
+    // content world, and only `autofillDetector` can ever issue credential messages.
+    struct Detector: RawRepresentable, Hashable, Sendable {
+        let rawValue: String
+
+        static let field = Detector(rawValue: "autofillDetector")
+        static let video = Detector(rawValue: "videoDetector")
+
+        static func isValid(_ raw: String) -> Bool {
+            raw.range(of: #"^[a-zA-Z][a-zA-Z0-9._-]{0,63}$"#, options: .regularExpression) != nil
+        }
 
         var permission: String { "site-script:" + rawValue }
         @MainActor var world: WKContentWorld { .world(name: "Aria.Detector." + rawValue) }
 
         func accepts(_ type: String) -> Bool {
-            if type == "frameScrolled" || type == "frameUnload" { return true }
-            switch self {
-            case .field: return type.hasPrefix("autofill") || type == "submitted" || type == "username"
-            case .video: return type.hasPrefix("video")
+            if type == "frameScrolled" || type == "frameUnload" || type == "target" || type == "targetHide" {
+                return true
             }
+            if self == .field {
+                return type.hasPrefix("autofill") || type == "submitted" || type == "username"
+            }
+            if self == .video {
+                return type.hasPrefix("video")
+            }
+            return false
         }
 
         @MainActor var installed: Bool {
             let runtime = AddonRuntime.shared
             return runtime.isReady && !runtime.safeMode && runtime.detectorScripts[rawValue] != nil
         }
+
+        @MainActor static var installedDetectors: [Detector] {
+            let runtime = AddonRuntime.shared
+            guard runtime.isReady && !runtime.safeMode else { return [] }
+            return runtime.detectorScripts.keys.sorted().map(Detector.init(rawValue:))
+        }
+
+        @MainActor static var activeWorlds: [Detector] {
+            var seen: Set<String> = [field.rawValue, video.rawValue]
+            var result: [Detector] = [.field, .video]
+            for detector in installedDetectors where seen.insert(detector.rawValue).inserted {
+                result.append(detector)
+            }
+            return result
+        }
     }
-    /// Message handler for autofill and video, in `world`.
+    /// Message handler for page detectors, in each detector's isolated `world`.
     static let handlerName = "ariaPageContent"
     /// Message handler for the passkey bridge, in the page's world.
     static let passkeyHandlerName = "ariaPasskey"
@@ -38,7 +64,7 @@ enum PageContentScripts {
     static func userScripts(for settings: PageContentSettings) -> [WKUserScript] {
         let json = settings.scriptJSON
         var scripts: [WKUserScript] = []
-        for detector in Detector.allCases where !AddonRuntime.shared.safeMode {
+        for detector in Detector.installedDetectors where !AddonRuntime.shared.safeMode {
             guard let source = AddonRuntime.shared.detectorScripts[detector.rawValue] else { continue }
             scripts.append(WKUserScript(source: frame, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: detector.world))
             scripts.append(WKUserScript(source: source.replacingOccurrences(of: "__ARIA_SETTINGS__", with: json),
@@ -55,7 +81,7 @@ enum PageContentScripts {
     /// Applies changed settings to a page that's already open.
     static func liveUpdate(_ settings: PageContentSettings) -> String {
         let json = settings.scriptJSON
-        return "globalThis.__ariaAutofill && globalThis.__ariaAutofill.update(\(json)); globalThis.__ariaVideo && globalThis.__ariaVideo.update(\(json));"
+        return "globalThis.__ariaAutofill && globalThis.__ariaAutofill.update(\(json)); globalThis.__ariaVideo && globalThis.__ariaVideo.update(\(json)); globalThis.__ariaDetectorUpdate && globalThis.__ariaDetectorUpdate(\(json));"
     }
 
     // MARK: - Frames

@@ -902,10 +902,17 @@ final class AddonRuntime: ObservableObject {
     @Published private(set) var activeProviders: [String: String] = [:]
     /// All enabled add-ons that offer each contract (for the provider selector in Settings -> Add-ons).
     @Published private(set) var providersByContract: [String: [String]] = [:]
-    /// Compiled page detector scripts exported by active detector add-ons (`autofillDetector`, `videoDetector`, ...).
+    /// Compiled page detector scripts exported by active detector add-ons (`autofillDetector`, `videoDetector`, or custom).
     @Published private(set) var detectorScripts: [String: String] = [:]
+    /// Page anchor IDs owned by each active detector contract, enforcing the detector → anchor trust boundary.
+    private(set) var detectorAnchors: [String: Set<String>] = [:]
     /// Page overlay anchors dynamically registered by active add-ons for the layout editor.
     @Published private(set) var registeredAnchors: [AddonPageAnchor] = []
+
+    func allowsAnchor(_ anchor: String, for detector: PageContentScripts.Detector) -> Bool {
+        if let declared = detectorAnchors[detector.rawValue], declared.contains(anchor) { return true }
+        return (detector == .video && anchor == "video") || (detector == .field && anchor == "field")
+    }
     @Published private(set) var safeMode: Bool = false
     @Published private(set) var logs: [AddonLogEntry] = []
     @Published private(set) var isReady: Bool = false
@@ -1584,22 +1591,26 @@ final class AddonRuntime: ObservableObject {
         }
         self.registeredAnchors = anchorsByID.values.sorted { $0.id < $1.id }
 
-        // Fetch detector scripts from active detector contracts so PageContentScripts can inject them synchronously.
+        // Fetch detector scripts from any active add-on contract declaring `site-script:<contract>`.
         var nextDetectors: [String: String] = [:]
-        for detector in PageContentScripts.Detector.allCases {
-            let detectorContract = detector.rawValue
-            guard let provider = liveContracts[detectorContract],
-                  liveVMs[provider]?.manifest.permissions.contains(.detector(detector)) == true else { continue }
+        var nextDetectorAnchors: [String: Set<String>] = [:]
+        for detectorContract in liveContracts.keys.sorted() {
+            guard PageContentScripts.Detector.isValid(detectorContract),
+                  let provider = liveContracts[detectorContract],
+                  let vm = liveVMs[provider],
+                  vm.manifest.permissions.contains(.detector(PageContentScripts.Detector(rawValue: detectorContract))) else { continue }
             if let value = try? await callLoaded(contract: detectorContract, method: "script", args: []),
                let script = value.string ?? value["script"]?.string,
                !script.isEmpty {
                 nextDetectors[detectorContract] = script
+                nextDetectorAnchors[detectorContract] = Set(vm.manifest.anchors.map(\.id))
             }
         }
         // A newer reload or a profile switch may have started while the scripts were fetched.
         guard !Task.isCancelled, generation == reloadGeneration else { return }
         let detectorsChanged = nextDetectors != self.detectorScripts
         self.detectorScripts = nextDetectors
+        self.detectorAnchors = nextDetectorAnchors
 
         self.isReady = true
         self.revision &+= 1

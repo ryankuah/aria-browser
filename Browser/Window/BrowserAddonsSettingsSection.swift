@@ -159,14 +159,12 @@ struct SettingsAddonsSection: View {
                     .disabled(catalog.catalog == nil || layoutStore.styles.isEmpty)
             }
 
-            if let features = catalog.catalog?.features, !features.isEmpty {
+            if let inventory = catalog.catalog {
                 Divider().opacity(0.45)
-                VStack(spacing: 0) {
-                    ForEach(Array(features.enumerated()), id: \.element.id) { index, feature in
-                        if index > 0 { Divider().opacity(0.45).padding(.vertical, 8) }
-                        featureRow(feature)
-                    }
+                ForEach(inventory.systems) { system in
+                    featureGroup(system.title, icon: system.icon, features: inventory.features.filter { $0.system == system.id })
                 }
+                featureGroup("Browser components", icon: "shippingbox", features: inventory.features.filter { $0.system == nil })
                 Text("Installing a feature adds its add-ons. To place its controls, choose Features & Layout… or drag them in from Settings → Layout.")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
@@ -180,12 +178,12 @@ struct SettingsAddonsSection: View {
             BrowserOnboardingView(
                 profile: profileStore.activeProfile,
                 isSwitchingExisting: true,
-                features: catalog.catalog?.features ?? [],
+                catalog: catalog.catalog,
                 styles: layoutStore.styles,
                 initialFeatures: Set(layoutStore.currentFeatures),
                 initialStyleID: layoutStore.currentStyleID,
                 onApply: { choice in
-                    try await layoutStore.applyFeatureSetup(features: choice.features, styleID: choice.styleID)
+                    try await layoutStore.applyFeatureSetup(features: choice.features, styleID: choice.styleID, providers: choice.providers)
                     showsSetup = false
                 },
                 onStartBlank: {},
@@ -216,6 +214,23 @@ struct SettingsAddonsSection: View {
         } message: { feature in
             Text("\(feature.title)’s add-on files move to the Trash. Controls placed in your layout stay until you remove them in Settings → Layout.")
         }
+    }
+
+    private func featureGroup(_ title: String, icon: String, features: [AddonCatalog.Feature]) -> some View {
+        DisclosureGroup {
+            ForEach(features) { feature in
+                Divider().opacity(0.45)
+                featureRow(feature).padding(.vertical, 5)
+            }
+        } label: {
+            HStack {
+                Label(title, systemImage: icon).fontWeight(.medium)
+                Spacer()
+                let enabled = features.filter { layoutStore.currentFeatures.contains($0.id) }.count
+                Text("\(enabled) of \(features.count) enabled").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private var catalogStatusText: String {
@@ -252,6 +267,7 @@ struct SettingsAddonsSection: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                FeatureUsage(feature: feature, selection: Set(layoutStore.currentFeatures))
                 if !permissions.isEmpty {
                     Text("Requires " + permissions.joined(separator: ", ")).font(.caption).foregroundStyle(.orange)
                 }
