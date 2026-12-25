@@ -1,18 +1,22 @@
 // @ts-check
 /// <reference path="../aria.d.ts" />
 
-// Aria MCP server for local clients. Keep the original add-on identity for installed profiles.
+// General Aria MCP server for any local MCP client.
 //
 // This add-on is the whole server. It listens on http://127.0.0.1:47823/mcp through
 // `kernel.http.serve`, speaks the Model Context Protocol (Streamable HTTP, JSON-RPC, JSON responses),
 // checks a bearer token, and runs the tools in TOOLS below on `kernel.browser`. Add, remove or change
 // tools here and save; agents see the new list the next time they connect.
 //
-// Keep existing connections under the original key until explicitly revoked. New
-// client tokens have separate keys and are returned only to the package's setup page.
+// Each client (built-in preset or custom named client) gets its own independent bearer token,
+// returned only to the package's setup page (`browser://mcp`). Existing tokens from the legacy
+// `claudeCode` namespace are migrated automatically on first start.
 
 const PORT = 47823;
-const NAMESPACE = "claudeCode";
+const NAMESPACE = "mcpServer";
+const LEGACY_NAMESPACE = "claudeCode";
+const RESERVED_CLIENT_IDS = new Set(["server", "shared", "clients"]);
+const PRESET_CLIENT_IDS = new Set(["claude", "codex", "cursor", "vscode", "t3", "other"]);
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS =
   "Aria is the user's web browser. Use list_tabs to see what's open, snapshot to find elements (refs like e12) " +
@@ -463,12 +467,12 @@ const toolResult = (value) => {
 };
 
 export default defineAddon({
-  name: "ClaudeCode",
-  version: "1.1.0",
+  name: "MCPServer",
+  version: "1.2.0",
   title: "MCP Server",
   icon: "terminal",
-  summary: "Let local MCP clients control pages and take screenshots. Manage client tokens at browser://mcp.",
-  provides: { agentConnection: "1.1.0" },
+  summary: "Let any local MCP client control pages and take screenshots. Manage per-client tokens at browser://mcp.",
+  provides: { agentConnection: "1.2.0" },
   contracts: { agentConnection: {
     schema: "agent-connection/1", initial: {}, actions: [],
     packageQueries: ["configuration"], packageActions: ["createToken", "rotateToken", "revokeToken"],
@@ -479,6 +483,14 @@ export default defineAddon({
     const browser = kernel.browser;
     const db = await kernel.sqlite.open("connection");
     await db.exec("CREATE TABLE IF NOT EXISTS addon_kv(namespace TEXT,key TEXT,value TEXT,updated_at REAL,PRIMARY KEY(namespace,key))", []);
+    // Migrate existing tokens from the legacy `claudeCode` namespace without overwriting newer entries.
+    try {
+      await db.exec(
+        "INSERT OR IGNORE INTO addon_kv (namespace, key, value, updated_at) " +
+          "SELECT ?, key, value, updated_at FROM addon_kv WHERE namespace = ? AND (key = 'token' OR key LIKE 'token.%')",
+        [NAMESPACE, LEGACY_NAMESPACE]
+      );
+    } catch { /* Memory-only test stubs ignore migration SQL. */ }
 
     /** @param {string} key */
     const kvGet = async (key) => {
@@ -495,37 +507,60 @@ export default defineAddon({
         [NAMESPACE, key, JSON.stringify(value), kernel.now()]
       );
 
-    const keys = new Map(["claude", "codex", "cursor", "vscode", "t3", "other"].map(id => [id, "token." + id]));
-    keys.set("shared", "token");
-    /** @param {string} client */
-    const tokenKey = (client) => {
-      const key = keys.get(client);
-      if (!key) throw Error("Unknown MCP client");
-      return key;
+    /** @param {any} input @param {{ allowShared?: boolean }} [options] */
+    const parseClient = (input, { allowShared = false } = {}) => {
+      const rawId = typeof input === "string"
+        ? input
+        : input && typeof input === "object"
+          ? String(input.id ?? input.title ?? "")
+          : "";
+      const rawTitle = input && typeof input === "object" && typeof input.title === "string"
+        ? input.title.trim().slice(0, 64)
+        : typeof input === "string" ? input.trim().slice(0, 64) : "";
+      const id = rawId.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+      if (allowShared && id === "shared") return { id: "shared", key: "token", title: "" };
+      if (id === "shared") throw Error("Choose a client");
+      if (!id || id.length > 48 || !/^[a-z0-9][a-z0-9._-]*$/.test(id) || RESERVED_CLIENT_IDS.has(id)) {
+        throw Error("Invalid MCP client name");
+      }
+      return { id, key: "token." + id, title: PRESET_CLIENT_IDS.has(id) ? "" : (rawTitle || id) };
     };
     const freshToken = () => (kernel.uuid() + kernel.uuid()).replace(/-/g, "");
 
-    // Query all slots at once on each request so revocations take effect immediately.
+    /** @returns {Promise<Record<string, string>>} */
+    const readClients = async () => {
+      const stored = await kvGet("clients");
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+      /** @type {Record<string, string>} */
+      const out = {};
+      for (const [id, title] of Object.entries(stored)) {
+        if (typeof title === "string" && title.trim() && !PRESET_CLIENT_IDS.has(id)) out[id] = title.trim().slice(0, 64);
+      }
+      return out;
+    };
+
+    // Query all issued client tokens on each request so revocations take effect immediately.
     const readTokens = async () => {
       const { rows } = await db.query(
-        `SELECT key, value FROM addon_kv WHERE namespace = ? AND key IN (${Array(keys.size).fill("?").join(",")})`,
-        [NAMESPACE, ...keys.values()], keys.size);
-      const stored = new Map(rows.map(row => [row.key, row.value]));
+        "SELECT key, value FROM addon_kv WHERE namespace = ? AND (key = 'token' OR key LIKE 'token.%')",
+        [NAMESPACE], 256
+      );
       /** @type {Record<string, string>} */
       const tokens = {};
-      for (const [client, key] of keys) {
-        const raw = stored.get(key);
-        if (typeof raw !== "string") continue;
+      for (const row of rows) {
+        if (typeof row?.key !== "string" || typeof row?.value !== "string") continue;
+        const client = row.key === "token" ? "shared" : row.key.startsWith("token.") ? row.key.slice(6) : "";
+        if (!client) continue;
         try {
-          const value = JSON.parse(raw);
+          const value = JSON.parse(row.value);
           if (typeof value === "string" && value.length >= 32) tokens[client] = value;
         } catch { /* An unreadable entry cannot authorize a request. */ }
       }
       return tokens;
     };
     const configuration = async () => {
-      const tokens = await readTokens();
-      return { server: await kvGet("server"), tokens, token: tokens.shared };
+      const [server, tokens, clients] = await Promise.all([kvGet("server"), readTokens(), readClients()]);
+      return { server, tokens, clients, token: tokens.shared };
     };
 
     /** Answers one JSON-RPC message, or returns null for a notification or a client's response. @param {any} message */
@@ -544,7 +579,7 @@ export default defineAddon({
               result: {
                 protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
                 capabilities: { tools: { listChanged: false } },
-                serverInfo: { name: "aria", title: "Aria Browser", version: "1.1.0" },
+                serverInfo: { name: "aria", title: "Aria Browser", version: "1.2.0" },
                 instructions: INSTRUCTIONS,
               },
             };
@@ -634,19 +669,33 @@ export default defineAddon({
       agentConnection: {
         configuration,
         async createToken(client) {
-          if (client === "shared") throw Error("Choose a client");
+          const { id, key, title } = parseClient(client);
           // A second open setup page must not replace an already issued token.
           await db.exec("INSERT OR IGNORE INTO addon_kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)",
-            [NAMESPACE, tokenKey(client), JSON.stringify(freshToken()), kernel.now()]);
+            [NAMESPACE, key, JSON.stringify(freshToken()), kernel.now()]);
+          if (title) {
+            const clients = await readClients();
+            if (clients[id] !== title) {
+              clients[id] = title;
+              await kvSet("clients", clients);
+            }
+          }
           return configuration();
         },
         async rotateToken(client) {
           // Older setup pages send null for the original shared token.
-          await kvSet(tokenKey(client ?? "shared"), freshToken());
+          const { key } = parseClient(client ?? "shared", { allowShared: true });
+          await kvSet(key, freshToken());
           return configuration();
         },
         async revokeToken(client) {
-          await db.exec("DELETE FROM addon_kv WHERE namespace = ? AND key = ?", [NAMESPACE, tokenKey(client)]);
+          const { id, key } = parseClient(client, { allowShared: true });
+          await db.exec("DELETE FROM addon_kv WHERE namespace = ? AND key = ?", [NAMESPACE, key]);
+          const clients = await readClients();
+          if (id in clients) {
+            delete clients[id];
+            await kvSet("clients", clients);
+          }
           return configuration();
         },
       },

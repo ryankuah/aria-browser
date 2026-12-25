@@ -998,23 +998,23 @@
       ]
     },
     {
-      "id": "claudeCode",
+      "id": "mcpServer",
       "title": "MCP Server",
       "icon": "terminal",
-      "summary": "Let local MCP clients read and control pages.",
+      "summary": "Let any local MCP client read and control pages with per-client bearer tokens.",
       "files": [
-        "ClaudeCode.js",
-        "ClaudeCodePage.js"
+        "MCPServer.js",
+        "MCPServerPage.js"
       ],
       "recommended": false,
-      "version": "1.1.0",
+      "version": "1.2.0",
       "dependencies": [
         "pages"
       ],
       "system": "dev",
       "usage": [
         {
-          "text": "Open browser://mcp to set up Codex, Claude Code, Cursor, VS Code, T3 Code or another client.",
+          "text": "Open browser://mcp to set up Codex, Claude Code, Cursor, VS Code, T3 Code or add any custom MCP client.",
           "icon": "keyboard"
         }
       ]

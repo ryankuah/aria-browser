@@ -405,16 +405,24 @@ assert.deepEqual(saveActions[0].arg, { origin: login.origin, username: login.use
 assert.equal(saveActions.find(a => a.target === "newPassword")?.arg, "");
 console.log("✓ login matching, search, secure input, submission and draft clearing");
 
-// Smoke-test the agent integration with a memory-only kernel. No tokens, sockets or real pages leave this test.
-const agentSource = fs.readFileSync("Addons/ClaudeCode.js", "utf8").replace(/^\s*export default /m, "return ");
+// Smoke-test the general MCP server integration with a memory-only kernel. No tokens, sockets or real pages leave this test.
+const agentSource = fs.readFileSync("Addons/MCPServer.js", "utf8").replace(/^\s*export default /m, "return ");
 const agent = vm.runInNewContext("(function() {" + agentSource + "})()", { defineAddon: spec => spec });
 const memory = new Map();
 let handler;
 const agentKernel = {
   now: () => 12345, uuid: randomUUID, browser: { pages: async () => [] },
   sqlite: { open: async () => ({
-    query: async (_sql, [, ...keys]) => ({ rows: keys.map(key => ({ key, value: memory.get(key) })) }),
-    exec: async (sql, [, key, value]) => {
+    query: async (sql, params) => {
+      if (sql.includes("key LIKE 'token.%'")) {
+        return { rows: [...memory.entries()].filter(([k]) => k === "token" || k.startsWith("token.")).map(([key, value]) => ({ key, value })) };
+      }
+      const keys = params.slice(1);
+      return { rows: keys.map(key => ({ key, value: memory.get(key) })).filter(r => r.value !== undefined) };
+    },
+    exec: async (sql, params) => {
+      if (sql.includes("SELECT")) return;
+      const [, key, value] = params;
       if (sql.startsWith("DELETE")) memory.delete(key);
       if (sql.startsWith("INSERT") && (!sql.includes("OR IGNORE") || !memory.has(key))) memory.set(key, value);
     },
@@ -430,12 +438,12 @@ const requestMCP = (token, method = "tools/list", origin = "") => handler({
 });
 assert.equal(Object.keys((await connection.configuration()).tokens).length, 0);
 assert.equal((await requestMCP("")).status, 401);
-await assert.rejects(connection.createToken("server"), /Unknown MCP client/);
+await assert.rejects(connection.createToken("server"), /Invalid MCP client/);
 await assert.rejects(connection.createToken("shared"), /Choose a client/);
 const legacy = "fixture".repeat(9);
 memory.set("token", JSON.stringify(legacy));
 assert.equal((await requestMCP(legacy)).status, 200);
-const pageName = "ClaudeCodePage";
+const pageName = "MCPServerPage";
 const mcpPage = worker(pageName, "describe");
 assert.equal(mcpPage.route, "mcp");
 assert.equal(mcpPage.onOpen.arg.method, "configuration");
@@ -464,8 +472,19 @@ for (const [id, label] of Object.entries({ claude: "Copy Command", codex: "Copy 
   else if (id === "vscode") assert.deepEqual(JSON.parse(copied), { servers: { aria: { type: "http", url, headers: { Authorization: auth } } } });
   else assert.equal(copied, auth);
 }
+// Arbitrary custom MCP clients can be added, copied as MCP JSON or header, rotated, and revoked.
+const addAction = pagePress({ newClient: "Windsurf IDE", connection: await connection.configuration() }, "Add Client")
+  .find(a => a.target === "requestService");
+assert.deepEqual(addAction.arg, { contract: "agentConnection", method: "createToken", payload: { id: "windsurf-ide", title: "Windsurf IDE" }, key: "connection" });
+const customConfig = await connection.createToken(addAction.arg.payload);
+assert.equal(customConfig.clients["windsurf-ide"], "Windsurf IDE");
+const customCopied = pagePress({ expanded: "windsurf-ide", connection: customConfig }, "Copy MCP JSON").find(a => a.target === "copy").arg;
+assert.deepEqual(JSON.parse(customCopied), {
+  mcpServers: { aria: { url: customConfig.server.url, headers: { Authorization: "Bearer " + customConfig.tokens["windsurf-ide"] } } },
+});
+assert.equal((await requestMCP(customConfig.tokens["windsurf-ide"])).status, 200);
 const { tokens } = await connection.configuration();
-assert.equal(new Set(Object.values(tokens)).size, 7);
+assert.equal(new Set(Object.values(tokens)).size, 8);
 const replies = await Promise.all(Object.values(tokens).map(token => requestMCP(token)));
 assert.ok(replies.every(reply => reply.status === 200 && reply.body.result.tools.length > 0));
 assert.equal((await requestMCP(tokens.codex, "tools/call")).body.result.content[0].text, "No tabs are open.");
@@ -478,6 +497,9 @@ const command = revoke.find(a => a.target === "requestService").arg;
 assert.equal(command.method, "revokeToken");
 await connection.revokeToken(command.payload);
 assert.equal((await requestMCP(tokens.claude)).status, 401);
+const afterCustomRevoke = await connection.revokeToken("windsurf-ide");
+assert.equal(afterCustomRevoke.clients["windsurf-ide"], undefined);
+assert.equal((await requestMCP(customConfig.tokens["windsurf-ide"])).status, 401);
 assert.equal((await requestMCP(legacy)).status, 200);
 await connection.revokeToken("shared");
 await service.teardown();

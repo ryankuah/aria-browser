@@ -928,22 +928,22 @@
         "pages"
       ],
       "files": [
-        "ClaudeCode.js",
-        "ClaudeCodePage.js"
+        "MCPServer.js",
+        "MCPServerPage.js"
       ],
       "icon": "terminal",
-      "id": "claudeCode",
+      "id": "mcpServer",
       "recommended": false,
-      "summary": "Let local MCP clients read and control pages.",
+      "summary": "Let any local MCP client read and control pages with per-client bearer tokens.",
       "system": "dev",
       "title": "MCP Server",
       "usage": [
         {
           "icon": "keyboard",
-          "text": "Open browser://mcp to set up Codex, Claude Code, Cursor, VS Code, T3 Code or another client."
+          "text": "Open browser://mcp to set up Codex, Claude Code, Cursor, VS Code, T3 Code or add any custom MCP client."
         }
       ],
-      "version": "1.1.0"
+      "version": "1.2.0"
     },
     {
       "dependencies": [
@@ -1099,42 +1099,6 @@
       "size": 2968,
       "title": "Calculator",
       "version": "1.0.0"
-    },
-    {
-      "addonName": "ClaudeCode",
-      "kind": "addon",
-      "minAppVersion": "3.0.0",
-      "name": "ClaudeCode.js",
-      "optionalRequires": {},
-      "permissions": [
-        "browser",
-        "serve:47823",
-        "sqlite"
-      ],
-      "provides": {
-        "agentConnection": "1.1.0"
-      },
-      "requires": {},
-      "sha256": "bf6650471201e69ed72292f937fc9a1af9f17b5f887db367cc1ec1cf9e6a8bce",
-      "size": 30516,
-      "title": "MCP Server",
-      "version": "1.1.0"
-    },
-    {
-      "addonName": "ClaudeCodePage",
-      "kind": "component",
-      "minAppVersion": "3.0.0",
-      "name": "ClaudeCodePage.js",
-      "optionalRequires": {},
-      "permissions": [],
-      "provides": {},
-      "requires": {
-        "agentConnection": "^1.1"
-      },
-      "sha256": "bc121d6a18e7cac95da0eb97f31cfbdf670d68dbc26dee353426aa57b83d2228",
-      "size": 7423,
-      "title": "MCP Server",
-      "version": "1.1.0"
     },
     {
       "addonName": "ClosedMatches",
@@ -1312,6 +1276,42 @@
       "size": 797,
       "title": "Link peek",
       "version": "1.0.0"
+    },
+    {
+      "addonName": "MCPServer",
+      "kind": "addon",
+      "minAppVersion": "3.0.0",
+      "name": "MCPServer.js",
+      "optionalRequires": {},
+      "permissions": [
+        "browser",
+        "serve:47823",
+        "sqlite"
+      ],
+      "provides": {
+        "agentConnection": "1.2.0"
+      },
+      "requires": {},
+      "sha256": "cf25616175684951958145539b478224d563d45628a04708c2bd969e1fdcae8a",
+      "size": 33018,
+      "title": "MCP Server",
+      "version": "1.2.0"
+    },
+    {
+      "addonName": "MCPServerPage",
+      "kind": "component",
+      "minAppVersion": "3.0.0",
+      "name": "MCPServerPage.js",
+      "optionalRequires": {},
+      "permissions": [],
+      "provides": {},
+      "requires": {
+        "agentConnection": "^1.1"
+      },
+      "sha256": "0c6c12870f879ce8d79015e82344392776761aa92b22c2f92b801ee2b0a67476",
+      "size": 10325,
+      "title": "MCP Server",
+      "version": "1.2.0"
     },
     {
       "addonName": "MediaPanel",

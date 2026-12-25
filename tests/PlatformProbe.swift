@@ -394,7 +394,7 @@ struct Probe {
 
     static func testCatalog(_ store: LayoutStore, _ browser: BrowserState) async throws {
         let catalog = AddonCatalogStore.shared.catalog!
-        let features = catalog.features.map(\.id).filter { $0 != "claudeCode" }
+        let features = catalog.features.map(\.id).filter { $0 != "mcpServer" }
         try check(catalog.styles?.map(\.id) == ["sidebar", "topbar"], "unexpected preset list")
         try check(catalog.features.allSatisfy { !$0.usage(for: []).isEmpty }, "missing basic add-on usage")
         let split = catalog.feature("split")!
